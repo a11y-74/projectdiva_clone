@@ -141,10 +141,10 @@
 - (void)updateMenuAudio:(double)dt {
     if (!_runtime) return;
     _audio.SetVolumes(_runtime->ButtonVolume(), _runtime->SeVolume());
-    // Title (0), main menu (1) and options (3) play the looping VOX BGM;
+    // Only the main mode-selection menu (1) plays the looping VOX BGM;
     // song select (2) switches to the highlighted song's instrumental+vocal preview.
     const int screen = _runtime->Screen();
-    const bool onMenuMusic = !_runtime->Playing() && (screen == 0 || screen == 1 || screen == 3);
+    const bool onMenuMusic = !_runtime->Playing() && screen == 1;
     if (onMenuMusic) {
         if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
         _audio.SetMenuMusicGain(0.42f);

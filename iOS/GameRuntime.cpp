@@ -505,6 +505,14 @@ void GameRuntime::Draw(bool drawBackground) {
         PortableDsc::DrawChrome(*p.renderer, *p.helper, chrome, p.chrome, true);
         if (p.frontend.mode == PortableDsc::FrontendMode::MainMenu)
             PortableDsc::DrawMenuBgmPlate(*p.renderer, p.chrome);
+        // Force the letterbox bands to pure black even if the AET backdrop
+        // bleeds past the centred 1920x1080 stage.
+        p.renderer->Draw(Render::RenderCommand2D(
+            vec2(0.0f, -band), vec2(p.layout.width, band),
+            vec4(0.0f, 0.0f, 0.0f, 1.0f)));
+        p.renderer->Draw(Render::RenderCommand2D(
+            vec2(0.0f, 1080.0f), vec2(p.layout.width, band),
+            vec4(0.0f, 0.0f, 0.0f, 1.0f)));
     } else {
         // The HUD is drawn in pass 2 pinned to the physical top of the
         // screen; this pass keeps only the centred chart/video/menus.
@@ -515,7 +523,7 @@ void GameRuntime::Draw(bool drawBackground) {
                     const float size = std::min(p.layout.width / 4.0f - 32.0f, 260.0f);
                     target.Draw(Render::RenderCommand2D(
                         Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                        vec2(p.layout.PadCenterX(i, 4), 1080.0f),
+                        vec2(p.layout.PadCenterX(i, 4), 1180.0f),
                         0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                         Graphics::AetBlendMode::Normal, 0.88f));
                 }

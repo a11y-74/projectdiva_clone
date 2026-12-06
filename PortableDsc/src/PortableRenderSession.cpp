@@ -109,6 +109,12 @@ namespace Comfy::PortableDsc
 				vec2(0.0f, 1080.0f), vec2(virtualWidth, bottomHudOffset),
 				vec4(0.004f, 0.035f, 0.075f, 1.0f)));
 
+		// In tap mode the large pad sprites live under every flying note and
+		// under the pause/result popups. Draw them before queueing targets so
+		// the later flush definitely paints notes on top.
+		if (frame.hud.modifiers.tapMode && session.Settings().classicControls && drawClassicPads)
+			drawClassicPads(renderer);
+
 		if (frame.holdInfo.active)
 		{
 			const auto markers = renderHelper.GetSyncHoldInfoMarkerData();
@@ -236,12 +242,6 @@ namespace Comfy::PortableDsc
 			out.Scale = b.scale;
 		}
 
-		// In Tap Mode the four large pad sprites belong behind the chart,
-		// not on top of authored targets/buttons/trails. Input areas do not
-		// depend on draw order and remain untouched.
-		if (!frame.hud.modifiers.tapMode)
-			renderHelperEx.Flush(renderer, renderHelper);
-
 		// 3. Original Arcade / Future Tone HUD (Life, Clear Gauge %, Score, LevelInfo without Practice bar)
 		// drawHud=false lets the host draw the HUD in a separate top-pinned pass
 		// while this pass keeps the chart/video vertically centred.
@@ -279,13 +279,7 @@ namespace Comfy::PortableDsc
 				});
 			}
 		}
-		if (frame.hud.modifiers.tapMode)
-		{
-			// Android's pad art goes here, under the chart's flying notes.
-			if (hudData.ClassicControls && drawClassicPads)
-				drawClassicPads(renderer);
-			renderHelperEx.Flush(renderer, renderHelper);
-		}
+		renderHelperEx.Flush(renderer, renderHelper);
 
 		// 4. Score text (PlayTestCore.cpp:775-830)
 		if (frame.hasChainText)
