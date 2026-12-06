@@ -119,10 +119,21 @@
     if (choice.chart.empty()) return;
     std::string error;
     if (!_runtime->Start(choice, _offsets, error)) {
-        _status.text = [NSString stringWithUTF8String:error.c_str()]; return;
+        UIAlertController* notice = [UIAlertController alertControllerWithTitle:@"Chart unavailable"
+            message:[NSString stringWithUTF8String:error.c_str()]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [notice addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:notice animated:YES completion:nil];
+        return;
     }
     if (!_audio.Load(choice.audio.c_str())) {
-        _status.text = @"Audio format unavailable — playback not started"; return;
+        _runtime->Stop();
+        UIAlertController* notice = [UIAlertController alertControllerWithTitle:@"Audio unavailable"
+            message:@"The selected song audio could not be decoded."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [notice addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:notice animated:YES completion:nil];
+        return;
     }
     _videoActive = _usmActive = false;
     std::string videoMessage = "The PV decoder could not open this file.";
