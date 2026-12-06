@@ -387,6 +387,11 @@ int GameRuntime::MenuTouch(float x, float y) {
     // Frontend stages are centred, so convert the virtual touch position
     // back into the game's own 1920x1080 interface coordinates.
     const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
+    if (f.mode == Mode::SongSelect && band >= 150.0f &&
+        y >= p.layout.height - band + 20.0f && y <= p.layout.height - band + 150.0f) {
+        if (x >= 760.0f && x <= 900.0f) { MenuScroll(-1); return 2; }
+        if (x >= 1020.0f && x <= 1160.0f) { MenuScroll(1); return 2; }
+    }
     const vec2 stagePoint(x, y - band);
     const auto chrome = p.MenuChrome();
     switch (PortableDsc::HitTestChrome(chrome, stagePoint, false)) {
@@ -542,6 +547,27 @@ void GameRuntime::Draw(bool drawBackground) {
     }
     p.renderer->End();
 
+    // Song navigation stays in the physical black letterbox, not the
+    // centred 1080-high AET menu. Its hit rectangles match MenuTouch().
+    if (frontendMode && p.frontend.mode == PortableDsc::FrontendMode::SongSelect && band >= 150.0f) {
+        p.camera.Position = savedCamera;
+        p.target->Param.Clear = false;
+        p.renderer->Begin(p.camera, *p.target);
+        const float top = p.layout.height - band + 20.0f;
+        for (int i = 0; i < 2; ++i) {
+            const float left = i == 0 ? 760.0f : 1020.0f;
+            p.renderer->Draw(Render::RenderCommand2D(
+                vec2(left, top), vec2(140.0f, 130.0f),
+                vec4(0.12f, 0.17f, 0.24f, 0.96f)));
+            const vec4 ink(0.72f, 0.91f, 1.0f, 1.0f);
+            const float cy = top + 65.0f;
+            const float tip = cy + (i == 0 ? -23.0f : 23.0f);
+            p.renderer->DrawLine(vec2(left + 38.0f, cy), vec2(left + 70.0f, tip), ink, 9.0f);
+            p.renderer->DrawLine(vec2(left + 70.0f, tip), vec2(left + 102.0f, cy), ink, 9.0f);
+        }
+        p.renderer->End();
+    }
+
     // Pass 2: HUD + PAUSE button pinned to the top of the screen. The camera
     // is unshifted and the render target is not cleared so the centred chart
     // and video underneath stay intact.
@@ -619,10 +645,10 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
         if (doubleTap) { Pause(); p.pauseTapPending = false; }
         return;
     }
-    // The four lanes start at the horizontal boundary shown in the tablet
-    // reference (physical y = band + 714); the upper area is not a tap lane.
-    // They extend through the lower letterbox band to the bottom of the screen.
-    if (x >= 0.0f && x <= 1920.0f && stageY >= 714.0f && y <= p.layout.height) {
+    // On the 1920x1440 tablet reference the four coloured lanes begin at
+    // screen y=756 (stage y=576); the upper yellow region is for slides.
+    // The lanes continue through the lower band to the screen edge.
+    if (x >= 0.0f && x <= 1920.0f && stageY >= Layout::LaneStartStageY && y <= p.layout.height) {
         const int lane = x < 480.0f ? 0 : x < 960.0f ? 1 : x < 1440.0f ? 2 : 3;
         Press(id, 1 << lane, time);
     }

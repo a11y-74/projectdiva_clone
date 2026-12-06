@@ -15,6 +15,10 @@
 #include <memory>
 #include <unordered_map>
 
+namespace {
+struct PendingLaneTap { float x, y; double time; };
+}
+
 @implementation GameViewController {
     EAGLView* _glView;
     CADisplayLink* _displayLink;
@@ -39,6 +43,7 @@
     uint64_t _lastTick;
     std::unordered_map<int, float> _touchX;
     std::unordered_map<int, float> _touchY;
+    std::unordered_map<int, PendingLaneTap> _pendingLaneTaps;
 }
 - (void)loadView {
     _glView = [[EAGLView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -415,6 +420,8 @@
 }
 - (void)returnToSongs {
     [self pauseGame];
+    _pendingLaneTaps.clear();
+    _touchX.clear();
     _loading = NO;
     [self stopPreview];
     _video.Close(); _videoActive = NO;
@@ -427,6 +434,7 @@
     [self applyCommands];
 }
 - (void)suspendGame {
+    _pendingLaneTaps.clear();
     if (_displayLink) { [_displayLink invalidate]; _displayLink = nil; }
     if (_runtime) _runtime->Pause();
     [self pauseGame];
@@ -489,10 +497,31 @@
             }
             continue;
         }
-        if (began) _touchX[id] = x;
-        else _touchX.erase(id);
         const double touchTime = _prerollRemaining > 0 ? _chartTime :
             std::max(0.0, _audio.Position() - _offsets.song);
+        const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
+        const bool overlap = !_runtime->Paused() && !_runtime->Finished() &&
+            x >= 0.0f && x <= 1920.0f &&
+            y >= band + Comfy::IOS::Layout::LaneStartStageY &&
+            y < band + Comfy::IOS::Layout::SlideEndStageY;
+        if (began) {
+            _touchX[id] = x;
+            if (overlap) {
+                _pendingLaneTaps[id] = {x, y, touchTime};
+                continue;
+            }
+        } else {
+            _touchX.erase(id);
+            auto pending = _pendingLaneTaps.find(id);
+            if (pending != _pendingLaneTaps.end()) {
+                // Only a stationary gesture becomes a button press; use its
+                // original timestamp so arbitration does not shift judgment.
+                const auto tap = pending->second;
+                _pendingLaneTaps.erase(pending);
+                if (!_runtime->Paused() && !_runtime->Finished())
+                    _runtime->Touch(tap.x, tap.y, id, true, tap.time);
+            }
+        }
         _runtime->Touch(x, y, id, began, touchTime);
     }
     [self applyCommands];
@@ -512,6 +541,28 @@
         if (it == _touchX.end()) continue;
         const CGPoint p = [touch locationInView:_glView];
         const float x = layout.TouchX(p.x * _glView.contentScaleFactor, _glView.framebufferWidth);
+        const float y = layout.TouchY(p.y * _glView.contentScaleFactor, _glView.framebufferHeight);
+        const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
+        auto pending = _pendingLaneTaps.find(id);
+        if (pending != _pendingLaneTaps.end()) {
+            const float dx = x - pending->second.x;
+            const float dy = y - pending->second.y;
+            if (std::abs(dx) < 48.0f || std::abs(dx) <= std::abs(dy)) continue;
+            _pendingLaneTaps.erase(pending);
+            // This finger is now exclusively a slide; no button was pressed.
+            const double touchTime = _prerollRemaining > 0 ? _chartTime :
+                std::max(0.0, _audio.Position() - _offsets.song);
+            _runtime->Slide(id, dx > 0.0f, touchTime);
+            it->second = x;
+            continue;
+        }
+        // Swipes are accepted through the overlap, but never in the lower
+        // button-only region. A stationary finger never generates a slide.
+        if (x < 0.0f || x > 1920.0f || y < 35.0f ||
+            y >= band + Comfy::IOS::Layout::SlideEndStageY) {
+            it->second = x;
+            continue;
+        }
         const float delta = x - it->second;
         if (std::abs(delta) < 48.0f) continue;
         const double touchTime = _prerollRemaining > 0 ? _chartTime :
@@ -522,7 +573,14 @@
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self handleTouches:touches began:NO]; }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    if (_runtime && _runtime->Playing()) { [self handleTouches:touches began:NO]; return; }
+    if (_runtime && _runtime->Playing()) {
+        for (UITouch* touch in touches) {
+            const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
+            _pendingLaneTaps.erase(id);
+        }
+        [self handleTouches:touches began:NO];
+        return;
+    }
     for (UITouch* touch in touches) {
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
         _touchX.erase(id); _touchY.erase(id);
