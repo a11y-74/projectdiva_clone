@@ -16,9 +16,9 @@ decodes OGG with the checked-in stb_vorbis and mixes the bundled SFX.
 built and packaged the earlier prototype; these UI/video changes require
 a new CI run. No iPad is available here. On-device GPU resource loading,
 touch/chart scoring, audiovisual latency and background safety still need
-device verification. The HUD
-has a compact 4:3 variant and the note X positions are remapped; the original
-pause/result AET art and trajectories may still need layout corrections.
+device verification. Chart X coordinates and note size remain in the
+original 1920-unit space; original pause/result AET art, top/bottom HUD anchors
+and trajectories still need visual verification and layout corrections.
 The original 1920x1080 AET frontend is currently centered at native proportions
 in the taller 4:3 viewport; no horizontal squeeze/crop is applied. The added
 top/bottom space still needs native AET artwork and HUD anchors. Alternate songs,

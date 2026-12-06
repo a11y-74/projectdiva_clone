@@ -110,6 +110,8 @@ void UsmPlayer::Seek(double seconds) {
     wantedSeconds_ = std::max(0.0, seconds);
     previousSeconds_ = -1;
     ready_ = false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    hasPrepared_ = false;
 }
 bool UsmPlayer::CopyPlanes(const vpx_image_t& image, Planes& planes) {
     if (image.fmt != VPX_IMG_FMT_I420 || !image.d_w || !image.d_h ||

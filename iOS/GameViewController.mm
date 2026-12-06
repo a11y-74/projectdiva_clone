@@ -365,7 +365,13 @@
     }
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self handleTouches:touches began:NO]; }
-- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self handleTouches:touches began:NO]; }
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (_runtime && _runtime->Playing()) { [self handleTouches:touches began:NO]; return; }
+    for (UITouch* touch in touches) {
+        const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
+        _touchX.erase(id); _touchY.erase(id);
+    }
+}
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self suspendGame];
