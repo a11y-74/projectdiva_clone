@@ -105,6 +105,13 @@ namespace Comfy::PortableDsc
 		const Studio::Editor::TargetRenderHelper& renderHelper,
 		const ArcadeHUDData& hud);
 
+	// Builds the same HUD state RenderPlaySessionFrame uses. Exposed so a host
+	// can draw the HUD in a separate pass pinned to the top of the physical
+	// screen while the chart stays centred on a 4:3 display.
+	ArcadeHUDData MakeArcadeHudData(const PlaySession& session, f32 bottomOffset = 0.0f);
+	void RenderArcadeHud(const PlaySession& session, Render::Renderer2D& renderer,
+		Studio::Editor::TargetRenderHelper& renderHelper, f32 bottomOffset = 0.0f);
+
 	void DrawPauseMenu(
 		Render::Renderer2D& renderer,
 		const Studio::Editor::TargetRenderHelper& renderHelper,
@@ -128,5 +135,6 @@ namespace Comfy::PortableDsc
 		bool drawBackground = false,
 		const std::function<void(Render::Renderer2D&)>& drawClassicPads = {},
 		f32 virtualWidth = 1920.0f,
-		f32 bottomHudOffset = 0.0f);
+		f32 bottomHudOffset = 0.0f,
+		bool drawHud = true);
 }

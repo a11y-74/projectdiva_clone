@@ -111,6 +111,9 @@
         _audio.LoadDevRomBank();
         NSString* effectsPath = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"sfx"];
         _audio.LoadEffects(effectsPath.UTF8String);
+        NSString* menuMusic = [NSBundle.mainBundle.resourcePath
+            stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
+        _audio.LoadMenuMusic(menuMusic.UTF8String);
         [self resizeEngine];
         _menu.hidden = YES;
     }
@@ -137,7 +140,18 @@
 - (void)updateMenuAudio:(double)dt {
     if (!_runtime) return;
     _audio.SetVolumes(_runtime->ButtonVolume(), _runtime->SeVolume());
-    if (_runtime->Playing() || _runtime->Screen() != 2) {
+    // Main menu (1) and options (3) play the looping VOX BGM; song select (2)
+    // switches to the highlighted song's instrumental+vocal preview.
+    const int screen = _runtime->Screen();
+    const bool onMenuMusic = !_runtime->Playing() && (screen == 1 || screen == 3);
+    if (onMenuMusic) {
+        if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
+        _audio.SetMenuMusicGain(0.42f);
+        _audio.PlayMenuMusic();
+    } else {
+        _audio.StopMenuMusic();
+    }
+    if (_runtime->Playing() || screen != 2) {
         if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
         return;
     }
@@ -179,6 +193,7 @@
 - (void)startSelectedSong {
     if (!_runtime) return;
     [self stopPreview];
+    _audio.StopMenuMusic();
     const auto choice = _runtime->SelectedSong();
     if (choice.chart.empty()) return;
     _runtime->SetLoading();
@@ -480,6 +495,10 @@
         _runtime->Touch(x, y, id, began, touchTime);
     }
     [self applyCommands];
+    // A pause-menu tap can request "return to song selection" while transport
+    // is stopped; consume it here as well as in the display callback so the
+    // exit is never left queued behind a paused run loop.
+    if (_runtime->ExitRequest()) [self returnToSongs];
 }
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self handleTouches:touches began:YES]; }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {

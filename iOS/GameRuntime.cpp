@@ -214,11 +214,9 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
                 std::filesystem::is_regular_file(video, scanError) ? video.string() :
                     std::filesystem::is_regular_file(usm, scanError) ? usm.string() : "", 3});
     }
-    // The sample chart is usable even before importing a user-owned mod pack.
-    const std::string sample = bundle + "/pv_096_extreme.dsc";
-    if (std::filesystem::is_regular_file(sample))
-        p.songs.insert(p.songs.begin(), {"Bundled sample 096", sample,
-            bundle + "/pv_096.ogg", bundle + "/pv_096.mp4", 3, 96});
+    // No preinstalled song: the song list comes only from the user's Documents.
+    // The bundled chart/OGG/MP4 stay in the app for CI asset checks but are
+    // never added to the selectable catalogue.
     p.frontend = {};
     p.frontend.settings.tapMode = true;
     p.frontend.settings.classicControls = false;
@@ -263,7 +261,7 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
         error = "Missing renderer resources (dev_rom)";
         return false;
     }
-    if (p.songs.empty()) { error = "No charts found in Documents or bundle"; return false; }
+    if (p.songs.empty()) { error = "No charts found in Documents"; return false; }
     error.clear();
     return true;
 }
@@ -386,15 +384,19 @@ int GameRuntime::MenuTouch(float x, float y) {
     auto& f = p.frontend;
     using Mode = PortableDsc::FrontendMode;
     using Kind = PortableDsc::FrontendHitKind;
+    // Frontend stages are centred, so convert the virtual touch position
+    // back into the game's own 1920x1080 interface coordinates.
+    const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
+    const vec2 stagePoint(x, y - band);
     const auto chrome = p.MenuChrome();
-    switch (PortableDsc::HitTestChrome(chrome, vec2(x, y), false)) {
+    switch (PortableDsc::HitTestChrome(chrome, stagePoint, false)) {
     case PortableDsc::ChromeButton::Back: MenuAction(5); return 5;
     case PortableDsc::ChromeButton::Start: return 1;
     case PortableDsc::ChromeButton::Cover: MenuAction(8); return 6;
     default: break;
     }
     if (f.mode == Mode::Title) { MenuAction(4); return 7; }
-    const auto hit = PortableDsc::HitTestFrontendUI(*p.helper, f, vec2(x, y));
+    const auto hit = PortableDsc::HitTestFrontendUI(*p.helper, f, stagePoint);
     switch (hit.kind) {
     case Kind::Menu:
         f.mainMenuCursor = hit.index;
@@ -483,19 +485,27 @@ float GameRuntime::SeVolume() const {
 void GameRuntime::Draw(bool drawBackground) {
     auto& p = *impl_;
     if (!p.backend || !p.renderer || !p.target) return;
-    p.target->Param.Clear = drawBackground;
-    p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
     const bool frontendMode = p.game == nullptr || p.loadingScreen;
-    const bool centerStage = !frontendMode;
     const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
     const vec2 savedCamera = p.camera.Position;
-    if (centerStage)
-        p.camera.Position.y -= band;
+
+    // Pass 1: the 1920x1080 stage (menus, PV, chart, pause/result menus) is
+    // shifted down so it is vertically centred in the 4:3 frame. Camera2D
+    // applies Position in framebuffer pixels after the zoom scale, so the
+    // world-space band must be converted with camera.Zoom.
+    p.target->Param.Clear = drawBackground;
+    p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
+    p.camera.Position.y -= band * p.camera.Zoom;
     p.renderer->Begin(p.camera, *p.target);
     if (frontendMode) {
         PortableDsc::DrawFrontendUI(*p.renderer, *p.helper, p.frontend);
-        PortableDsc::DrawChrome(*p.renderer, *p.helper, p.MenuChrome(), p.chrome, false);
+        const auto chrome = p.MenuChrome();
+        PortableDsc::DrawChrome(*p.renderer, *p.helper, chrome, p.chrome, true);
+        if (p.frontend.mode == PortableDsc::FrontendMode::MainMenu)
+            PortableDsc::DrawMenuBgmPlate(*p.renderer, p.chrome);
     } else {
+        // The HUD is drawn in pass 2 pinned to the physical top of the
+        // screen; this pass keeps only the centred chart/video/menus.
         PortableDsc::RenderPlaySessionFrame(*p.game, *p.renderer, *p.helper, *p.helperEx,
             drawBackground, [&](Render::Renderer2D& target) {
                 for (int i = 0; i < 4; ++i) {
@@ -503,16 +513,27 @@ void GameRuntime::Draw(bool drawBackground) {
                     const float size = std::min(p.layout.width / 4.0f - 32.0f, 260.0f);
                     target.Draw(Render::RenderCommand2D(
                         Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                        vec2(p.layout.PadCenterX(i, 4), 1080.0f + band * 0.5f),
+                        vec2(p.layout.PadCenterX(i, 4), 960.0f),
                         0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                         Graphics::AetBlendMode::Normal, 0.88f));
                 }
-            }, 1920.0f, band);
-        PortableDsc::ChromeState pauseState;
-        pauseState.ShowPause = true;
-        PortableDsc::DrawChrome(*p.renderer, *p.helper, pauseState, p.chrome, true);
+            }, 1920.0f, 0.0f, false);
     }
     p.renderer->End();
+
+    // Pass 2: HUD + PAUSE button pinned to the top of the screen. The camera
+    // is unshifted and the render target is not cleared so the centred chart
+    // and video underneath stay intact.
+    if (!frontendMode) {
+        p.camera.Position = savedCamera;
+        p.target->Param.Clear = false;
+        p.renderer->Begin(p.camera, *p.target);
+        PortableDsc::RenderArcadeHud(*p.game, *p.renderer, *p.helper, band);
+        PortableDsc::ChromeState pauseState;
+        pauseState.ShowPause = true;
+        PortableDsc::DrawChrome(*p.renderer, *p.helper, pauseState, p.chrome, false);
+        p.renderer->End();
+    }
     p.camera.Position = savedCamera;
 }
 void GameRuntime::Pause() {
@@ -559,23 +580,24 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
     if (p.game->Frame().resultMenu.active) {
         p.game->ClickResultMenu(x, stageY); return;
     }
-    // Pause button in the top band (HUD area) - double tap to open.
-    if (stageY < 0 && x >= 1470.0f && x <= 1884.0f) {
+    // PAUSE sits in the HUD, which is drawn in the unshifted top pass, so hit
+    // testing uses the raw virtual y, not the centred stage y.
+    if (y >= 8.0f && y <= 96.0f && x >= 800.0f && x <= 1120.0f) {
         const auto now = std::chrono::steady_clock::now();
         const bool doubleTap = p.pauseTapPending &&
             std::chrono::duration<double>(now - p.lastPauseTap).count() < 0.35 &&
-            std::hypot(x - p.pauseTapX, stageY - p.pauseTapY) < 80.0f;
+            std::hypot(x - p.pauseTapX, y - p.pauseTapY) < 80.0f;
         p.lastPauseTap = now;
         p.pauseTapX = x;
-        p.pauseTapY = stageY;
+        p.pauseTapY = y;
         p.pauseTapPending = true;
         if (doubleTap) { Pause(); p.pauseTapPending = false; }
         return;
     }
-    // Lane columns span the full screen height so any tap in a column
-    // registers the matching button, matching the Android port's behaviour.
-    if (x >= 0.0f && x <= 1920.0f) {
-        const int lane = std::clamp(static_cast<int>(x * 4 / 1920.0f), 0, 3);
+    // Four tap lanes; the yellow upper strip (stage y < 432) is the slide
+    // region. Boundaries and the 432 start height match AndroidPort TapLane().
+    if (x >= 0.0f && x <= 1920.0f && stageY >= 432.0f && stageY <= 1080.0f) {
+        const int lane = x < 480.0f ? 0 : x < 960.0f ? 1 : x < 1440.0f ? 2 : 3;
         Press(id, 1 << lane, time);
     }
 }

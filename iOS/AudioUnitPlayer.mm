@@ -136,6 +136,26 @@ void AudioUnitPlayer::StopPreview() {
 void AudioUnitPlayer::SetPreviewGain(float gain) {
     previewGain_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);
 }
+bool AudioUnitPlayer::LoadMenuMusic(const char* path) {
+    StopMenuMusic();
+    if (!path || !*path) return false;
+    std::vector<float> decoded;
+    if (!DecodeFile(path, static_cast<int>(sampleRate_), decoded)) return false;
+    menuMusic_ = std::move(decoded);
+    menuMusicCursor_.store(0, std::memory_order_relaxed);
+    return true;
+}
+void AudioUnitPlayer::PlayMenuMusic() {
+    if (menuMusic_.size() < 2) return;
+    menuMusicCursor_.store(0, std::memory_order_relaxed);
+    menuMusicActive_.store(true, std::memory_order_relaxed);
+}
+void AudioUnitPlayer::StopMenuMusic() {
+    menuMusicActive_.store(false, std::memory_order_relaxed);
+}
+void AudioUnitPlayer::SetMenuMusicGain(float gain) {
+    menuMusicGain_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);
+}
 bool AudioUnitPlayer::LoadEffects(const char* directory) {
     if (!directory) return false;
     NSString* base = [NSString stringWithUTF8String:directory];
@@ -195,6 +215,22 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
         }
     }
     player->cursor_.store(cursor + count, std::memory_order_release);
+    // Main-menu BGM loops independently and is silenced as soon as the host
+    // leaves the menu, so it never overlaps the song or the song preview.
+    if (player->menuMusicActive_.load(std::memory_order_relaxed)) {
+        const uint64_t musicFrames = player->menuMusic_.size() / 2;
+        if (musicFrames) {
+            const float gain = player->menuMusicGain_.load(std::memory_order_relaxed);
+            uint64_t at = player->menuMusicCursor_.load(std::memory_order_relaxed);
+            for (UInt32 i = 0; i < frames; ++i) {
+                if (at >= musicFrames) at = 0;
+                dest[i * 2] += player->menuMusic_[at * 2] * gain;
+                dest[i * 2 + 1] += player->menuMusic_[at * 2 + 1] * gain;
+                ++at;
+            }
+            player->menuMusicCursor_.store(at, std::memory_order_relaxed);
+        }
+    }
     // Menu preview loops inside its decoded window and is independent of the
     // song transport, so it keeps playing while browsing the song list.
     if (player->previewActive_.load(std::memory_order_relaxed)) {

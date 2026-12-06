@@ -56,9 +56,15 @@ namespace Comfy::PortableDsc
 		std::unique_ptr<Graphics::Tex> StartPlate;
 		std::unique_ptr<Graphics::Tex> StartLabel;
 		std::unique_ptr<Graphics::Tex> Cover;
+		// Main-menu BGM name plate (BGM_C_LIGHT_FIRST.png), optional.
+		std::unique_ptr<Graphics::Tex> MenuPlate;
 
 		bool Loaded() const { return Back && StartPlate && StartLabel && Cover; }
-		void Reset() { Back.reset(); StartPlate.reset(); StartLabel.reset(); Cover.reset(); }
+		void Reset()
+		{
+			Back.reset(); StartPlate.reset(); StartLabel.reset(); Cover.reset();
+			MenuPlate.reset();
+		}
 	};
 
 	// Decodes the PNGs shipped in <classicDirectory> and uploads them. The
@@ -69,4 +75,7 @@ namespace Comfy::PortableDsc
 	void DrawChrome(Render::Renderer2D& renderer,
 		Studio::Editor::TargetRenderHelper& renderHelper,
 		const ChromeState& state, const ChromeAssets& assets, bool stageCentered);
+
+	// Main-menu BGM name plate in the lower-left of the game's own UI.
+	void DrawMenuBgmPlate(Render::Renderer2D& renderer, const ChromeAssets& assets);
 }

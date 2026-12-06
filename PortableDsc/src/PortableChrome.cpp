@@ -12,18 +12,18 @@ namespace Comfy::PortableDsc
 {
 	namespace
 	{
-		// Two layouts: centered stage (gameplay / result) and top-anchored
-		// (frontend). All rects are in the game's own coordinate space.
-		constexpr vec4 kBackRectCentered { 36.0f, -166.0f, 148.0f, -65.0f };
-		constexpr vec4 kPauseRectCentered { 1470.0f, -150.0f, 1884.0f, -48.0f };
-		constexpr vec4 kStartPlateRectCentered { 905.0f, 800.0f, 1345.0f, 940.0f };
-		constexpr vec4 kStartLabelRectCentered { 985.0f, 848.0f, 1265.0f, 892.0f };
-		constexpr vec4 kCoverRectCentered { 1077.0f, 692.0f, 1173.0f, 788.0f };
-
-		constexpr vec4 kBackRectTop { 36.0f, 36.0f, 148.0f, 137.0f };
-		constexpr vec4 kStartPlateRectTop { 1460.0f, 1080.0f, 1900.0f, 1220.0f };
-		constexpr vec4 kStartLabelRectTop { 1540.0f, 1118.0f, 1820.0f, 1162.0f };
-		constexpr vec4 kCoverRectTop { 1680.0f, 940.0f, 1800.0f, 1060.0f };
+		// All chrome lives inside the game's own 1920x1080 interface. The host
+		// centres that stage on a 4:3 tablet with a camera shift, so these rects
+		// stay in stage coordinates and are never placed in an auxiliary band.
+		// The start plate encloses the game's native start hit rect and the
+		// cover icon sits inside the native alternate-vocal hit rect.
+		constexpr vec4 kBackRect { 36.0f, 36.0f, 148.0f, 137.0f };
+		constexpr vec4 kStartPlateRect { 905.0f, 800.0f, 1345.0f, 940.0f };
+		constexpr vec4 kStartLabelRect { 985.0f, 848.0f, 1265.0f, 892.0f };
+		constexpr vec4 kCoverRect { 1680.0f, 752.0f, 1780.0f, 852.0f };
+		// PAUSE is part of the HUD, drawn in the unshifted top pass and
+		// centred horizontally like the original arcade HUD reference.
+		constexpr vec4 kPauseRectHud { 800.0f, 8.0f, 1120.0f, 96.0f };
 
 		bool Inside(const vec4& r, vec2 p)
 		{
@@ -112,20 +112,12 @@ namespace Comfy::PortableDsc
 
 	ChromeRects GetChromeRects(const ChromeState& state, bool stageCentered)
 	{
+		(void)stageCentered;
 		ChromeRects rects {};
-		if (stageCentered)
-		{
-			if (state.ShowBack) rects.Back = kBackRectCentered;
-			if (state.ShowStart) { rects.Start = kStartPlateRectCentered; rects.StartLabel = kStartLabelRectCentered; }
-			if (state.ShowCover) rects.Cover = kCoverRectCentered;
-			if (state.ShowPause) rects.Pause = kPauseRectCentered;
-		}
-		else
-		{
-			if (state.ShowBack) rects.Back = kBackRectTop;
-			if (state.ShowStart) { rects.Start = kStartPlateRectTop; rects.StartLabel = kStartLabelRectTop; }
-			if (state.ShowCover) rects.Cover = kCoverRectTop;
-		}
+		if (state.ShowBack) rects.Back = kBackRect;
+		if (state.ShowStart) { rects.Start = kStartPlateRect; rects.StartLabel = kStartLabelRect; }
+		if (state.ShowCover) rects.Cover = kCoverRect;
+		if (state.ShowPause) rects.Pause = kPauseRectHud;
 		return rects;
 	}
 
@@ -147,6 +139,8 @@ namespace Comfy::PortableDsc
 		if (!LoadTexture(renderer, root + "start_plate.png", assets.StartPlate, error)) return false;
 		if (!LoadTexture(renderer, root + "start_label.png", assets.StartLabel, error)) return false;
 		if (!LoadTexture(renderer, root + "main_icon_game01.png", assets.Cover, error)) return false;
+		// Main-menu BGM name plate; transparent RGBA, drawn at native size.
+		LoadTexture(renderer, root + "BGM_C_LIGHT_FIRST.png", assets.MenuPlate, error);
 		error.clear();
 		return true;
 	}
@@ -161,7 +155,7 @@ namespace Comfy::PortableDsc
 			DrawSprite(renderer, assets.Cover.get(), rects.Cover, state.CoverEnabled ? 0.96f : 0.32f);
 			if (!state.CoverLabel.empty())
 				DrawCenteredText(renderer, renderHelper,
-					vec4(rects.Cover.x - 220.0f, rects.Cover.y - 38.0f, rects.Cover.z + 20.0f, rects.Cover.y - 8.0f),
+					vec4(rects.Cover.x - 420.0f, rects.Cover.y - 38.0f, rects.Cover.x - 20.0f, rects.Cover.y - 8.0f),
 					state.CoverLabel, 0.72f, vec3(0.92f, 0.97f, 1.0f));
 		}
 		if (state.ShowStart)
@@ -181,5 +175,15 @@ namespace Comfy::PortableDsc
 			DrawCenteredText(renderer, renderHelper, rects.Pause, "PAUSE", 1.05f,
 				vec3(0.94f, 0.98f, 1.0f));
 		}
+	}
+
+	void DrawMenuBgmPlate(Render::Renderer2D& renderer, const ChromeAssets& assets)
+	{
+		if (!assets.MenuPlate) return;
+		// 196x36 transparent plate, drawn at native size in the lower-left of
+		// the 1920x1080 interface and scaled 1.5x for tablet legibility.
+		const vec2 size(294.0f, 54.0f);
+		const vec2 at(36.0f, 1080.0f - 54.0f - 24.0f);
+		DrawSprite(renderer, assets.MenuPlate.get(), vec4(at.x, at.y, at.x + size.x, at.y + size.y));
 	}
 }

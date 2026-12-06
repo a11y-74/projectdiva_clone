@@ -92,7 +92,9 @@ int main(int argc, char** argv)
 		chrome.CoverLabel = "VOCAL: Miku";
 		renderer.Begin(camera, *rt);
 		DrawFrontendUI(renderer, helper, data);
-		DrawChrome(renderer, helper, chrome, assets, false);
+		DrawChrome(renderer, helper, chrome, assets, true);
+		if (mode == static_cast<int>(FrontendMode::MainMenu))
+			DrawMenuBgmPlate(renderer, assets);
 		renderer.End();
 		const std::string path = prefix + "_fe" + std::to_string(mode) + ".png";
 		if (!software->SavePNG(path))
@@ -120,12 +122,21 @@ int main(int argc, char** argv)
 
 	ChromeState gameplay;
 	gameplay.ShowPause = true;
+	// Pass 1: centred stage, no HUD (matches RenderPlaySessionFrame's HUD split).
 	renderer.Begin(camera, *rt);
 	renderer.Draw(Render::RenderCommand2D(vec2(0.0f, 0.0f), vec2(1920.0f, 1080.0f),
 		vec4(0.10f, 0.13f, 0.19f, 1.0f)));
-	DrawArcadeHUD(renderer, helper, hud);
-	DrawChrome(renderer, helper, gameplay, assets, true);
 	renderer.End();
+	// Pass 2: HUD + PAUSE pinned to the physical top with an unshifted camera.
+	const vec2 savedCamera = camera.Position;
+	camera.Position = vec2(0.0f, 0.0f);
+	rt->Param.Clear = false;
+	renderer.Begin(camera, *rt);
+	DrawArcadeHUD(renderer, helper, hud);
+	DrawChrome(renderer, helper, gameplay, assets, false);
+	renderer.End();
+	camera.Position = savedCamera;
+	rt->Param.Clear = true;
 	if (!software->SavePNG(prefix + "_game.png"))
 		return 1;
 	std::printf("wrote %s_game.png\n", prefix.c_str());

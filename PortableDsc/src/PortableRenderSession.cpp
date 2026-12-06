@@ -26,6 +26,50 @@ namespace Comfy::PortableDsc
 		}
 	}
 
+	ArcadeHUDData MakeArcadeHudData(const PlaySession& session, f32 bottomOffset)
+	{
+		using namespace Studio::Editor;
+		const auto& frame = session.Frame();
+		ArcadeHUDData hudData {};
+		hudData.SongTitle = frame.hud.songTitle;
+		hudData.Difficulty = static_cast<Difficulty>(Clamp<i32>(frame.hud.difficulty, 0, static_cast<i32>(Difficulty::Count) - 1));
+		hudData.PlaybackTime = TimeSpan::FromSeconds(frame.hud.playbackTime);
+		hudData.Duration = TimeSpan::FromSeconds(frame.hud.duration);
+		hudData.Life = frame.hud.life;
+		hudData.MaxLife = frame.hud.maxLife;
+		hudData.TotalScore = frame.hud.totalScore;
+		hudData.CompletionPercent = frame.hud.completionPercent;
+		hudData.ClearBorderPercent = frame.hud.clearBorderPercent;
+		hudData.GreatBorderPercent = frame.hud.greatBorderPercent;
+		hudData.ExcellentBorderPercent = frame.hud.excellentBorderPercent;
+		hudData.EvaluatedPercent = frame.hud.evaluatedPercent;
+		hudData.SafetyTimeRemaining = frame.hud.safetyTimeRemaining;
+		hudData.OnClearPace = frame.hud.onClearPace;
+		hudData.CannotClear = frame.hud.cannotClear;
+		hudData.LifeBonusAmount = frame.hud.lifeBonusLastAmount;
+		hudData.LifeBonusElapsed = frame.hud.lifeBonusElapsed;
+		hudData.Autoplay = frame.hud.autoplay;
+		hudData.ClassicControls = session.Settings().classicControls;
+		hudData.Modifiers = frame.hud.modifiers;
+		hudData.TouchPadHeld = frame.hud.touchPadHeld;
+		hudData.TouchPadTapElapsed = frame.hud.touchPadTapElapsed;
+		hudData.Language = frame.pauseMenu.settings.language;
+		hudData.CurrentLyric = frame.hud.currentLyric;
+		hudData.BottomOffset = bottomOffset;
+		return hudData;
+	}
+
+	void RenderArcadeHud(const PlaySession& session, Render::Renderer2D& renderer,
+		Studio::Editor::TargetRenderHelper& renderHelper, f32 bottomOffset)
+	{
+		// The host draws this from a second pass with an unshifted camera so
+		// the whole HUD stays pinned to the top of the physical screen while
+		// the chart/video underneath are vertically centred. Virtual width is
+		// always 1920 here, so the original pixel-art HUD is used unchanged.
+		const ArcadeHUDData hudData = MakeArcadeHudData(session, bottomOffset);
+		DrawArcadeHUD(renderer, renderHelper, hudData);
+	}
+
 	void RenderPlaySessionFrame(
 		const PlaySession& session,
 		Render::Renderer2D& renderer,
@@ -34,7 +78,8 @@ namespace Comfy::PortableDsc
 		bool drawBackground,
 		const std::function<void(Render::Renderer2D&)>& drawClassicPads,
 		f32 virtualWidth,
-		f32 bottomHudOffset)
+		f32 bottomHudOffset,
+		bool drawHud)
 	{
 		using namespace Studio::Editor;
 		const auto& frame = session.Frame();
@@ -198,61 +243,41 @@ namespace Comfy::PortableDsc
 			renderHelperEx.Flush(renderer, renderHelper);
 
 		// 3. Original Arcade / Future Tone HUD (Life, Clear Gauge %, Score, LevelInfo without Practice bar)
-		ArcadeHUDData hudData {};
-		hudData.SongTitle = frame.hud.songTitle;
-		hudData.Difficulty = static_cast<Difficulty>(Clamp<i32>(frame.hud.difficulty, 0, static_cast<i32>(Difficulty::Count) - 1));
-		hudData.PlaybackTime = TimeSpan::FromSeconds(frame.hud.playbackTime);
-		hudData.Duration = TimeSpan::FromSeconds(frame.hud.duration);
-		hudData.Life = frame.hud.life;
-		hudData.MaxLife = frame.hud.maxLife;
-		hudData.TotalScore = frame.hud.totalScore;
-		hudData.CompletionPercent = frame.hud.completionPercent;
-		hudData.ClearBorderPercent = frame.hud.clearBorderPercent;
-		hudData.GreatBorderPercent = frame.hud.greatBorderPercent;
-		hudData.ExcellentBorderPercent = frame.hud.excellentBorderPercent;
-		hudData.EvaluatedPercent = frame.hud.evaluatedPercent;
-		hudData.SafetyTimeRemaining = frame.hud.safetyTimeRemaining;
-		hudData.OnClearPace = frame.hud.onClearPace;
-		hudData.CannotClear = frame.hud.cannotClear;
-		hudData.LifeBonusAmount = frame.hud.lifeBonusLastAmount;
-		hudData.LifeBonusElapsed = frame.hud.lifeBonusElapsed;
-		hudData.Autoplay = frame.hud.autoplay;
-		hudData.ClassicControls = session.Settings().classicControls;
-		hudData.Modifiers = frame.hud.modifiers;
-		hudData.TouchPadHeld = frame.hud.touchPadHeld;
-		hudData.TouchPadTapElapsed = frame.hud.touchPadTapElapsed;
-		hudData.Language = frame.pauseMenu.settings.language;
-		hudData.CurrentLyric = frame.hud.currentLyric;
-		hudData.BottomOffset = bottomHudOffset;
-		if (virtualWidth >= 1919.0f)
-			DrawArcadeHUD(renderer, renderHelper, hudData);
-		else
+		// drawHud=false lets the host draw the HUD in a separate top-pinned pass
+		// while this pass keeps the chart/video vertically centred.
+		const ArcadeHUDData hudData = MakeArcadeHudData(session, bottomHudOffset);
+		if (drawHud)
 		{
-			// Tablet HUD: keep text/sprites at their original pixel proportions
-			// and anchor the replacement bars to the actual virtual screen.
-			const f32 margin = 24.0f;
-			const f32 lifeWidth = (virtualWidth - margin * 2.0f) * 0.44f;
-			renderer.Draw(Render::RenderCommand2D(
-				vec2(margin, 9.0f), vec2(virtualWidth - margin * 2.0f, 115.0f),
-				vec4(0.015f, 0.025f, 0.06f, 0.83f)));
-			renderer.Draw(Render::RenderCommand2D(
-				vec2(margin, 92.0f), vec2(lifeWidth * Clamp(static_cast<f32>(hudData.Life) /
-					std::max(1, hudData.MaxLife), 0.0f, 1.0f), 12.0f),
-				vec4(0.20f, 0.9f, 0.75f, 0.95f)));
-			renderer.Draw(Render::RenderCommand2D(
-				vec2(virtualWidth - margin - lifeWidth, 92.0f),
-				vec2(lifeWidth * Clamp(static_cast<f32>(hudData.CompletionPercent / 100.0), 0.0f, 1.0f), 12.0f),
-				vec4(0.98f, 0.55f, 0.35f, 0.95f)));
-			renderHelper.WithFont36([&](const Graphics::BitmapFont& font) {
-				char numbers[128];
-				std::snprintf(numbers, sizeof(numbers), "SCORE %lld   %.2f%%",
-					static_cast<long long>(hudData.TotalScore), hudData.CompletionPercent);
-				const std::string title = std::string(hudData.SongTitle).substr(0, 40);
-				renderer.Font().DrawBorder(font, title,
-					Graphics::Transform2D(vec2(0), vec2(margin, 26), 0, vec2(0.7f), 1));
-				renderer.Font().DrawBorder(font, numbers,
-					Graphics::Transform2D(vec2(0), vec2(virtualWidth - 420.0f, 26), 0, vec2(0.64f), 1));
-			});
+			if (virtualWidth >= 1919.0f)
+				DrawArcadeHUD(renderer, renderHelper, hudData);
+			else
+			{
+				// Tablet HUD: keep text/sprites at their original pixel proportions
+				// and anchor the replacement bars to the actual virtual screen.
+				const f32 margin = 24.0f;
+				const f32 lifeWidth = (virtualWidth - margin * 2.0f) * 0.44f;
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(margin, 9.0f), vec2(virtualWidth - margin * 2.0f, 115.0f),
+					vec4(0.015f, 0.025f, 0.06f, 0.83f)));
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(margin, 92.0f), vec2(lifeWidth * Clamp(static_cast<f32>(hudData.Life) /
+						std::max(1, hudData.MaxLife), 0.0f, 1.0f), 12.0f),
+					vec4(0.20f, 0.9f, 0.75f, 0.95f)));
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(virtualWidth - margin - lifeWidth, 92.0f),
+					vec2(lifeWidth * Clamp(static_cast<f32>(hudData.CompletionPercent / 100.0), 0.0f, 1.0f), 12.0f),
+					vec4(0.98f, 0.55f, 0.35f, 0.95f)));
+				renderHelper.WithFont36([&](const Graphics::BitmapFont& font) {
+					char numbers[128];
+					std::snprintf(numbers, sizeof(numbers), "SCORE %lld   %.2f%%",
+						static_cast<long long>(hudData.TotalScore), hudData.CompletionPercent);
+					const std::string title = std::string(hudData.SongTitle).substr(0, 40);
+					renderer.Font().DrawBorder(font, title,
+						Graphics::Transform2D(vec2(0), vec2(margin, 26), 0, vec2(0.7f), 1));
+					renderer.Font().DrawBorder(font, numbers,
+						Graphics::Transform2D(vec2(0), vec2(virtualWidth - 420.0f, 26), 0, vec2(0.64f), 1));
+				});
+			}
 		}
 		if (frame.hud.modifiers.tapMode)
 		{

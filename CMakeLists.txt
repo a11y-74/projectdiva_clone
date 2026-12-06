@@ -24,9 +24,7 @@ set(BUNDLE_ASSETS
     "${ANDROID_ASSETS}/dev_rom"
     "${ANDROID_ASSETS}/classic"
     "${ANDROID_ASSETS}/sfx"
-    "${ANDROID_ASSETS}/pv_096_extreme.dsc"
-    "${ANDROID_ASSETS}/pv_096.ogg"
-    "${ANDROID_ASSETS}/pv_096.mp4")
+    "${ANDROID_ASSETS}/menu_vox_ipad.mp3")
 set_source_files_properties(${BUNDLE_ASSETS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 add_executable(ProjectDiva MACOSX_BUNDLE
     "${IOS_DIR}/main.mm"

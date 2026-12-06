@@ -38,6 +38,13 @@ public:
     void StopPreview();
     void SetPreviewGain(float gain);
     bool PreviewPlaying() const { return previewActive_.load(std::memory_order_relaxed); }
+    // Main-menu BGM: a decoded MP3 stream that loops independently of the
+    // song transport, matching Android's menu_vox.mp3 behaviour.
+    bool LoadMenuMusic(const char* path);
+    void PlayMenuMusic();
+    void StopMenuMusic();
+    void SetMenuMusicGain(float gain);
+    bool MenuMusicPlaying() const { return menuMusicActive_.load(std::memory_order_relaxed); }
     // Cuts every queued and sounding effect, e.g. when leaving a song.
     void StopSounds();
     void Play();
@@ -64,6 +71,11 @@ private:
     std::atomic<uint64_t> previewCursor_ {0};
     std::atomic<float> previewGain_ {0.55f};
     std::atomic<bool> previewActive_ {false};
+    // Main-menu music loops from its own buffer and cursor.
+    std::vector<float> menuMusic_;
+    std::atomic<uint64_t> menuMusicCursor_ {0};
+    std::atomic<float> menuMusicGain_ {0.42f};
+    std::atomic<bool> menuMusicActive_ {false};
     // Song transport. The output unit stays started while the app is active so
     // menu SFX, previews and the guide vocal are audible outside gameplay.
     std::atomic<bool> transport_ {false};
