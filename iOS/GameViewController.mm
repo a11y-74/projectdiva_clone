@@ -30,6 +30,9 @@
     bool _loading;
     bool _loadingPlayable;
     double _loadingElapsed;
+    std::string _previewPath;
+    double _previewDebounce;
+    bool _previewLoaded;
     int _videoWidth, _videoHeight;
     double _chartTime;
     double _prerollRemaining;
@@ -125,6 +128,38 @@
 - (void)uiSound:(const char*)name {
     _audio.Effect(name, 1.0f);
 }
+- (void)stopPreview {
+    _audio.StopPreview();
+    _previewPath.clear();
+    _previewLoaded = false;
+    _previewDebounce = 0.0;
+}
+- (void)updateMenuAudio:(double)dt {
+    if (!_runtime) return;
+    _audio.SetVolumes(_runtime->ButtonVolume(), _runtime->SeVolume());
+    if (_runtime->Playing() || _runtime->Screen() != 2) {
+        if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
+        return;
+    }
+    const std::string path = _runtime->PreviewAudio();
+    if (path != _previewPath) {
+        _previewPath = path;
+        _previewDebounce = 0.0;
+        _previewLoaded = false;
+        _audio.StopPreview();
+    }
+    if (path.empty() || _previewLoaded) return;
+    _previewDebounce += dt;
+    if (_previewDebounce < 0.35) return;
+    // Matches the Android port: preview from 30 s (clamped for short tracks)
+    // for 12 s, at a lower gain than the song itself.
+    if (_audio.LoadPreview(path.c_str(), 30.0, 12.0)) {
+        _audio.SetPreviewGain(0.55f);
+        _audio.PlayPreview();
+    }
+    // Either way the path is marked handled so a bad file is not retried.
+    _previewLoaded = true;
+}
 - (void)openGameFiles {
     // iOS has no public folder-picker API for an app's own Documents, but the
     // Files app exposes it because UIFileSharingEnabled is on. The private
@@ -143,6 +178,7 @@
 }
 - (void)startSelectedSong {
     if (!_runtime) return;
+    [self stopPreview];
     const auto choice = _runtime->SelectedSong();
     if (choice.chart.empty()) return;
     _runtime->SetLoading();
@@ -293,13 +329,14 @@
         _runtime->Update(_chartTime, dt);
         _audio.SetVocals(_runtime->VocalsActive());
         if (_runtime->Finished() && !_paused) [self pauseGame];
-        for (const auto& sound : _runtime->Sounds()) _audio.Effect(sound.name, sound.volume);
+        for (const auto& event : _runtime->TakeSoundEvents()) _audio.Handle(event);
         [self applyCommands];
         if (_runtime->ExitRequest()) {
             [self returnToSongs];
         }
     }
     if (_runtime && !_runtime->Playing()) _runtime->Update(0, dt);
+    [self updateMenuAudio:dt];
     glViewport(0, 0, _glView.framebufferWidth, _glView.framebufferHeight);
     // The full 4:3 surface belongs to the game; video occupies a centered,
     // uniformly scaled 16:9 region and the extension stays themed, not black.
@@ -352,7 +389,7 @@
     if (!_runtime || !_runtime->Playing()) return;
     _runtime->Retry();
     [self applyCommands];
-    if (_runtime) for (const auto& sound : _runtime->Sounds()) _audio.Effect(sound.name, sound.volume);
+    if (_runtime) for (const auto& event : _runtime->TakeSoundEvents()) _audio.Handle(event);
     _audio.Seek(std::max(0.0, _offsets.song));
     _prerollRemaining = std::max(0.0, -_offsets.song);
     if (_videoActive) _video.Seek(std::max(0.0, _offsets.movie));
@@ -363,6 +400,7 @@
 - (void)returnToSongs {
     [self pauseGame];
     _loading = NO;
+    [self stopPreview];
     _video.Close(); _videoActive = NO;
     _usmPlayer.reset(); _usmActive = NO;
     if (_runtime) _runtime->Stop();
@@ -376,11 +414,15 @@
     if (_displayLink) { [_displayLink invalidate]; _displayLink = nil; }
     if (_runtime) _runtime->Pause();
     [self pauseGame];
+    // Background: the requirement is to stop render, audio and video. Pause()
+    // only stops the song transport, so the output unit needs an explicit stop.
+    _audio.Suspend();
     [_glView finishGL];
 }
 - (void)restorePausedGame {
     NSError* error = nil;
     [AVAudioSession.sharedInstance setActive:YES error:&error];
+    _audio.ResumeOutput();
     _paused = true;
     [_glView resizeDrawable];
     [self resizeEngine];

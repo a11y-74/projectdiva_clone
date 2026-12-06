@@ -1,4 +1,5 @@
 #pragma once
+#include "PlaySession.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -16,7 +17,6 @@ struct SongChoice {
 };
 struct GameOffsets { double song = 0, movie = 0, duration = 0; };
 struct RuntimeCommand { int type = 0; bool flag = false; double time = 0; };
-struct RuntimeSound { std::string name; float volume = 1; };
 class GameRuntime {
 public:
     GameRuntime();
@@ -52,13 +52,22 @@ public:
     void Touch(float virtualX, float virtualY, int id, bool began, double chartTime);
     void Slide(int id, bool right, double chartTime);
     std::vector<RuntimeCommand> Commands();
-    std::vector<RuntimeSound> Sounds();
+    // Raw engine sound events; the host mixes them through ButtonAudio so
+    // volumes, slide/chain sound selection and fades match the arcade.
+    std::vector<PortableDsc::SoundEvent> TakeSoundEvents();
     int ExitRequest();
     bool Playing() const;
     bool Paused() const;
     bool Finished() const;
     // False after a Bad/Awful hit so the guide vocal mutes like the arcade.
     bool VocalsActive() const;
+    // 0 = title, 1 = main menu, 2 = song select, 3 = options, 4 = loading.
+    int Screen() const;
+    // OGG path of the highlighted song; empty when nothing is highlighted.
+    std::string PreviewAudio() const;
+    // Current button / SE volumes as 0..1, from the in-game settings.
+    float ButtonVolume() const;
+    float SeVolume() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -18,6 +18,11 @@ jobs:
           ./usm-test
           clang++ -std=c++17 -I iOS iOS/Layout.cpp iOS/tests/layout_test.cpp -o layout-test
           ./layout-test
+      - name: Test OGG instrumental/vocal split
+        run: |
+          clang++ -std=c++17 -O2 -I iOS -I engine/Dependencies/stb/include \
+            iOS/VorbisDecode.cpp iOS/tests/ogg_test.cpp -o ogg-test
+          ./ogg-test AndroidPort/app/src/main/assets/pv_096.ogg
       - name: Configure
         run: |
           cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \

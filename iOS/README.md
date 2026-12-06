@@ -17,27 +17,50 @@ builds and packages this tree; no iPad is available here. On-device GPU
 resource loading, touch/chart scoring, audiovisual latency and background
 safety still need device verification.
 
-Gameplay now uses the Android port's tablet layout: the 1920x1080 stage keeps
-its native proportions and is anchored to the top of the 1920x1440 virtual
-screen, while the bottom HUD (energy gauge, percentage digits, frame bottom and
-AET touch pads) is shifted down into the extra 360-unit band by
-`ArcadeHUDData::BottomOffset`. Because the stage is not rescaled, note
-trajectories and sprite sizes stay identical to the source. Frontend AET
-screens remain vertically centered at native proportions. Menu taps, note
-lanes, pause/result menus and frontend hit-testing use the same virtual
-coordinates as their drawing. This layout still needs visual confirmation on
-a real 4:3 iPad.
+Gameplay uses a vertically centred 1920x1080 stage inside the 1920x1440
+virtual screen: the chart, the PV, the pause/result screens and every HUD
+element (energy gauge, percentage digits, frame bottom, AET touch pads) keep
+their original in-stage positions, so nothing is rescaled, re-anchored or
+shifted. The free 180-unit bands above and below the stage are only used for
+the on-screen controls. Frontend AET screens are centred the same way. Menu
+taps, note lanes, pause/result menus and frontend hit-testing use the same
+virtual coordinates as their drawing. This layout still needs visual
+confirmation on a real 4:3 iPad.
 
 Alternate vocals from `pv_db.txt` are selectable on the song screen and switch
 the decoded guide-vocal track; the guide vocal mutes after Bad/Awful hits and
 returns on Cool/Fine/Safe, as on Android. The AET loading composition is shown
 while audio/PV warm up. Frontend navigation uses the original
-`se_ft_sys_*`/`se_ft_music_selector_*` sounds decoded from `se_ft.farc`, with
-the supplied menu WAVs layered on top. The PlayStation Store entry in the main
-menu opens the Files app so `Documents/mods` and `Documents/songs` are
-reachable without a Mac. Song preview audio and the title-menu voice are still
-not implemented, and pixel-exact iPad UI adaptation remains unfinished.
-**This is not a full port.**
+`se_ft_sys_*`/`se_ft_music_selector_*` sounds decoded from `se_ft.farc`. The
+PlayStation Store entry in the main menu opens the Files app so
+`Documents/mods` and `Documents/songs` are reachable without a Mac. Song
+preview audio plays from the highlighted track (30 s in, 12 s window) and the
+title-menu voice is still not implemented, and pixel-exact iPad UI adaptation
+remains unfinished. **This is not a full port.**
+
+Because an iPad has no controller, the free band under the stage also carries
+the actions the Android port puts on its side rail: BACK, UP, DOWN, VOCAL and
+START/OK are drawn there and hit-tested in the same virtual coordinates, and
+gameplay gets a visible pause button at the right end of that band. Without
+them the original AET screens are displayed but cannot be operated.
+
+Gameplay SE are mixed by `PortableDsc::ButtonAudio`, the engine mixer the
+Android port mirrors: it applies the per-sample `baseVolume` from `SfxDB`, the
+0.035 s squared anti-repeat factor, the looping chain-slide sub voice with its
+0.2 s fade, and the resolved button/slide/chain/touch samples. The previous
+iOS code played every `SoundEvent` as an unattenuated one-shot, which made
+combo hits far too loud, let slides ring for their whole sample instead of
+looping and fading, and used one hardcoded sound for every single slide.
+
+The CoreAudio output unit now starts as soon as `AudioUnitPlayer::Open()`
+succeeds and keeps running while the app is active; `Pause()` only stops the
+song transport. Previously the unit was started for a song and stopped again on
+seek, so menu SE and previews were queued into a callback that never ran and
+the whole frontend was silent. Only `Suspend()` stops the hardware, which
+happens when the app goes to the background. `iOS/tests/ogg_test.cpp` decodes
+the bundled four channel OGG in CI and asserts that the instrumental and the
+guide vocal are both present, non-silent and different, so a broken channel
+split fails the build instead of silently muting the vocal.
 Audio timeline currently counts submitted samples, not measured DAC output
 timestamps. MP4 uses background AVPlayer decode and CVOpenGLESTextureCache
 instead of blocking the UI for each VideoToolbox frame. Arbitrary mod codec
@@ -47,11 +70,10 @@ with a pinned libvpx build on a worker thread, then streamed as GLES3 YUV
 textures. Unlike MP4, this is **software decoding**; on iPad 9 PV
 frame rate and battery impact must be measured on-device. Encrypted USM,
 other codecs and high-bit-depth VP9 are rejected explicitly.
-Video defaults to uniform Aspect Fit and is top-anchored to the same
-1920x1080 stage as the chart, so notes stay over the PV instead of drifting
-against a centered letterbox. No chart/video quad is stretched horizontally.
-The temporary `Documents/config/pv_aspect_fit.txt` can be set to `fill` to
-explicitly crop the video instead.
+Video defaults to uniform Aspect Fit and is centred on the same 1920x1080
+stage as the chart, so notes stay over the PV. No chart/video quad is stretched
+horizontally. The temporary `Documents/config/pv_aspect_fit.txt` can be set to
+`fill` to explicitly crop the video instead.
 
 Assets under `AndroidPort/app/src/main/assets/{dev_rom,classic,sfx}` plus the
 sample PV/chart/OGG are copied to the iOS bundle by CMake. Ship only assets

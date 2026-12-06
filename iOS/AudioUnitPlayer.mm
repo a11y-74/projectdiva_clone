@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 namespace Comfy::IOS {
 namespace {
 bool DecodeFile(const char* path, int rate, std::vector<float>& out,
@@ -35,9 +37,15 @@ bool DecodeFile(const char* path, int rate, std::vector<float>& out,
     ExtAudioFileDispose(file);
     return ok && !out.empty();
 }
+bool ReadAllBytes(const char* path, std::vector<u8>& out) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return false;
+    out.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    return !out.empty();
+}
 }
 AudioUnitPlayer::~AudioUnitPlayer() {
-    Pause();
+    Suspend();
     if (unit_) { AudioUnitUninitialize(unit_); AudioComponentInstanceDispose(unit_); }
 }
 bool AudioUnitPlayer::Open() {
@@ -60,13 +68,21 @@ bool AudioUnitPlayer::Open() {
     fmt.mFramesPerPacket = 1;
     fmt.mBytesPerFrame = fmt.mBytesPerPacket = 8;
     AURenderCallbackStruct cb = {Render, this};
-    return AudioUnitSetProperty(unit_, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input,
+    const bool ok =
+        AudioUnitSetProperty(unit_, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input,
                0, &fmt, sizeof(fmt)) == noErr &&
-           AudioUnitSetProperty(unit_, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
+        AudioUnitSetProperty(unit_, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
                0, &cb, sizeof(cb)) == noErr && AudioUnitInitialize(unit_) == noErr;
+    mixBuffer_.assign(8192 * 2, 0);
+    // Start the output immediately so menu SFX and previews are audible before
+    // any song is loaded; the transport flag alone decides whether the song
+    // stream advances.
+    if (ok && AudioOutputUnitStart(unit_) == noErr) running_ = true;
+    return ok;
 }
 bool AudioUnitPlayer::Load(const char* path) {
     Pause();
+    StopSounds();
     if (!path) return false;
     cursor_ = 0;
     vocals_.clear();
@@ -77,11 +93,54 @@ bool AudioUnitPlayer::Load(const char* path) {
 void AudioUnitPlayer::SetVocals(bool enabled) {
     vocalTarget_.store(enabled, std::memory_order_relaxed);
 }
+void AudioUnitPlayer::SetVolumes(float buttons, float effects) {
+    game_.SetVolumes(std::clamp(buttons, 0.0f, 1.0f), std::clamp(effects, 0.0f, 1.0f));
+}
+void AudioUnitPlayer::Handle(const PortableDsc::SoundEvent& event) {
+    const unsigned write = write_.load(std::memory_order_relaxed);
+    if (write - read_.load(std::memory_order_acquire) >= events_.size()) return;
+    events_[write % events_.size()] = event;
+    write_.store(write + 1, std::memory_order_release);
+}
+void AudioUnitPlayer::Effect(const std::string& name, float gain) {
+    PortableDsc::SoundEvent event {};
+    event.type = PortableDsc::SoundEventType::OneShot;
+    event.oneShotName = name;
+    event.volume = gain;
+    Handle(event);
+}
+void AudioUnitPlayer::StopSounds() {
+    resetSounds_.store(true, std::memory_order_relaxed);
+}
+bool AudioUnitPlayer::LoadPreview(const char* path, double startSeconds, double seconds) {
+    if (!path || !*path) return false;
+    StopPreview();
+    // Fill the buffer the render callback is not reading, then flip the index.
+    const int inactive = 1 - previewIndex_.load(std::memory_order_relaxed);
+    if (!DecodeOggWindow(path, static_cast<int>(sampleRate_), startSeconds, seconds,
+            preview_[inactive]))
+        return false;
+    previewFrames_.store(preview_[inactive].size() / 2, std::memory_order_relaxed);
+    previewCursor_.store(0, std::memory_order_relaxed);
+    previewIndex_.store(inactive, std::memory_order_release);
+    return true;
+}
+void AudioUnitPlayer::PlayPreview() {
+    if (!previewFrames_.load(std::memory_order_relaxed)) return;
+    previewCursor_.store(0, std::memory_order_relaxed);
+    previewActive_.store(true, std::memory_order_relaxed);
+}
+void AudioUnitPlayer::StopPreview() {
+    previewActive_.store(false, std::memory_order_relaxed);
+}
+void AudioUnitPlayer::SetPreviewGain(float gain) {
+    previewGain_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);
+}
 bool AudioUnitPlayer::LoadEffects(const char* directory) {
-    Pause();
     if (!directory) return false;
     NSString* base = [NSString stringWithUTF8String:directory];
     NSArray<NSString*>* files = [NSFileManager.defaultManager contentsOfDirectoryAtPath:base error:nil];
+    std::vector<u8> bytes;
     for (NSString* file in files) {
         if ([file.pathExtension caseInsensitiveCompare:@"wav"] != NSOrderedSame) continue;
         std::string name = file.stringByDeletingPathExtension.UTF8String;
@@ -92,61 +151,19 @@ bool AudioUnitPlayer::LoadEffects(const char* directory) {
             name.compare(name.size() - duplicateSuffix.size(), duplicateSuffix.size(),
                 duplicateSuffix) == 0)
             name.erase(name.size() - duplicateSuffix.size());
-        EffectSample sample;
         NSString* path = [base stringByAppendingPathComponent:file];
-        if (!DecodeFile(path.UTF8String, static_cast<int>(sampleRate_), sample.pcm)) continue;
-        const auto found = names_.find(name);
-        if (found != names_.end()) effects_[found->second] = std::move(sample);
-        else {
-            names_.emplace(name, static_cast<int>(effects_.size()));
-            effects_.push_back(std::move(sample));
-        }
+        // The dev_rom bank already carries these samples with their original
+        // per-sample volumes; the loose WAVs are only a fallback.
+        if (game_.HasSource(name)) continue;
+        if (!ReadAllBytes(path.UTF8String, bytes)) continue;
+        game_.LoadWav(name, bytes.data(), bytes.size(), 1.0f);
     }
-    return !effects_.empty();
+    return game_.SourceCount() > 0;
 }
 bool AudioUnitPlayer::LoadDevRomBank() {
-    Pause();
-    PortableDsc::ButtonAudio bankAudio;
     PortableDsc::DevRomSfxBank bank;
-    if (!bank.LoadFromDevRom(bankAudio)) return false;
-    size_t loaded = 0;
-    for (const auto& entry : bankAudio.Sources()) {
-        const auto& pcm = *entry.second;
-        if (pcm.channels < 1 || pcm.rate < 1 || pcm.samples.empty()) continue;
-        const size_t frames = pcm.samples.size() / pcm.channels;
-        const size_t count = static_cast<size_t>(
-            std::ceil(static_cast<double>(frames) * sampleRate_ / pcm.rate));
-        EffectSample sample;
-        sample.pcm.resize(count * 2);
-        for (size_t i = 0; i < count; ++i) {
-            const double at = static_cast<double>(i) * pcm.rate / sampleRate_;
-            const size_t first = std::min(static_cast<size_t>(at), frames - 1);
-            const size_t next = std::min(first + 1, frames - 1);
-            const float frac = static_cast<float>(at - first);
-            for (int c = 0; c < 2; ++c) {
-                const int src = std::min(c, static_cast<int>(pcm.channels) - 1);
-                const float a = pcm.samples[first * pcm.channels + src] / 32768.0f;
-                const float b = pcm.samples[next * pcm.channels + src] / 32768.0f;
-                sample.pcm[2 * i + c] = (a + (b - a) * frac) * pcm.baseVolume;
-            }
-        }
-        const auto found = names_.find(entry.first);
-        if (found != names_.end()) effects_[found->second] = std::move(sample);
-        else {
-            names_.emplace(entry.first, static_cast<int>(effects_.size()));
-            effects_.push_back(std::move(sample));
-        }
-        ++loaded;
-    }
-    return loaded > 0;
-}
-void AudioUnitPlayer::Effect(const std::string& name, float gain) {
-    const auto found = names_.find(name);
-    if (found == names_.end()) return;
-    const unsigned write = write_.load(std::memory_order_relaxed);
-    if (write - read_.load(std::memory_order_acquire) >= events_.size()) return;
-    events_[write % events_.size()] = {found->second, gain};
-    write_.store(write + 1, std::memory_order_release);
+    if (!bank.LoadFromDevRom(game_)) return false;
+    return game_.SourceCount() > 0;
 }
 OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, const AudioTimeStamp*,
                                  UInt32, UInt32 frames, AudioBufferList* output) {
@@ -158,7 +175,8 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
     float* dest = static_cast<float*>(output->mBuffers[0].mData);
     const uint64_t available = player->pcm_.size() / 2;
     const uint64_t cursor = player->cursor_.load(std::memory_order_relaxed);
-    const uint64_t count = std::min<uint64_t>(frames, available > cursor ? available - cursor : 0);
+    const uint64_t count = player->transport_.load(std::memory_order_relaxed) ?
+        std::min<uint64_t>(frames, available > cursor ? available - cursor : 0) : 0;
     if (count) std::memcpy(dest, player->pcm_.data() + cursor * 2, count * 2 * sizeof(float));
     // Four channel source: channels 2/3 are the guide vocal. Fade between
     // on/off states so toggling vocals never clicks.
@@ -177,34 +195,61 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
         }
     }
     player->cursor_.store(cursor + count, std::memory_order_release);
+    // Menu preview loops inside its decoded window and is independent of the
+    // song transport, so it keeps playing while browsing the song list.
+    if (player->previewActive_.load(std::memory_order_relaxed)) {
+        const auto& window = player->preview_[player->previewIndex_.load(std::memory_order_acquire)];
+        const uint64_t previewFrames = player->previewFrames_.load(std::memory_order_relaxed);
+        if (previewFrames && window.size() >= previewFrames * 2) {
+            const float gain = player->previewGain_.load(std::memory_order_relaxed);
+            uint64_t at = player->previewCursor_.load(std::memory_order_relaxed);
+            for (UInt32 i = 0; i < frames; ++i) {
+                if (at >= previewFrames) at = 0;
+                dest[i * 2] += window[at * 2] * gain;
+                dest[i * 2 + 1] += window[at * 2 + 1] * gain;
+                ++at;
+            }
+            player->previewCursor_.store(at, std::memory_order_relaxed);
+        }
+    }
+    // Drain queued engine events on the render thread, then let ButtonAudio mix
+    // them: it applies the SfxDB base volume, the 0.035 s anti-repeat factor,
+    // the looping chain-slide sub voice and the resolved slide/touch samples.
+    if (player->resetSounds_.exchange(false, std::memory_order_relaxed))
+        player->game_.StopAll();
     unsigned read = player->read_.load(std::memory_order_relaxed);
     const unsigned write = player->write_.load(std::memory_order_acquire);
     while (read != write) {
-        const auto e = player->events_[read++ % player->events_.size()];
-        for (auto& voice : player->voices_) {
-            if (voice.sample < 0 || voice.frame >= player->effects_[voice.sample].pcm.size() / 2) {
-                voice = {e.sample, 0, e.gain}; break;
-            }
-        }
+        player->game_.Handle(player->events_[read % player->events_.size()], player->clock_);
+        ++read;
     }
     player->read_.store(read, std::memory_order_release);
-    for (auto& voice : player->voices_) {
-        if (voice.sample < 0) continue;
-        const auto& pcm = player->effects_[voice.sample].pcm;
-        for (UInt32 i = 0; i < frames && voice.frame < pcm.size() / 2; ++i, ++voice.frame) {
-            dest[i * 2] += pcm[voice.frame * 2] * voice.gain;
-            dest[i * 2 + 1] += pcm[voice.frame * 2 + 1] * voice.gain;
-        }
-        if (voice.frame >= pcm.size() / 2) voice.sample = -1;
+    player->clock_ += static_cast<double>(frames) / player->sampleRate_;
+    if (player->mixBuffer_.size() >= static_cast<size_t>(frames) * 2) {
+        player->game_.Mix(player->mixBuffer_.data(), frames,
+            static_cast<u32>(player->sampleRate_));
+        for (UInt32 i = 0; i < frames * 2; ++i)
+            dest[i] += static_cast<float>(player->mixBuffer_[i]) / 32768.0f;
     }
     for (UInt32 i = 0; i < frames * 2; ++i) dest[i] = std::clamp(dest[i], -1.0f, 1.0f);
     return noErr;
 }
 void AudioUnitPlayer::Play() {
+    transport_.store(true, std::memory_order_relaxed);
     if (unit_ && !running_ && AudioOutputUnitStart(unit_) == noErr) running_ = true;
 }
 void AudioUnitPlayer::Pause() {
+    // The output unit deliberately keeps running: menu SFX, the song-select
+    // preview and the guide vocal are all mixed by this same callback. Only
+    // Suspend() stops the hardware, and that only happens in the background.
+    transport_.store(false, std::memory_order_relaxed);
+}
+void AudioUnitPlayer::Suspend() {
+    Pause();
     if (unit_ && running_) { AudioOutputUnitStop(unit_); running_ = false; }
+}
+void AudioUnitPlayer::ResumeOutput() {
+    if (unit_ && !running_ && AudioOutputUnitStart(unit_) == noErr) running_ = true;
 }
 void AudioUnitPlayer::Seek(double s) {
     Pause();

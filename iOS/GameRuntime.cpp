@@ -47,6 +47,74 @@ struct GameRuntime::Impl {
             frontend.songCursor >= static_cast<int>(visibleSongs.size())) return nullptr;
         return &songs[visibleSongs[frontend.songCursor]];
     }
+    // On-screen controls for the 360-unit band below the 1080 stage. The
+    // Android port puts the same actions on a side rail; a 4:3 iPad has no
+    // controller, so without these the AET menus are unplayable.
+    struct Control { float x0, y0, x1, y1; const char* label; int action; };
+    std::vector<Control> Controls() const {
+        std::vector<Control> out;
+        const auto add = [&out](float x0, float x1, float y0, float y1,
+                                const char* label, int action) {
+            out.push_back({x0, y0, x1, y1, label, action});
+        };
+        using Mode = PortableDsc::FrontendMode;
+        switch (frontend.mode) {
+        case Mode::Title:
+            add(1600, 1880, 1100, 1240, "START", 22);
+            break;
+        case Mode::MainMenu:
+            add(40, 240, 1100, 1240, "BACK", 5);
+            add(700, 880, 1100, 1165, "UP", 20);
+            add(700, 880, 1175, 1240, "DOWN", 21);
+            add(1600, 1880, 1100, 1240, "OK", 22);
+            break;
+        case Mode::SongSelect:
+            add(40, 240, 1100, 1240, "BACK", 5);
+            add(700, 880, 1100, 1165, "UP", 20);
+            add(700, 880, 1175, 1240, "DOWN", 21);
+            if (!frontend.alternateSongLabel.empty())
+                add(920, 1200, 1100, 1240, "VOCAL", 8);
+            add(1600, 1880, 1100, 1240, "START", 23);
+            break;
+        case Mode::Options:
+            add(40, 240, 1100, 1240, "BACK", 5);
+            add(700, 880, 1100, 1165, "UP", 20);
+            add(700, 880, 1175, 1240, "DOWN", 21);
+            add(1600, 1880, 1100, 1240, "OK", 22);
+            break;
+        default:
+            break;
+        }
+        return out;
+    }
+    int HitControl(float x, float y) const {
+        for (const auto& control : Controls())
+            if (x >= control.x0 && x <= control.x1 && y >= control.y0 && y <= control.y1)
+                return control.action;
+        return -1;
+    }
+    void DrawControls(Render::Renderer2D& target,
+                      Studio::Editor::TargetRenderHelper& helper) const {
+        const auto controls = Controls();
+        if (controls.empty()) return;
+        target.Draw(Render::RenderCommand2D(vec2(0.0f, 1080.0f), vec2(1920.0f, 180.0f),
+            vec4(0.004f, 0.035f, 0.075f, 0.94f)));
+        for (const auto& control : controls) {
+            const vec2 origin(control.x0, control.y0);
+            const vec2 size(control.x1 - control.x0, control.y1 - control.y0);
+            target.Draw(Render::RenderCommand2D(origin, size, vec4(0.20f, 0.62f, 0.68f, 0.90f)));
+            target.Draw(Render::RenderCommand2D(origin + vec2(3.0f), size - vec2(6.0f),
+                vec4(0.03f, 0.10f, 0.15f, 0.96f)));
+            helper.WithFont36([&](const auto& font) {
+                const std::string label = control.label;
+                constexpr f32 scale = 1.15f;
+                const vec2 text = target.Font().Measure(font, label) * scale;
+                const vec2 center = origin + size * 0.5f;
+                target.Font().DrawBorder(font, label,
+                    Graphics::Transform2D(vec2(0.0f), center - text * 0.5f, 0.0f, vec2(scale), 1.0f));
+            });
+        }
+    }
     void RefreshAlternate() {
         const auto* song = CurrentChoice();
         if (!song) { frontend.alternateSongLabel.clear(); alternateIndex = 0; return; }
@@ -345,6 +413,15 @@ int GameRuntime::MenuTouch(float x, float y) {
     auto& f = p.frontend;
     using Mode = PortableDsc::FrontendMode;
     using Kind = PortableDsc::FrontendHitKind;
+    switch (p.HitControl(x, y)) {
+    case 5: MenuAction(5); return 5;
+    case 20: MenuScroll(-1); return 4;
+    case 21: MenuScroll(1); return 4;
+    case 8: MenuAction(8); return 6;
+    case 23: return 1;
+    case 22: MenuAction(4); return f.mode == Mode::Title ? 7 : 4;
+    default: break;
+    }
     if (f.mode == Mode::Title) { MenuAction(4); return 7; }
     if (y >= 1015 && x >= 1730) { MenuAction(5); return 5; }
     const auto hit = PortableDsc::HitTestFrontendUI(*p.helper, f, vec2(x, y));
@@ -422,21 +499,34 @@ void GameRuntime::Update(double time, double dt) {
     }
 }
 bool GameRuntime::VocalsActive() const { return impl_->vocalActive; }
+int GameRuntime::Screen() const { return static_cast<int>(impl_->frontend.mode); }
+std::string GameRuntime::PreviewAudio() const {
+    const auto* song = impl_->CurrentChoice();
+    return song ? song->audio : std::string();
+}
+float GameRuntime::ButtonVolume() const {
+    return std::clamp(impl_->frontend.settings.buttonVolume / 100.0f, 0.0f, 1.0f);
+}
+float GameRuntime::SeVolume() const {
+    return std::clamp(impl_->frontend.settings.seVolume / 100.0f, 0.0f, 1.0f);
+}
 void GameRuntime::Draw(bool drawBackground) {
     auto& p = *impl_;
     if (!p.backend || !p.renderer || !p.target) return;
     p.target->Param.Clear = drawBackground;
     p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
-    // The gameplay stage is top-anchored: 1920x1080 keeps its native aspect
-    // and the 360 extra units below hold the anchored bottom HUD. Frontend
-    // screens stay vertically centered like the original 16:9 presentation.
+    // The 1920x1080 stage is centred vertically in the taller 4:3 surface for
+    // gameplay, frontend and result screens alike, so the chart, the PV and the
+    // HUD keep their original relative positions. The free band above and below
+    // the stage only holds the touch controls.
     const bool frontendMode = p.game == nullptr || p.loadingScreen;
     const vec2 savedCamera = p.camera.Position;
-    if (frontendMode)
-        p.camera.Position.y -= std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
+    p.camera.Position.y -= std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
     p.renderer->Begin(p.camera, *p.target);
-    if (frontendMode) PortableDsc::DrawFrontendUI(*p.renderer, *p.helper, p.frontend);
-    else
+    if (frontendMode) {
+        PortableDsc::DrawFrontendUI(*p.renderer, *p.helper, p.frontend);
+        p.DrawControls(*p.renderer, *p.helper);
+    } else {
         PortableDsc::RenderPlaySessionFrame(*p.game, *p.renderer, *p.helper, *p.helperEx,
             drawBackground, [&](Render::Renderer2D& target) {
                 for (int i = 0; i < 4; ++i) {
@@ -444,11 +534,29 @@ void GameRuntime::Draw(bool drawBackground) {
                     const float size = std::min(p.layout.width / 4.0f - 28.0f, 182.0f);
                     target.Draw(Render::RenderCommand2D(
                         Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                        vec2(p.layout.PadCenterX(i, 4), p.layout.height - 155.0f),
+                        vec2(p.layout.PadCenterX(i, 4), 1080.0f - 155.0f),
                         0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                         Graphics::AetBlendMode::Normal, 0.88f));
                 }
-            }, 1920.0f, std::max(0.0f, p.layout.height - 1080.0f));
+            }, 1920.0f, 0.0f);
+        // Visible pause affordance in the free band under the stage.
+        const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
+        if (band > 0.0f) {
+            const vec2 origin(1780.0f, 1100.0f);
+            const vec2 size(126.0f, 140.0f);
+            p.renderer->Draw(Render::RenderCommand2D(origin, size, vec4(0.20f, 0.62f, 0.68f, 0.90f)));
+            p.renderer->Draw(Render::RenderCommand2D(origin + vec2(3.0f), size - vec2(6.0f),
+                vec4(0.03f, 0.10f, 0.15f, 0.96f)));
+            p.helper->WithFont36([&](const auto& font) {
+                const std::string label = "II";
+                constexpr f32 scale = 1.25f;
+                const vec2 text = p.renderer->Font().Measure(font, label) * scale;
+                p.renderer->Font().DrawBorder(font, label,
+                    Graphics::Transform2D(vec2(0.0f), origin + size * 0.5f - text * 0.5f,
+                        0.0f, vec2(scale), 1.0f));
+            });
+        }
+    }
     p.renderer->End();
     p.camera.Position = savedCamera;
 }
@@ -497,7 +605,11 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
         impl_->game->ClickResultMenu(x, stageY); return;
     }
     if (stageY < 110 && x > 1920 - 170) { Pause(); return; }
-    if (stageY >= 432.0f && stageY <= impl_->layout.height) {
+    // Visible pause button drawn at the right end of the bottom band.
+    if (stageY >= 1080.0f && x >= 1770.0f) { Pause(); return; }
+    // Note lanes live inside the 1080 stage, which is centred on screen; the
+    // band below it only holds the pause button.
+    if (stageY >= 432.0f && stageY <= 1080.0f) {
         const int lane = std::clamp(static_cast<int>(x * 4 / 1920.0f), 0, 3);
         Press(id, 1 << lane, time);
         return;
@@ -521,31 +633,9 @@ std::vector<RuntimeCommand> GameRuntime::Commands() {
     }
     return out;
 }
-std::vector<RuntimeSound> GameRuntime::Sounds() {
-    std::vector<RuntimeSound> sounds;
-    if (!impl_->game) return sounds;
-    for (const auto& event : impl_->game->TakeSoundEvents()) {
-        std::string name;
-        using Type = PortableDsc::SoundEventType;
-        switch (event.type) {
-        case Type::Button: name = "01_button1"; break;
-        case Type::Slide: name = "slide_button08"; break;
-        case Type::ChainStart: name = "slide_long02a"; break;
-        case Type::ChainSuccess: name = "slide_ok03"; break;
-        case Type::ChainFailure: name = "slide_ng03"; break;
-        case Type::SliderTouch: {
-            char file[32];
-            std::snprintf(file, sizeof(file), "slide_windchime_%02d",
-                std::clamp(event.sliderTouchIndex, 1, 32));
-            name = file;
-            break;
-        }
-        case Type::OneShot: name = event.oneShotName; break;
-        default: break;
-        }
-        if (!name.empty()) sounds.push_back({std::move(name), event.volume});
-    }
-    return sounds;
+std::vector<PortableDsc::SoundEvent> GameRuntime::TakeSoundEvents() {
+    if (!impl_->game) return {};
+    return impl_->game->TakeSoundEvents();
 }
 int GameRuntime::ExitRequest() { return impl_->game ? static_cast<int>(impl_->game->TakeExitRequest()) : 0; }
 bool GameRuntime::Playing() const {
