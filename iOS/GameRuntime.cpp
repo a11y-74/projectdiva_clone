@@ -518,16 +518,23 @@ void GameRuntime::Draw(bool drawBackground) {
         // screen; this pass keeps only the centred chart/video/menus.
         PortableDsc::RenderPlaySessionFrame(*p.game, *p.renderer, *p.helper, *p.helperEx,
             drawBackground, [&](Render::Renderer2D& target) {
-                for (int i = 0; i < 4; ++i) {
-                    if (!p.pads[i]) continue;
-                    const float size = std::min(p.layout.width / 4.0f - 32.0f, 260.0f);
-                    target.Draw(Render::RenderCommand2D(
-                        Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                        vec2(p.layout.PadCenterX(i, 4), 1180.0f),
-                        0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
-                        Graphics::AetBlendMode::Normal, 0.88f));
+                if (p.game->Settings().classicControls) {
+                    for (int i = 0; i < 4; ++i) {
+                        if (!p.pads[i]) continue;
+                        const float size = std::min(p.layout.width / 4.0f - 32.0f, 260.0f);
+                        target.Draw(Render::RenderCommand2D(
+                            Render::TexSamplerView(p.pads[i].get()), vec2(122),
+                            vec2(p.layout.PadCenterX(i, 4), 1228.0f),
+                            0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
+                            Graphics::AetBlendMode::Normal, 0.88f));
+                    }
                 }
-            }, 1920.0f, 0.0f, false);
+                // AET pads use the same bottom alignment, but are queued here
+                // rather than in the later HUD pass so notes and menus cover them.
+                auto padsHud = PortableDsc::MakeArcadeHudData(*p.game, 48.0f - band);
+                padsHud.PadsOnly = true;
+                PortableDsc::DrawArcadeHUD(target, *p.helper, padsHud);
+            }, 1920.0f, 0.0f, false, true);
     }
     p.renderer->End();
 
@@ -540,7 +547,9 @@ void GameRuntime::Draw(bool drawBackground) {
         p.renderer->Begin(p.camera, *p.target);
         // With a separate top-pinned HUD pass the energy gauge/progress must
         // keep its original arcade position, not be shifted into the stage.
-        PortableDsc::RenderArcadeHud(*p.game, *p.renderer, *p.helper, 0.0f);
+        auto hud = PortableDsc::MakeArcadeHudData(*p.game);
+        hud.DrawPads = false;
+        PortableDsc::DrawArcadeHUD(*p.renderer, *p.helper, hud);
         PortableDsc::ChromeState pauseState;
         pauseState.ShowPause = true;
         PortableDsc::DrawChrome(*p.renderer, *p.helper, pauseState, p.chrome, false);
@@ -606,9 +615,10 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
         if (doubleTap) { Pause(); p.pauseTapPending = false; }
         return;
     }
-    // Four tap lanes; the yellow upper strip (stage y < 432) is the slide
-    // region. Boundaries and the 432 start height match AndroidPort TapLane().
-    if (x >= 0.0f && x <= 1920.0f && stageY >= 432.0f && stageY <= 1080.0f) {
+    // The four lanes start at the horizontal boundary shown in the tablet
+    // reference (physical y = band + 714); the upper area is not a tap lane.
+    // They extend through the lower letterbox band to the bottom of the screen.
+    if (x >= 0.0f && x <= 1920.0f && stageY >= 714.0f && y <= p.layout.height) {
         const int lane = x < 480.0f ? 0 : x < 960.0f ? 1 : x < 1440.0f ? 2 : 3;
         Press(id, 1 << lane, time);
     }

@@ -32,6 +32,10 @@ namespace Comfy::PortableDsc
 		// elements (energy gauge, percentage digits, touch pads) are shifted
 		// down by this amount instead of being stretched.
 		f32 BottomOffset = 0.0f;
+		// Allow tablet hosts to paint touch pads beneath notes and popups,
+		// while keeping the rest of the HUD in a separate top-pinned pass.
+		bool PadsOnly = false;
+		bool DrawPads = true;
 		std::array<bool, 4> TouchPadHeld {};
 		std::array<f32, 4> TouchPadTapElapsed { -1.0f, -1.0f, -1.0f, -1.0f };
 		UiLanguage Language = UiLanguage::English;
@@ -136,5 +140,6 @@ namespace Comfy::PortableDsc
 		const std::function<void(Render::Renderer2D&)>& drawClassicPads = {},
 		f32 virtualWidth = 1920.0f,
 		f32 bottomHudOffset = 0.0f,
-		bool drawHud = true);
+		bool drawHud = true,
+		bool drawPadsForAllControls = false);
 }

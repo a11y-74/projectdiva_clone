@@ -1329,6 +1329,11 @@ namespace Comfy::Studio::Editor
 				return;
 
 			const auto playbackFrame = hud.PlaybackTime.ToFrames();
+			if (hud.PadsOnly)
+			{
+				DrawArcadeTouchPads(renderer, hud, playbackFrame);
+				return;
+			}
 			const bool isMixUi = appliedMixMode;
 			const bool inDanger = (hud.SafetyTimeRemaining <= 0.0 && hud.Life > 0 && hud.Life <= 64);
 			const Graphics::Transform2D bottomShift(vec2(0.0f, hud.BottomOffset));
@@ -1581,8 +1586,15 @@ namespace Comfy::Studio::Editor
 			}
 
 			// 5. Touch / Tap Mode Bottom Pads (aet_gam_cmn touch_pad_*: ed_in is off.pic, st_lp..ed_lp is on.pic)
-			if (tapMode && !hud.ClassicControls)
+			if (hud.DrawPads)
+				DrawArcadeTouchPads(renderer, hud, playbackFrame);
+		}
+
+		void DrawArcadeTouchPads(Render::Renderer2D& renderer, const PortableDsc::ArcadeHUDData& hud, frame_t playbackFrame) const
+		{
+			if (hud.Modifiers.tapMode && !hud.ClassicControls)
 			{
+				const Graphics::Transform2D bottomShift(vec2(0.0f, hud.BottomOffset));
 				for (size_t i = 0; i < 4; ++i)
 				{
 					if (layers.TouchPads[i] == nullptr)

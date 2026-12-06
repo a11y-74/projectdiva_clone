@@ -79,7 +79,8 @@ namespace Comfy::PortableDsc
 		const std::function<void(Render::Renderer2D&)>& drawClassicPads,
 		f32 virtualWidth,
 		f32 bottomHudOffset,
-		bool drawHud)
+		bool drawHud,
+		bool drawPadsForAllControls)
 	{
 		using namespace Studio::Editor;
 		const auto& frame = session.Frame();
@@ -112,7 +113,7 @@ namespace Comfy::PortableDsc
 		// In tap mode the large pad sprites live under every flying note and
 		// under the pause/result popups. Draw them before queueing targets so
 		// the later flush definitely paints notes on top.
-		if (frame.hud.modifiers.tapMode && session.Settings().classicControls && drawClassicPads)
+		if (frame.hud.modifiers.tapMode && (session.Settings().classicControls || drawPadsForAllControls) && drawClassicPads)
 			drawClassicPads(renderer);
 
 		if (frame.holdInfo.active)
