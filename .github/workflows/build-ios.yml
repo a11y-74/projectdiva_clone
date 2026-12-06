@@ -25,18 +25,18 @@ jobs:
         run: |
           xcodebuild -project build-ios/ProjectDiva.xcodeproj -scheme ProjectDiva \
             -configuration Release -sdk iphoneos -arch arm64 build \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-            CONFIGURATION_BUILD_DIR="$PWD/build-out"
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
       - name: Package
         run: |
-          test -d build-out/ProjectDiva.app
-          plutil -lint build-out/ProjectDiva.app/Info.plist
-          test -f build-out/ProjectDiva.app/pv_096_extreme.dsc
-          test -d build-out/ProjectDiva.app/dev_rom
-          test -d build-out/ProjectDiva.app/sfx
-          xcrun dwarfdump --uuid build-out/ProjectDiva.app/ProjectDiva | grep arm64
+          app="$(find build-ios -type d -name ProjectDiva.app -print -quit)"
+          test -n "$app"
+          plutil -lint "$app/Info.plist"
+          test -f "$app/pv_096_extreme.dsc"
+          test -d "$app/dev_rom"
+          test -d "$app/sfx"
+          xcrun dwarfdump --uuid "$app/ProjectDiva" | grep arm64
           mkdir -p Payload
-          cp -R build-out/ProjectDiva.app Payload/
+          cp -R "$app" Payload/
           zip -qr ProjectDiva-iPadOS.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
