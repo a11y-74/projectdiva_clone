@@ -45,7 +45,7 @@
     fitConfig = [fitConfig stringByAppendingPathComponent:@"config/pv_aspect_fit.txt"];
     NSString* value = [[NSString stringWithContentsOfFile:fitConfig
         encoding:NSUTF8StringEncoding error:nil] lowercaseString];
-    _pvAspectFill = ![value hasPrefix:@"1"] && ![value hasPrefix:@"true"];
+    _pvAspectFill = [value hasPrefix:@"fill"];
     _audio.Open();
     NSString* effectsPath = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"sfx"];
     _audio.LoadEffects(effectsPath.UTF8String);
@@ -164,7 +164,7 @@
 - (void)resizeEngine {
     if (!_runtime || _glView.bounds.size.height <= 0) return;
     const UIEdgeInsets insets = _glView.safeAreaInsets;
-    const float unit = 1080.0f / _glView.bounds.size.height;
+    const float unit = 1920.0f / _glView.bounds.size.width;
     _runtime->Resize(_glView.framebufferWidth, _glView.framebufferHeight,
         insets.left * unit, insets.right * unit,
         insets.top * unit, insets.bottom * unit);
@@ -228,7 +228,9 @@
     }
     if (_runtime && !_runtime->Playing()) _runtime->Update(0, dt);
     glViewport(0, 0, _glView.framebufferWidth, _glView.framebufferHeight);
-    glClearColor(0, 0, 0, 1);
+    // The full 4:3 surface belongs to the game; video occupies a centered,
+    // uniformly scaled 16:9 region and the extension stays themed, not black.
+    glClearColor(0.004f, 0.035f, 0.075f, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     bool videoVisible = false;
     if (_videoActive && _runtime && _runtime->Playing() &&
@@ -331,7 +333,7 @@
             if (std::abs(dy) > 65.0f && std::abs(dy) > std::abs(dx))
                 _runtime->MenuScroll(-static_cast<int>(std::clamp(std::round(dy / 55.0f), -6.0f, 6.0f)));
             else if (std::abs(dx) > 85.0f) _runtime->MenuAction(dx < 0 ? 3 : 2);
-            else if (_runtime->MenuTouch(x + (1920.0f - layout.width) * 0.5f, y))
+            else if (_runtime->MenuTouch(x, y - std::max(0.0f, layout.height - 1080.0f) * 0.5f))
                 [self startSelectedSong];
             continue;
         }

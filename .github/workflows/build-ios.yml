@@ -16,6 +16,8 @@ jobs:
         run: |
           clang++ -std=c++17 -I iOS iOS/UsmVideo.cpp iOS/tests/usm_test.cpp -o usm-test
           ./usm-test
+          clang++ -std=c++17 -I iOS iOS/Layout.cpp iOS/tests/layout_test.cpp -o layout-test
+          ./layout-test
       - name: Configure
         run: |
           cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \

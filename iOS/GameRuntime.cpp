@@ -323,11 +323,12 @@ void GameRuntime::Draw(bool drawBackground) {
     auto& p = *impl_;
     if (!p.backend || !p.renderer || !p.target) return;
     p.target->Param.Clear = drawBackground;
-    p.target->Param.ClearColor = vec4(0, 0, 0, 1);
-    // Keep AET geometry at its native 1920x1080 aspect. On 4:3 crop the
-    // horizontal edges, never stretch the scene or introduce top/bottom bars.
+    p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
+    // Source art and chart occupy a centered 1920x1080 region at native
+    // proportions; taller displays add space above/below, not a scaled chart.
     const vec2 gameplayCamera = p.camera.Position;
-    if (!p.game) p.camera.Position.x += (1920.0f - p.layout.width) * p.camera.Zoom * 0.5f;
+    p.camera.Position.y -= std::max(0.0f, p.layout.height - 1080.0f) *
+                           p.camera.Zoom * 0.5f;
     p.renderer->Begin(p.camera, *p.target);
     if (!p.game) PortableDsc::DrawFrontendUI(*p.renderer, *p.helper, p.frontend);
     else
@@ -338,11 +339,13 @@ void GameRuntime::Draw(bool drawBackground) {
                     const float size = std::min(p.layout.width / 4.0f - 28.0f, 182.0f);
                     target.Draw(Render::RenderCommand2D(
                         Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                        vec2(p.layout.PadCenterX(i, 4), p.layout.height - 155.0f),
+                        vec2(p.layout.PadCenterX(i, 4),
+                             p.layout.height - 155.0f -
+                             std::max(0.0f, p.layout.height - 1080.0f) * 0.5f),
                         0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                         Graphics::AetBlendMode::Normal, 0.88f));
                 }
-            }, p.layout.width);
+            }, 1920.0f);
     p.renderer->End();
     p.camera.Position = gameplayCamera;
 }
@@ -379,15 +382,16 @@ void GameRuntime::Slide(int id, bool right, double time) {
 void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
     if (!impl_->game) return;
     if (!began) { Release(id, time); return; }
+    const float stageY = y - std::max(0.0f, impl_->layout.height - 1080.0f) * 0.5f;
     if (impl_->game->Frame().pauseMenu.active) {
-        impl_->game->ClickPauseMenu(x, y); return;
+        impl_->game->ClickPauseMenu(x, stageY); return;
     }
     if (impl_->game->Frame().resultMenu.active) {
-        impl_->game->ClickResultMenu(x, y); return;
+        impl_->game->ClickResultMenu(x, stageY); return;
     }
-    if (y < 110 && x > impl_->layout.width - 170) { Pause(); return; }
-    if (y >= impl_->layout.height - 310.0f) {
-        const int lane = std::clamp(static_cast<int>(x * 4 / impl_->layout.width), 0, 3);
+    if (stageY < 110 && x > 1920 - 170) { Pause(); return; }
+    if (stageY >= 770.0f && stageY <= 1080.0f) {
+        const int lane = std::clamp(static_cast<int>(x * 4 / 1920.0f), 0, 3);
         Press(id, 1 << lane, time);
         return;
     }
@@ -395,7 +399,7 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
     int type = -1;
     for (const auto& item : impl_->game->Frame().targets) {
         const float dx = x - impl_->layout.ChartX(item.target.x);
-        const float dy = y - item.target.y;
+        const float dy = stageY - item.target.y;
         const float squared = dx * dx + dy * dy;
         if (squared < best) { best = squared; type = static_cast<int>(item.target.type); }
     }

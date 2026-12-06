@@ -19,8 +19,9 @@ touch/chart scoring, audiovisual latency and background safety still need
 device verification. The HUD
 has a compact 4:3 variant and the note X positions are remapped; the original
 pause/result AET art and trajectories may still need layout corrections.
-The original 1920x1080 AET frontend is currently centered and cropped to
-4:3, not fully re-laid out; edge controls may be clipped. Alternate songs,
+The original 1920x1080 AET frontend is currently centered at native proportions
+in the taller 4:3 viewport; no horizontal squeeze/crop is applied. The added
+top/bottom space still needs native AET artwork and HUD anchors. Alternate songs,
 preview audio, loading composition and pixel-exact iPad UI adaptation remain
 unfinished. **This is not a full port.**
 Audio timeline currently counts submitted samples, not measured DAC output
@@ -33,8 +34,10 @@ with a pinned libvpx build on a worker thread, then streamed as GLES3 YUV
 textures. Unlike MP4, this is **software decoding**; on iPad 9 PV
 frame rate and battery impact must be measured on-device. Encrypted USM,
 other codecs and high-bit-depth VP9 are rejected explicitly.
-Video defaults to Aspect Fill; write `1` to
-`Documents/config/pv_aspect_fit.txt` to choose Aspect Fit, then restart.
+Video defaults to uniform Aspect Fit, centered in the native full-screen 4:3
+game surface. No chart/video quad is stretched horizontally. The temporary
+`Documents/config/pv_aspect_fit.txt` can be set to `fill` to explicitly crop
+the video instead.
 
 Assets under `AndroidPort/app/src/main/assets/{dev_rom,classic,sfx}` plus the
 sample PV/chart/OGG are copied to the iOS bundle by CMake. Ship only assets

@@ -2,14 +2,13 @@
 #include <algorithm>
 namespace Comfy::IOS {
 Layout Layout::FromFramebuffer(int w, int h, float l, float r, float t, float b) {
-    const float width = h > 0 ? 1080.0f * w / h : 1440.0f;
-    return {width, 1080.0f, l, r, t, b};
+    // Keep the source game's 1920 horizontal units and uniform pixel scale.
+    // A 4:3 iPad has 1440 vertical units, not a squeezed 1440x1080 game.
+    const float height = w > 0 ? 1920.0f * h / w : 1080.0f;
+    return {1920.0f, height, l, r, t, b};
 }
 float Layout::ChartX(float x) const {
-    // Preliminary transform only; moving trajectories and sprite bounds must
-    // be transformed as a group when the runtime is connected.
-    const float inset = 64.0f;
-    return inset + x / 1920.0f * (width - 2 * inset);
+    return x;
 }
 float Layout::TouchX(float x, int w) const { return w > 0 ? x * width / w : 0; }
 float Layout::TouchY(float y, int h) const { return h > 0 ? y * height / h : 0; }
