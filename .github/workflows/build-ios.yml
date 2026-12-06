@@ -1,0 +1,45 @@
+name: iPadOS unsigned IPA
+on:
+  push:
+    branches: [main, ios-port]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build VP9 decoder for USM
+        run: bash iOS/build-libvpx.sh
+      - name: Test USM demultiplexer
+        run: |
+          clang++ -std=c++17 -I iOS iOS/UsmVideo.cpp iOS/tests/usm_test.cpp -o usm-test
+          ./usm-test
+      - name: Configure
+        run: |
+          cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+      - name: Build unsigned application
+        run: |
+          xcodebuild -project build-ios/ProjectDiva.xcodeproj -scheme ProjectDiva \
+            -configuration Release -sdk iphoneos -arch arm64 build \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/build-out"
+      - name: Package
+        run: |
+          test -d build-out/ProjectDiva.app
+          plutil -lint build-out/ProjectDiva.app/Info.plist
+          test -f build-out/ProjectDiva.app/pv_096_extreme.dsc
+          test -d build-out/ProjectDiva.app/dev_rom
+          test -d build-out/ProjectDiva.app/sfx
+          xcrun dwarfdump --uuid build-out/ProjectDiva.app/ProjectDiva | grep arm64
+          mkdir -p Payload
+          cp -R build-out/ProjectDiva.app Payload/
+          zip -qr ProjectDiva-iPadOS.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProjectDiva-iPadOS-ipa
+          path: ProjectDiva-iPadOS.ipa
+          if-no-files-found: error

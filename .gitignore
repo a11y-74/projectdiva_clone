@@ -1,0 +1,16 @@
+/build-ios/
+/build-out/
+/Payload/
+/*.ipa
+/third_party/libvpx/
+/usm-test
+/PortableDsc/build-pc/
+/PortableDsc/build/
+/AndroidPort/.gradle/
+/AndroidPort/build/
+/AndroidPort/app/build/
+/AndroidPort/prebuilt/
+/AndroidPort/backup/
+**/__pycache__/
+*.pyc
+.DS_Store
