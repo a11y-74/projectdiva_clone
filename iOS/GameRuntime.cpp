@@ -26,6 +26,12 @@ struct GameRuntime::Impl {
     std::vector<size_t> visibleSongs;
     PortableDsc::RenderFrontendData frontend;
     int optionsReturnScreen = 1;
+    int alternateIndex = 0;
+    int alternatePv = -1;
+    std::string alternateRoot;
+    bool openDocumentsRequested = false;
+    bool vocalActive = true;
+    bool loadingScreen = false;
     std::unique_ptr<PortableDsc::PlaySession> game;
     std::shared_ptr<Android::Gles3Render2DBackend> backend;
     std::unique_ptr<Render::Renderer2D> renderer;
@@ -36,6 +42,23 @@ struct GameRuntime::Impl {
     Render::Camera2D camera;
     Layout layout = Layout::FromFramebuffer(2160, 1620);
     int width = 2160, height = 1620;
+    const SongChoice* CurrentChoice() const {
+        if (frontend.songCursor < 0 ||
+            frontend.songCursor >= static_cast<int>(visibleSongs.size())) return nullptr;
+        return &songs[visibleSongs[frontend.songCursor]];
+    }
+    void RefreshAlternate() {
+        const auto* song = CurrentChoice();
+        if (!song) { frontend.alternateSongLabel.clear(); alternateIndex = 0; return; }
+        if (alternatePv != song->pvId || alternateRoot != song->artworkRoot) {
+            alternatePv = song->pvId; alternateRoot = song->artworkRoot; alternateIndex = 0;
+        }
+        if (song->alternateAudio.empty()) { frontend.alternateSongLabel.clear(); return; }
+        alternateIndex %= static_cast<int>(song->alternateAudio.size()) + 1;
+        const std::string& name = alternateIndex == 0 ? song->title :
+            song->alternateNames[alternateIndex - 1];
+        frontend.alternateSongLabel = "VOCAL: " + name;
+    }
     void RefreshCatalog() {
         const int oldId = frontend.songCursor >= 0 &&
             frontend.songCursor < static_cast<int>(visibleSongs.size()) ?
@@ -85,6 +108,7 @@ struct GameRuntime::Impl {
                     songs[visibleSongs[i]].artworkRoot == oldRoot) {
                     frontend.songCursor = static_cast<int>(i); break;
                 }
+        RefreshAlternate();
     }
     void SetScreen(PortableDsc::FrontendMode mode) {
         frontend.mode = mode;
@@ -107,14 +131,29 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
     PortableDsc::SetDevRomRoot(bundle + "/dev_rom");
     PortableDsc::SetAssetLanguage(PortableDsc::AssetLanguage::English);
     std::vector<PortableDsc::ModSong> songs;
+    auto addPackSong = [&p](const PortableDsc::ModSong& song, int difficulty) {
+        SongChoice choice;
+        choice.title = song.titleEnglish.empty() ? song.title : song.titleEnglish;
+        choice.chart = song.charts[difficulty].path;
+        choice.audio = song.audio;
+        choice.video = song.movie;
+        choice.difficulty = difficulty;
+        choice.pvId = song.id;
+        choice.artworkRoot = song.romRoot;
+        choice.rating = song.charts[difficulty].rating;
+        for (const auto& alternate : song.alternateSongs) {
+            choice.alternateAudio.push_back(alternate.audio);
+            choice.alternateNames.push_back(alternate.nameEnglish.empty() ?
+                alternate.name : alternate.nameEnglish);
+        }
+        p.songs.push_back(std::move(choice));
+    };
     if (PortableDsc::LoadModSongPack(documents, songs, error)) {
         for (const auto& song : songs)
             for (int difficulty = 0; difficulty < 5; ++difficulty)
                 if (song.charts[difficulty].enabled &&
                     std::filesystem::is_regular_file(song.charts[difficulty].path))
-                    p.songs.push_back({song.titleEnglish.empty() ? song.title : song.titleEnglish,
-                        song.charts[difficulty].path, song.audio, song.movie, difficulty,
-                        song.id, song.romRoot, song.charts[difficulty].rating});
+                    addPackSong(song, difficulty);
     }
     std::vector<PortableDsc::ModSong> songPacks;
     std::string songError;
@@ -123,9 +162,7 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
             for (int difficulty = 0; difficulty < 5; ++difficulty)
                 if (song.charts[difficulty].enabled &&
                     std::filesystem::is_regular_file(song.charts[difficulty].path))
-                    p.songs.push_back({song.titleEnglish.empty() ? song.title : song.titleEnglish,
-                        song.charts[difficulty].path, song.audio, song.movie, difficulty,
-                        song.id, song.romRoot, song.charts[difficulty].rating});
+                    addPackSong(song, difficulty);
     std::error_code scanError;
     for (std::filesystem::directory_iterator it(documents + "/songs", scanError), end;
          !scanError && it != end; it.increment(scanError)) {
@@ -206,7 +243,33 @@ SongChoice GameRuntime::SelectedSong() const {
     if (p.frontend.mode != PortableDsc::FrontendMode::SongSelect ||
         p.frontend.songCursor < 0 ||
         p.frontend.songCursor >= static_cast<int>(p.visibleSongs.size())) return {};
-    return p.songs[p.visibleSongs[p.frontend.songCursor]];
+    SongChoice choice = p.songs[p.visibleSongs[p.frontend.songCursor]];
+    if (p.alternateIndex > 0 &&
+        p.alternateIndex <= static_cast<int>(choice.alternateAudio.size()))
+        choice.audio = choice.alternateAudio[p.alternateIndex - 1];
+    return choice;
+}
+void GameRuntime::SetLoading() {
+    auto& p = *impl_;
+    const auto* choice = p.CurrentChoice();
+    if (choice) {
+        p.frontend.loadingPvId = choice->pvId;
+        p.frontend.loadingArtworkRoot = choice->artworkRoot;
+        p.frontend.loadingSongTitle = choice->title;
+        p.frontend.loadingDifficulty = choice->difficulty;
+    }
+    p.loadingScreen = true;
+    p.SetScreen(PortableDsc::FrontendMode::Loading);
+}
+void GameRuntime::EndLoading() {
+    impl_->loadingScreen = false;
+    impl_->frontend.animElapsed = 0.0;
+}
+bool GameRuntime::LoadingScreen() const { return impl_->loadingScreen; }
+bool GameRuntime::TakeOpenDocumentsRequest() {
+    const bool value = impl_->openDocumentsRequested;
+    impl_->openDocumentsRequested = false;
+    return value;
 }
 void GameRuntime::MenuAction(int action) {
     auto& p = *impl_;
@@ -223,6 +286,13 @@ void GameRuntime::MenuAction(int action) {
             } else p.SetScreen(Mode::SongSelect);
         }
     } else if (f.mode == Mode::SongSelect) {
+        if (action == 8) {
+            p.RefreshAlternate();
+            if (const auto* song = p.CurrentChoice(); song && !song->alternateAudio.empty())
+                p.alternateIndex = (p.alternateIndex + 1) %
+                    (static_cast<int>(song->alternateAudio.size()) + 1);
+            p.RefreshAlternate();
+        }
         if (action <= 1) MenuScroll(action == 0 ? -1 : 1);
         else if (action == 2 || action == 3) {
             f.selectedDifficulty = (f.selectedDifficulty + (action == 2 ? 4 : 1)) % 5;
@@ -258,39 +328,55 @@ void GameRuntime::MenuAction(int action) {
         }
     }
     f.selectionElapsed = 0;
+    if (f.mode == Mode::SongSelect) p.RefreshAlternate();
 }
 void GameRuntime::MenuScroll(int steps) {
     auto& f = impl_->frontend;
     if (f.mode != PortableDsc::FrontendMode::SongSelect || f.songs.empty() || !steps) return;
     const int count = static_cast<int>(f.songs.size());
     f.songCursor = (f.songCursor + steps % count + count) % count;
+    impl_->RefreshAlternate();
     f.selectionDirection = steps < 0 ? -1 : 1;
     f.selectionElapsed = 0;
 }
 void GameRuntime::MenuBack() { MenuAction(5); }
-bool GameRuntime::MenuTouch(float x, float y) {
+int GameRuntime::MenuTouch(float x, float y) {
     auto& p = *impl_;
     auto& f = p.frontend;
     using Mode = PortableDsc::FrontendMode;
     using Kind = PortableDsc::FrontendHitKind;
-    if (f.mode == Mode::Title) { MenuAction(4); return false; }
-    if (y >= 1015 && x >= 1730) { MenuAction(5); return false; }
+    if (f.mode == Mode::Title) { MenuAction(4); return 7; }
+    if (y >= 1015 && x >= 1730) { MenuAction(5); return 5; }
     const auto hit = PortableDsc::HitTestFrontendUI(*p.helper, f, vec2(x, y));
     switch (hit.kind) {
     case Kind::Menu:
-        f.mainMenuCursor = hit.index; MenuAction(4); break;
+        f.mainMenuCursor = hit.index;
+        if (f.mode == Mode::MainMenu && hit.index == 4) {
+            // PlayStation Store entry: expose the writable Documents/mods root.
+            p.openDocumentsRequested = true;
+            return 9;
+        }
+        MenuAction(4);
+        return 4;
     case Kind::Song:
-        f.songCursor = hit.index; f.selectionElapsed = 0; break;
-    case Kind::Start: return true;
+        if (hit.index != f.songCursor) { f.songCursor = hit.index; f.selectionElapsed = 0; }
+        p.RefreshAlternate();
+        return 2;
+    case Kind::AlternateSong:
+        MenuAction(8);
+        return 6;
+    case Kind::Start: return 1;
     case Kind::Difficulty:
         f.selectedDifficulty = std::clamp(hit.index, 0, 4);
-        p.RefreshCatalog(); f.animElapsed = 0; break;
+        p.RefreshCatalog(); f.animElapsed = 0;
+        p.RefreshAlternate();
+        return 3;
     case Kind::Option:
-        f.optionCursor = hit.index; MenuAction(4); break;
-    case Kind::Sort: MenuAction(6); break;
+        f.optionCursor = hit.index; MenuAction(4); return 4;
+    case Kind::Sort: MenuAction(6); return 4;
     default: break;
     }
-    return false;
+    return 0;
 }
 bool GameRuntime::Start(const SongChoice& choice, GameOffsets& offsets, std::string& error) {
     std::ifstream file(choice.chart, std::ios::binary);
@@ -308,31 +394,48 @@ bool GameRuntime::Start(const SongChoice& choice, GameOffsets& offsets, std::str
     offsets.duration = imported.duration.TotalSeconds();
     impl_->game = std::make_unique<PortableDsc::PlaySession>(
         std::move(pairs), choice.title, choice.difficulty, offsets.duration);
+    impl_->vocalActive = true;
     if (choice.pvId >= 0)
         impl_->game->SetArtworkInfo(choice.pvId, choice.artworkRoot);
+    impl_->frontend.settings.language = impl_->frontend.language;
     impl_->game->SetSettings(impl_->frontend.settings);
+    impl_->game->SetAutoplay(impl_->frontend.autoplay);
     impl_->game->Update(0, 0);
     return true;
 }
 void GameRuntime::Update(double time, double dt) {
-    if (impl_->game) impl_->game->Update(time, std::clamp(dt, 0.0, 0.25));
-    else {
+    if (impl_->game && !impl_->loadingScreen) {
+        impl_->game->Update(time, std::clamp(dt, 0.0, 0.25));
+        const auto& frame = impl_->game->Frame();
+        if (frame.autoplay) impl_->vocalActive = true;
+        else if (frame.hasComboText) {
+            using Eval = Studio::Editor::HitEvaluation;
+            const auto evaluation = frame.comboText.evaluation;
+            if (evaluation == Eval::Cool || evaluation == Eval::Fine || evaluation == Eval::Safe)
+                impl_->vocalActive = true;
+            else if (evaluation != Eval::None)
+                impl_->vocalActive = false;
+        }
+    } else {
         impl_->frontend.animElapsed += std::clamp(dt, 0.0, 0.1);
         impl_->frontend.selectionElapsed += std::clamp(dt, 0.0, 0.1);
     }
 }
+bool GameRuntime::VocalsActive() const { return impl_->vocalActive; }
 void GameRuntime::Draw(bool drawBackground) {
     auto& p = *impl_;
     if (!p.backend || !p.renderer || !p.target) return;
     p.target->Param.Clear = drawBackground;
     p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
-    // Source art and chart occupy a centered 1920x1080 region at native
-    // proportions; taller displays add space above/below, not a scaled chart.
-    const vec2 gameplayCamera = p.camera.Position;
-    p.camera.Position.y -= std::max(0.0f, p.layout.height - 1080.0f) *
-                           p.camera.Zoom * 0.5f;
+    // The gameplay stage is top-anchored: 1920x1080 keeps its native aspect
+    // and the 360 extra units below hold the anchored bottom HUD. Frontend
+    // screens stay vertically centered like the original 16:9 presentation.
+    const bool frontendMode = p.game == nullptr || p.loadingScreen;
+    const vec2 savedCamera = p.camera.Position;
+    if (frontendMode)
+        p.camera.Position.y -= std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
     p.renderer->Begin(p.camera, *p.target);
-    if (!p.game) PortableDsc::DrawFrontendUI(*p.renderer, *p.helper, p.frontend);
+    if (frontendMode) PortableDsc::DrawFrontendUI(*p.renderer, *p.helper, p.frontend);
     else
         PortableDsc::RenderPlaySessionFrame(*p.game, *p.renderer, *p.helper, *p.helperEx,
             drawBackground, [&](Render::Renderer2D& target) {
@@ -341,15 +444,13 @@ void GameRuntime::Draw(bool drawBackground) {
                     const float size = std::min(p.layout.width / 4.0f - 28.0f, 182.0f);
                     target.Draw(Render::RenderCommand2D(
                         Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                        vec2(p.layout.PadCenterX(i, 4),
-                             p.layout.height - 155.0f -
-                             std::max(0.0f, p.layout.height - 1080.0f) * 0.5f),
+                        vec2(p.layout.PadCenterX(i, 4), p.layout.height - 155.0f),
                         0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                         Graphics::AetBlendMode::Normal, 0.88f));
                 }
-            }, 1920.0f);
+            }, 1920.0f, std::max(0.0f, p.layout.height - 1080.0f));
     p.renderer->End();
-    p.camera.Position = gameplayCamera;
+    p.camera.Position = savedCamera;
 }
 void GameRuntime::Pause() {
     if (impl_->game && !impl_->game->Frame().pauseMenu.active &&
@@ -362,7 +463,9 @@ void GameRuntime::Resume() {
 void GameRuntime::Retry() { if (impl_->game) impl_->game->Restart(0); }
 void GameRuntime::Stop() {
     impl_->game.reset();
+    impl_->loadingScreen = false;
     impl_->SetScreen(PortableDsc::FrontendMode::SongSelect);
+    impl_->RefreshAlternate();
 }
 void GameRuntime::Press(int id, int flags, double time) {
     if (impl_->game) impl_->game->Press(
@@ -384,7 +487,9 @@ void GameRuntime::Slide(int id, bool right, double time) {
 void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
     if (!impl_->game) return;
     if (!began) { Release(id, time); return; }
-    const float stageY = y - std::max(0.0f, impl_->layout.height - 1080.0f) * 0.5f;
+    // The gameplay stage is anchored to the top of the 1920x1440 virtual
+    // screen; the extra 360 units below hold the anchored bottom HUD.
+    const float stageY = y;
     if (impl_->game->Frame().pauseMenu.active) {
         impl_->game->ClickPauseMenu(x, stageY); return;
     }
@@ -392,7 +497,7 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
         impl_->game->ClickResultMenu(x, stageY); return;
     }
     if (stageY < 110 && x > 1920 - 170) { Pause(); return; }
-    if (stageY >= 770.0f && stageY <= 1080.0f) {
+    if (stageY >= 432.0f && stageY <= impl_->layout.height) {
         const int lane = std::clamp(static_cast<int>(x * 4 / 1920.0f), 0, 3);
         Press(id, 1 << lane, time);
         return;
@@ -443,7 +548,9 @@ std::vector<RuntimeSound> GameRuntime::Sounds() {
     return sounds;
 }
 int GameRuntime::ExitRequest() { return impl_->game ? static_cast<int>(impl_->game->TakeExitRequest()) : 0; }
-bool GameRuntime::Playing() const { return impl_->game != nullptr; }
+bool GameRuntime::Playing() const {
+    return impl_->game != nullptr && !impl_->loadingScreen;
+}
 bool GameRuntime::Paused() const {
     return impl_->game && impl_->game->Frame().pauseMenu.active;
 }

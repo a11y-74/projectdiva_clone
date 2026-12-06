@@ -1,13 +1,16 @@
 #include "AudioUnitPlayer.h"
 #include "VorbisDecode.h"
+#include "PortableSfxEngine.h"
 #import <AVFoundation/AVFoundation.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 namespace Comfy::IOS {
 namespace {
-bool DecodeFile(const char* path, int rate, std::vector<float>& out) {
+bool DecodeFile(const char* path, int rate, std::vector<float>& out,
+                std::vector<float>* vocals = nullptr) {
     if ([[[NSString stringWithUTF8String:path] pathExtension] caseInsensitiveCompare:@"ogg"] == NSOrderedSame)
-        return DecodeOgg(path, rate, out);
+        return DecodeOgg(path, rate, out, vocals);
     ExtAudioFileRef file = nullptr;
     NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
     if (ExtAudioFileOpenURL((__bridge CFURLRef)url, &file) != noErr) return false;
@@ -66,7 +69,13 @@ bool AudioUnitPlayer::Load(const char* path) {
     Pause();
     if (!path) return false;
     cursor_ = 0;
-    return DecodeFile(path, static_cast<int>(sampleRate_), pcm_);
+    vocals_.clear();
+    vocalGain_ = 1.0f;
+    vocalTarget_.store(true, std::memory_order_relaxed);
+    return DecodeFile(path, static_cast<int>(sampleRate_), pcm_, &vocals_);
+}
+void AudioUnitPlayer::SetVocals(bool enabled) {
+    vocalTarget_.store(enabled, std::memory_order_relaxed);
 }
 bool AudioUnitPlayer::LoadEffects(const char* directory) {
     Pause();
@@ -75,15 +84,61 @@ bool AudioUnitPlayer::LoadEffects(const char* directory) {
     NSArray<NSString*>* files = [NSFileManager.defaultManager contentsOfDirectoryAtPath:base error:nil];
     for (NSString* file in files) {
         if ([file.pathExtension caseInsensitiveCompare:@"wav"] != NSOrderedSame) continue;
-        const std::string name = file.stringByDeletingPathExtension.UTF8String;
-        if (names_.count(name)) continue;
+        std::string name = file.stringByDeletingPathExtension.UTF8String;
+        // Android's menu_sfx files ship as "name (1).wav"; the logical name
+        // is the part before the duplicate suffix.
+        const std::string duplicateSuffix = " (1)";
+        if (name.size() > duplicateSuffix.size() &&
+            name.compare(name.size() - duplicateSuffix.size(), duplicateSuffix.size(),
+                duplicateSuffix) == 0)
+            name.erase(name.size() - duplicateSuffix.size());
         EffectSample sample;
         NSString* path = [base stringByAppendingPathComponent:file];
         if (!DecodeFile(path.UTF8String, static_cast<int>(sampleRate_), sample.pcm)) continue;
-        names_.emplace(name, static_cast<int>(effects_.size()));
-        effects_.push_back(std::move(sample));
+        const auto found = names_.find(name);
+        if (found != names_.end()) effects_[found->second] = std::move(sample);
+        else {
+            names_.emplace(name, static_cast<int>(effects_.size()));
+            effects_.push_back(std::move(sample));
+        }
     }
     return !effects_.empty();
+}
+bool AudioUnitPlayer::LoadDevRomBank() {
+    Pause();
+    PortableDsc::ButtonAudio bankAudio;
+    PortableDsc::DevRomSfxBank bank;
+    if (!bank.LoadFromDevRom(bankAudio)) return false;
+    size_t loaded = 0;
+    for (const auto& entry : bankAudio.Sources()) {
+        const auto& pcm = *entry.second;
+        if (pcm.channels < 1 || pcm.rate < 1 || pcm.samples.empty()) continue;
+        const size_t frames = pcm.samples.size() / pcm.channels;
+        const size_t count = static_cast<size_t>(
+            std::ceil(static_cast<double>(frames) * sampleRate_ / pcm.rate));
+        EffectSample sample;
+        sample.pcm.resize(count * 2);
+        for (size_t i = 0; i < count; ++i) {
+            const double at = static_cast<double>(i) * pcm.rate / sampleRate_;
+            const size_t first = std::min(static_cast<size_t>(at), frames - 1);
+            const size_t next = std::min(first + 1, frames - 1);
+            const float frac = static_cast<float>(at - first);
+            for (int c = 0; c < 2; ++c) {
+                const int src = std::min(c, static_cast<int>(pcm.channels) - 1);
+                const float a = pcm.samples[first * pcm.channels + src] / 32768.0f;
+                const float b = pcm.samples[next * pcm.channels + src] / 32768.0f;
+                sample.pcm[2 * i + c] = (a + (b - a) * frac) * pcm.baseVolume;
+            }
+        }
+        const auto found = names_.find(entry.first);
+        if (found != names_.end()) effects_[found->second] = std::move(sample);
+        else {
+            names_.emplace(entry.first, static_cast<int>(effects_.size()));
+            effects_.push_back(std::move(sample));
+        }
+        ++loaded;
+    }
+    return loaded > 0;
 }
 void AudioUnitPlayer::Effect(const std::string& name, float gain) {
     const auto found = names_.find(name);
@@ -105,6 +160,22 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
     const uint64_t cursor = player->cursor_.load(std::memory_order_relaxed);
     const uint64_t count = std::min<uint64_t>(frames, available > cursor ? available - cursor : 0);
     if (count) std::memcpy(dest, player->pcm_.data() + cursor * 2, count * 2 * sizeof(float));
+    // Four channel source: channels 2/3 are the guide vocal. Fade between
+    // on/off states so toggling vocals never clicks.
+    const float target = player->vocalTarget_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+    const uint64_t vocalAvailable = player->vocals_.size() / 2;
+    if (count && vocalAvailable == available) {
+        const float step = 1.0f / (0.02f * static_cast<float>(player->sampleRate_));
+        for (UInt32 i = 0; i < count; ++i) {
+            if (player->vocalGain_ < target)
+                player->vocalGain_ = std::min(target, player->vocalGain_ + step);
+            else if (player->vocalGain_ > target)
+                player->vocalGain_ = std::max(target, player->vocalGain_ - step);
+            const size_t at = (cursor + i) * 2;
+            dest[i * 2] += player->vocals_[at] * player->vocalGain_;
+            dest[i * 2 + 1] += player->vocals_[at + 1] * player->vocalGain_;
+        }
+    }
     player->cursor_.store(cursor + count, std::memory_order_release);
     unsigned read = player->read_.load(std::memory_order_relaxed);
     const unsigned write = player->write_.load(std::memory_order_acquire);

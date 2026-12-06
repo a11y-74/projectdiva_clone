@@ -49,9 +49,12 @@ void VideoQuad::Draw(GLuint texture, int vw, int vh, int sw, int sh, bool fill) 
                          : std::min(1.0f, videoAspect / screenAspect);
     const float y = fill ? std::max(1.0f, screenAspect / videoAspect)
                          : std::min(1.0f, screenAspect / videoAspect);
+    // 4:3 iPad: keep the 16:9 PV at native proportions and top-anchor it so
+    // it lines up with the 1920x1080 stage instead of floating in the middle.
+    const float top = fill ? 0.0f : (1.0f - y);
     const float verts[] = {
-        -x,-y,0,1,  x,-y,1,1, -x,y,0,0,
-         x,-y,1,1,  x, y,1,0, -x,y,0,0
+        -x,-y+top,0,1,  x,-y+top,1,1, -x,y+top,0,0,
+         x,-y+top,1,1,  x, y+top,1,0, -x,y+top,0,0
     };
     glViewport(0, 0, sw, sh);
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);

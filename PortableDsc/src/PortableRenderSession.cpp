@@ -33,7 +33,8 @@ namespace Comfy::PortableDsc
 		Studio::Editor::TargetRenderHelperEx& renderHelperEx,
 		bool drawBackground,
 		const std::function<void(Render::Renderer2D&)>& drawClassicPads,
-		f32 virtualWidth)
+		f32 virtualWidth,
+		f32 bottomHudOffset)
 	{
 		using namespace Studio::Editor;
 		const auto& frame = session.Frame();
@@ -56,6 +57,12 @@ namespace Comfy::PortableDsc
 			bg.PlaybackTime = TimeSpan::FromSeconds(frame.hud.playbackTime);
 			renderHelper.DrawBackground(renderer, bg);
 		}
+		// The 4:3 extension below the 1080 stage is a themed band, not a
+		// stretched playfield. Bottom HUD elements are anchored inside it.
+		if (bottomHudOffset > 0.0f)
+			renderer.Draw(Render::RenderCommand2D(
+				vec2(0.0f, 1080.0f), vec2(virtualWidth, bottomHudOffset),
+				vec4(0.004f, 0.035f, 0.075f, 1.0f)));
 
 		if (frame.holdInfo.active)
 		{
@@ -216,6 +223,7 @@ namespace Comfy::PortableDsc
 		hudData.TouchPadTapElapsed = frame.hud.touchPadTapElapsed;
 		hudData.Language = frame.pauseMenu.settings.language;
 		hudData.CurrentLyric = frame.hud.currentLyric;
+		hudData.BottomOffset = bottomHudOffset;
 		if (virtualWidth >= 1919.0f)
 			DrawArcadeHUD(renderer, renderHelper, hudData);
 		else

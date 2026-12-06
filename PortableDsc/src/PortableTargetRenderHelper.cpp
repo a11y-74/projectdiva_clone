@@ -1246,8 +1246,9 @@ namespace Comfy::Studio::Editor
 			if (IsLayerActive(layer)) renderer.Aet().DrawLayerLooped(*layer, frame, transform);
 		}
 
-		void DrawThemeFrames(Render::Renderer2D& renderer, frame_t playbackFrame, bool inDanger = false, bool drawBottom = true) const
+		void DrawThemeFrames(Render::Renderer2D& renderer, frame_t playbackFrame, bool inDanger = false, bool drawBottom = true, f32 bottomOffset = 0.0f) const
 		{
+			const Graphics::Transform2D bottomShift(vec2(0.0f, bottomOffset));
 			if (appliedMixMode)
 			{
 				TryDrawActiveLayerLooped(renderer, inDanger ? layers.FrameUpDangerFT : layers.FrameUpFT, playbackFrame);
@@ -1255,12 +1256,12 @@ namespace Comfy::Studio::Editor
 			}
 			TryDrawActiveLayerLooped(renderer, PickTheme(layers.FrameUpFT, layers.FrameUpF, layers.FrameUpT), playbackFrame);
 			if (drawBottom)
-				TryDrawActiveLayerLooped(renderer, PickTheme(layers.FrameBottomFT, layers.FrameBottomF, layers.FrameBottomT), playbackFrame);
+				TryDrawActiveLayerLooped(renderer, PickTheme(layers.FrameBottomFT, layers.FrameBottomF, layers.FrameBottomT), playbackFrame, bottomShift);
 			if (inDanger && gameTheme == GameTheme::PS4FutureTone)
 			{
 				TryDrawActiveLayerLooped(renderer, layers.FrameUpDangerFT, playbackFrame);
 				if (drawBottom)
-					TryDrawActiveLayerLooped(renderer, layers.FrameBottomDangerFT, playbackFrame);
+					TryDrawActiveLayerLooped(renderer, layers.FrameBottomDangerFT, playbackFrame, bottomShift);
 			}
 		}
 
@@ -1330,7 +1331,8 @@ namespace Comfy::Studio::Editor
 			const auto playbackFrame = hud.PlaybackTime.ToFrames();
 			const bool isMixUi = appliedMixMode;
 			const bool inDanger = (hud.SafetyTimeRemaining <= 0.0 && hud.Life > 0 && hud.Life <= 64);
-			DrawThemeFrames(renderer, playbackFrame, inDanger, !isMixUi);
+			const Graphics::Transform2D bottomShift(vec2(0.0f, hud.BottomOffset));
+			DrawThemeFrames(renderer, playbackFrame, inDanger, !isMixUi, hud.BottomOffset);
 
 			// 1. Life Gauge: positions/scales come directly from lifegauge_start_l and lifegauge_end_r in active AET.
 			TryDrawActiveLayerLooped(renderer, layers.LifeGauge, playbackFrame);
@@ -1491,43 +1493,43 @@ namespace Comfy::Studio::Editor
 				const auto& baseLayer = PickTheme(layers.SongEnergyBaseFT, layers.SongEnergyBaseF, layers.SongEnergyBase);
 				const auto& reachBaseLayer = PickTheme(layers.SongEnergyBaseReachFT, layers.SongEnergyBaseReachF, layers.SongEnergyBaseReach);
 				// In PS4 gam_cmn, SongEnergyBase* is vis=1; in Mix Mode, frame_up_ft carries the backdrop and SongEnergyBase* is vis=0.
-				TryDrawActiveLayer(renderer, baseLayer, border);
+				TryDrawActiveLayer(renderer, baseLayer, border, bottomShift);
 				if (reached)
-					TryDrawActiveLayer(renderer, reachBaseLayer, border);
+					TryDrawActiveLayer(renderer, reachBaseLayer, border, bottomShift);
 
 				if (reached || hud.OnClearPace)
 				{
-					TryDrawActiveLayer(renderer, layers.SongEnergyReach, pct);
+					TryDrawActiveLayer(renderer, layers.SongEnergyReach, pct, bottomShift);
 					if (reached)
-						TryDrawActiveLayer(renderer, layers.SongEnergyEffReach, pct);
+						TryDrawActiveLayer(renderer, layers.SongEnergyEffReach, pct, bottomShift);
 					if (hud.CompletionPercent >= 100.0)
-						TryDrawActiveLayerLooped(renderer, layers.SongEnergyFull, playbackFrame);
+						TryDrawActiveLayerLooped(renderer, layers.SongEnergyFull, playbackFrame, bottomShift);
 				}
 				else
 				{
-					TryDrawActiveLayer(renderer, layers.SongEnergyNormal, pct);
+					TryDrawActiveLayer(renderer, layers.SongEnergyNormal, pct, bottomShift);
 					const f32 blinkPhase = 0.5f - 0.5f * std::cos(static_cast<f32>(hud.PlaybackTime.TotalSeconds()) * 16.0f);
 					if (blinkPhase > 0.25f)
-						TryDrawActiveLayer(renderer, layers.SongEnergyEffNormal, pct);
+						TryDrawActiveLayer(renderer, layers.SongEnergyEffNormal, pct, bottomShift);
 				}
 				const auto& edgeLineLayer = IsLayerActive(layers.SongEnergyEdgeLine02) ? layers.SongEnergyEdgeLine02 : layers.SongEnergyEdgeLine;
 				if (pct > 0.0f && pct < 100.0f)
-					TryDrawActiveLayer(renderer, edgeLineLayer, pct);
+					TryDrawActiveLayer(renderer, edgeLineLayer, pct, bottomShift);
 
 				if (hud.CannotClear)
 				{
-					TryDrawActiveLayerLooped(renderer, layers.SongEnergyNotClear, playbackFrame);
-					TryDrawActiveLayer(renderer, layers.SongEnergyNotClearText, border);
+					TryDrawActiveLayerLooped(renderer, layers.SongEnergyNotClear, playbackFrame, bottomShift);
+					TryDrawActiveLayer(renderer, layers.SongEnergyNotClearText, border, bottomShift);
 				}
 				else
 				{
-					TryDrawActiveLayer(renderer, layers.SongEnergyClearText, border);
+					TryDrawActiveLayer(renderer, layers.SongEnergyClearText, border, bottomShift);
 				}
 
 				const f32 evalScale = Clamp(static_cast<f32>(hud.EvaluatedPercent) / 100.0f, 0.0f, 1.0f);
-				TryDrawActiveLayer(renderer, layers.SongEnergyBorderExcellent, excellentBorder * evalScale);
-				TryDrawActiveLayer(renderer, layers.SongEnergyBorderGreat, greatBorder * evalScale);
-				TryDrawActiveLayer(renderer, layers.SongEnergyBorder, border * evalScale);
+				TryDrawActiveLayer(renderer, layers.SongEnergyBorderExcellent, excellentBorder * evalScale, bottomShift);
+				TryDrawActiveLayer(renderer, layers.SongEnergyBorderGreat, greatBorder * evalScale, bottomShift);
+				TryDrawActiveLayer(renderer, layers.SongEnergyBorder, border * evalScale, bottomShift);
 
 				const auto& numArr = reached ? sprites.EnergyReachNumbers : sprites.EnergyNumbers;
 				Spr* dotSpr = reached ? sprites.EnergyReachDot : sprites.EnergyDot;
@@ -1545,6 +1547,7 @@ namespace Comfy::Studio::Editor
 						pos = tf.Position;
 						sc = tf.Scale;
 					}
+					pos.y += hud.BottomOffset;
 					DrawSpriteCentered(renderer, spr, pos, sc);
 				};
 
@@ -1599,7 +1602,7 @@ namespace Comfy::Studio::Editor
 						padFrame = std::min(edSp2, stSp2 + tapSec * 25.0f);
 					else if (playbackFrame >= 0.0f && playbackFrame < (edIn - stIn))
 						padFrame = stIn + playbackFrame;
-					renderer.Aet().DrawLayer(pad, padFrame);
+					renderer.Aet().DrawLayer(pad, padFrame, bottomShift);
 				}
 			}
 		}

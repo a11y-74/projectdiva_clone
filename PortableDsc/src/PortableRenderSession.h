@@ -28,6 +28,10 @@ namespace Comfy::PortableDsc
 		bool Autoplay = false;
 		bool ClassicControls = false;
 		GameModifiers Modifiers {};
+		// Extra vertical room below the 1080 stage on tablets. Bottom HUD
+		// elements (energy gauge, percentage digits, touch pads) are shifted
+		// down by this amount instead of being stretched.
+		f32 BottomOffset = 0.0f;
 		std::array<bool, 4> TouchPadHeld {};
 		std::array<f32, 4> TouchPadTapElapsed { -1.0f, -1.0f, -1.0f, -1.0f };
 		UiLanguage Language = UiLanguage::English;
@@ -123,5 +127,6 @@ namespace Comfy::PortableDsc
 		Studio::Editor::TargetRenderHelperEx& renderHelperEx,
 		bool drawBackground = false,
 		const std::function<void(Render::Renderer2D&)>& drawClassicPads = {},
-		f32 virtualWidth = 1920.0f);
+		f32 virtualWidth = 1920.0f,
+		f32 bottomHudOffset = 0.0f);
 }

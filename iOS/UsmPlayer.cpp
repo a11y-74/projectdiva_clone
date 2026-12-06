@@ -242,9 +242,11 @@ void UsmPlayer::Draw(int sw, int sh, bool fill) {
                          : std::min(1.0f, videoAspect / screenAspect);
     const float y = fill ? std::max(1.0f, screenAspect / videoAspect)
                          : std::min(1.0f, screenAspect / videoAspect);
+    // Match the top-anchored 1920x1080 gameplay stage on 4:3 displays.
+    const float top = fill ? 0.0f : (1.0f - y);
     const float quad[] = {
-        -x,-y,0,1,  x,-y,1,1, -x,y,0,0,
-         x,-y,1,1,  x, y,1,0, -x,y,0,0
+        -x,-y+top,0,1,  x,-y+top,1,1, -x,y+top,0,0,
+         x,-y+top,1,1,  x, y+top,1,0, -x,y+top,0,0
     };
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
     glViewport(0, 0, sw, sh);

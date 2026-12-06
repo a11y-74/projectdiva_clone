@@ -14,7 +14,13 @@ public:
     bool Open();
     bool Load(const char* path);
     bool LoadEffects(const char* directory);
+    // Loads the original dev_rom SE archives used by the Android port
+    // (button.farc, se_ft.farc, slide_*.farc) so menu and gameplay sounds
+    // are identical instead of relying on a partial WAV extraction.
+    bool LoadDevRomBank();
     void Effect(const std::string& name, float gain);
+    // Four channel OGG songs carry the guide vocal in channels 2/3.
+    void SetVocals(bool enabled);
     void Play();
     void Pause();
     void Seek(double seconds);
@@ -27,6 +33,9 @@ private:
                            UInt32, UInt32 frames, AudioBufferList* output);
     AudioComponentInstance unit_ = nullptr;
     std::vector<float> pcm_;
+    std::vector<float> vocals_;
+    float vocalGain_ = 1.0f;
+    std::atomic<bool> vocalTarget_ {true};
     std::atomic<uint64_t> cursor_ {0};
     double sampleRate_ = 48000.0;
     bool running_ = false;

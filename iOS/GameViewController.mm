@@ -27,6 +27,9 @@
     std::unique_ptr<Comfy::IOS::UsmPlayer> _usmPlayer;
     Comfy::IOS::GameOffsets _offsets;
     bool _paused, _videoActive, _usmActive, _pvAspectFill;
+    bool _loading;
+    bool _loadingPlayable;
+    double _loadingElapsed;
     int _videoWidth, _videoHeight;
     double _chartTime;
     double _prerollRemaining;
@@ -100,6 +103,11 @@
     if (!_runtime->Initialize(bundle, Comfy::IOS::DocumentsPath(), error)) {
         _status.text = [NSString stringWithUTF8String:error.c_str()];
     } else {
+        // Original dev_rom SE bank (button/se_ft/slide archives) first, then
+        // the supplied menu WAV overrides, matching the Android load order.
+        _audio.LoadDevRomBank();
+        NSString* effectsPath = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"sfx"];
+        _audio.LoadEffects(effectsPath.UTF8String);
         [self resizeEngine];
         _menu.hidden = YES;
     }
@@ -110,15 +118,45 @@
 - (void)refreshMods {
     if (_runtime && _runtime->Playing()) return;
     if (![_glView makeCurrent]) return;
+    _loading = NO;
     _runtime.reset();
     [self initializeEngine];
+}
+- (void)uiSound:(const char*)name {
+    _audio.Effect(name, 1.0f);
+}
+- (void)openGameFiles {
+    // iOS has no public folder-picker API for an app's own Documents, but the
+    // Files app exposes it because UIFileSharingEnabled is on. The private
+    // shareddocuments scheme opens Files directly; fall back to the path.
+    NSURL* url = [NSURL URLWithString:@"shareddocuments://"];
+    if ([[UIApplication sharedApplication] canOpenURL:url]) {
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        return;
+    }
+    NSString* path = [NSString stringWithUTF8String:Comfy::IOS::DocumentsPath().c_str()];
+    UIAlertController* notice = [UIAlertController alertControllerWithTitle:@"Game files"
+        message:[NSString stringWithFormat:@"Open the Files app, then On My iPad → Project Diva.\n\n%@", path]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [notice addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:notice animated:YES completion:nil];
 }
 - (void)startSelectedSong {
     if (!_runtime) return;
     const auto choice = _runtime->SelectedSong();
     if (choice.chart.empty()) return;
+    _runtime->SetLoading();
+    // Paint the loading composition before the blocking chart/audio decode so
+    // a large OGG does not look like a frozen menu.
+    if ([_glView makeCurrent] && _glView.framebufferWidth) {
+        glViewport(0, 0, _glView.framebufferWidth, _glView.framebufferHeight);
+        [_glView bindFramebuffer];
+        _runtime->Draw(true);
+        [_glView presentFrame];
+    }
     std::string error;
     if (!_runtime->Start(choice, _offsets, error)) {
+        _runtime->Stop();
         UIAlertController* notice = [UIAlertController alertControllerWithTitle:@"Chart unavailable"
             message:[NSString stringWithUTF8String:error.c_str()]
             preferredStyle:UIAlertControllerStyleAlert];
@@ -135,6 +173,7 @@
         [self presentViewController:notice animated:YES completion:nil];
         return;
     }
+    _audio.SetVocals(true);
     _videoActive = _usmActive = false;
     std::string videoMessage = "The PV decoder could not open this file.";
     if (!choice.video.empty() && [_glView makeCurrent]) {
@@ -161,9 +200,15 @@
     if (_usmActive) { _usmPlayer->Seek(std::max(0.0, _offsets.movie)); _usmPlayer->Resume(); }
     _audio.Seek(std::max(0.0, _offsets.song));
     _prerollRemaining = std::max(0.0, -_offsets.song);
-    if (!videoError && _prerollRemaining == 0) _audio.Play();
     _chartTime = 0;
-    _paused = videoError;
+    // Keep the AET loading screen up while the first PV frame and the audio
+    // stream warm up, then release transport from the display callback.
+    _loading = true;
+    _loadingPlayable = !videoError;
+    _loadingElapsed = 0;
+    _paused = true;
+    if (_videoActive) _video.Pause();
+    if (_usmActive) _usmPlayer->Pause();
     if (videoError) _runtime->Pause();
 }
 - (void)viewDidLayoutSubviews {
@@ -218,6 +263,22 @@
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
     const double dt = std::clamp((now - _lastTick) * (double)tb.numer / tb.denom * 1e-9, 0.0, 0.25);
     _lastTick = now;
+    if (_loading && _runtime) {
+        _loadingElapsed += dt;
+        if (_loadingElapsed >= 0.9) {
+            _loading = false;
+            _runtime->EndLoading();
+            // If the app was backgrounded during the loading window the pause
+            // menu is already open; never resume transport underneath it.
+            const bool pauseMenuOpen = _runtime->Paused();
+            _paused = !_loadingPlayable || pauseMenuOpen;
+            if (!_paused) {
+                if (_prerollRemaining <= 0) _audio.Play();
+                if (_videoActive) _video.Resume();
+                if (_usmActive) _usmPlayer->Resume();
+            }
+        }
+    }
     if (_runtime && _runtime->Playing()) {
         if (!_paused) {
             if (_prerollRemaining > 0) {
@@ -230,6 +291,7 @@
             }
         }
         _runtime->Update(_chartTime, dt);
+        _audio.SetVocals(_runtime->VocalsActive());
         if (_runtime->Finished() && !_paused) [self pauseGame];
         for (const auto& sound : _runtime->Sounds()) _audio.Effect(sound.name, sound.volume);
         [self applyCommands];
@@ -300,6 +362,7 @@
 }
 - (void)returnToSongs {
     [self pauseGame];
+    _loading = NO;
     _video.Close(); _videoActive = NO;
     _usmPlayer.reset(); _usmActive = NO;
     if (_runtime) _runtime->Stop();
@@ -325,7 +388,7 @@
     [self startDisplayLink];
 }
 - (void)handleTouches:(NSSet<UITouch*>*)touches began:(BOOL)began {
-    if (!_runtime) return;
+    if (!_runtime || _loading) return;
     const auto layout = Comfy::IOS::Layout::FromFramebuffer(_glView.framebufferWidth,
                                                                _glView.framebufferHeight);
     for (UITouch* touch in touches) {
@@ -341,11 +404,31 @@
             const float dy = iy == _touchY.end() ? 0 : y - iy->second;
             _touchX.erase(id);
             _touchY.erase(id);
-            if (std::abs(dy) > 65.0f && std::abs(dy) > std::abs(dx))
+            if (std::abs(dy) > 65.0f && std::abs(dy) > std::abs(dx)) {
                 _runtime->MenuScroll(-static_cast<int>(std::clamp(std::round(dy / 55.0f), -6.0f, 6.0f)));
-            else if (std::abs(dx) > 85.0f) _runtime->MenuAction(dx < 0 ? 3 : 2);
-            else if (_runtime->MenuTouch(x, y - std::max(0.0f, layout.height - 1080.0f) * 0.5f))
-                [self startSelectedSong];
+                [self uiSound:"se_ft_music_selector_select_01"];
+            } else if (std::abs(dx) > 85.0f) {
+                _runtime->MenuAction(dx < 0 ? 3 : 2);
+                [self uiSound:"se_ft_music_selector_difficulty_change_01"];
+            } else {
+                switch (_runtime->MenuTouch(x, y - std::max(0.0f, layout.height - 1080.0f) * 0.5f)) {
+                case 1:
+                    [self uiSound:"se_ft_music_selector_enter_01"];
+                    [self startSelectedSong];
+                    break;
+                case 2: case 6: [self uiSound:"se_ft_music_selector_select_01"]; break;
+                case 3: [self uiSound:"se_ft_music_selector_difficulty_change_01"]; break;
+                case 7: [self uiSound:"se_ft_main_enter_01"]; break;
+                case 9:
+                    [self uiSound:"se_ft_sys_select_01"];
+                    _runtime->TakeOpenDocumentsRequest();
+                    [self openGameFiles];
+                    break;
+                case 4: [self uiSound:"se_ft_sys_select_01"]; break;
+                case 5: [self uiSound:"se_ft_sys_cansel_01"]; break;
+                default: break;
+                }
+            }
             continue;
         }
         if (began) _touchX[id] = x;

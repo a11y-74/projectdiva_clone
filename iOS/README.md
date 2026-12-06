@@ -13,31 +13,45 @@ The sample chart can be selected without a mod pack. `AudioUnitPlayer.mm`
 decodes OGG with the checked-in stb_vorbis and mixes the bundled SFX.
 
 **Not yet validated as a complete, playable iPad 9 port.** GitHub Actions
-built and packaged the earlier prototype; these UI/video changes require
-a new CI run. No iPad is available here. On-device GPU resource loading,
-touch/chart scoring, audiovisual latency and background safety still need
-device verification. Chart X coordinates and note size remain in the
-original 1920-unit space; original pause/result AET art, top/bottom HUD anchors
-and trajectories still need visual verification and layout corrections.
-The original 1920x1080 AET frontend is currently centered at native proportions
-in the taller 4:3 viewport; no horizontal squeeze/crop is applied. The added
-top/bottom space still needs native AET artwork and HUD anchors. Alternate songs,
-preview audio, loading composition and pixel-exact iPad UI adaptation remain
-unfinished. **This is not a full port.**
+builds and packages this tree; no iPad is available here. On-device GPU
+resource loading, touch/chart scoring, audiovisual latency and background
+safety still need device verification.
+
+Gameplay now uses the Android port's tablet layout: the 1920x1080 stage keeps
+its native proportions and is anchored to the top of the 1920x1440 virtual
+screen, while the bottom HUD (energy gauge, percentage digits, frame bottom and
+AET touch pads) is shifted down into the extra 360-unit band by
+`ArcadeHUDData::BottomOffset`. Because the stage is not rescaled, note
+trajectories and sprite sizes stay identical to the source. Frontend AET
+screens remain vertically centered at native proportions. Menu taps, note
+lanes, pause/result menus and frontend hit-testing use the same virtual
+coordinates as their drawing. This layout still needs visual confirmation on
+a real 4:3 iPad.
+
+Alternate vocals from `pv_db.txt` are selectable on the song screen and switch
+the decoded guide-vocal track; the guide vocal mutes after Bad/Awful hits and
+returns on Cool/Fine/Safe, as on Android. The AET loading composition is shown
+while audio/PV warm up. Frontend navigation uses the original
+`se_ft_sys_*`/`se_ft_music_selector_*` sounds decoded from `se_ft.farc`, with
+the supplied menu WAVs layered on top. The PlayStation Store entry in the main
+menu opens the Files app so `Documents/mods` and `Documents/songs` are
+reachable without a Mac. Song preview audio and the title-menu voice are still
+not implemented, and pixel-exact iPad UI adaptation remains unfinished.
+**This is not a full port.**
 Audio timeline currently counts submitted samples, not measured DAC output
-timestamps. MP4 now uses background AVPlayer decode and CVOpenGLESTextureCache
+timestamps. MP4 uses background AVPlayer decode and CVOpenGLESTextureCache
 instead of blocking the UI for each VideoToolbox frame. Arbitrary mod codec
-support is not guaranteed.
-These are blockers to calling the port “finished”.
+support is not guaranteed. These are blockers to calling the port “finished”.
 Clear VP9-in-IVF `.usm` files are demultiplexed by `UsmVideo.cpp` and decoded
 with a pinned libvpx build on a worker thread, then streamed as GLES3 YUV
 textures. Unlike MP4, this is **software decoding**; on iPad 9 PV
 frame rate and battery impact must be measured on-device. Encrypted USM,
 other codecs and high-bit-depth VP9 are rejected explicitly.
-Video defaults to uniform Aspect Fit, centered in the native full-screen 4:3
-game surface. No chart/video quad is stretched horizontally. The temporary
-`Documents/config/pv_aspect_fit.txt` can be set to `fill` to explicitly crop
-the video instead.
+Video defaults to uniform Aspect Fit and is top-anchored to the same
+1920x1080 stage as the chart, so notes stay over the PV instead of drifting
+against a centered letterbox. No chart/video quad is stretched horizontally.
+The temporary `Documents/config/pv_aspect_fit.txt` can be set to `fill` to
+explicitly crop the video instead.
 
 Assets under `AndroidPort/app/src/main/assets/{dev_rom,classic,sfx}` plus the
 sample PV/chart/OGG are copied to the iOS bundle by CMake. Ship only assets
