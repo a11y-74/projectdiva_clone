@@ -7,6 +7,7 @@
 #include "PortableComfyPlatform.h"
 #include "PortableRenderer2D.h"
 #include "PortableRenderSession.h"
+#include "PortableChrome.h"
 #include "ModSongPack.h"
 #include "Gles3Render2DBackend.h"
 #include "Editor/Chart/RenderWindow/TargetRenderHelper.h"
@@ -39,81 +40,42 @@ struct GameRuntime::Impl {
     std::unique_ptr<Studio::Editor::TargetRenderHelperEx> helperEx;
     std::shared_ptr<Render::RenderTarget2D> target;
     std::array<std::unique_ptr<Graphics::Tex>, 4> pads;
+    PortableDsc::ChromeAssets chrome;
     Render::Camera2D camera;
     Layout layout = Layout::FromFramebuffer(2160, 1620);
     int width = 2160, height = 1620;
+    std::chrono::steady_clock::time_point lastPauseTap;
+    bool pauseTapPending = false;
+    float pauseTapX = 0.0f, pauseTapY = 0.0f;
     const SongChoice* CurrentChoice() const {
         if (frontend.songCursor < 0 ||
             frontend.songCursor >= static_cast<int>(visibleSongs.size())) return nullptr;
         return &songs[visibleSongs[frontend.songCursor]];
     }
-    // On-screen controls for the 360-unit band below the 1080 stage. The
-    // Android port puts the same actions on a side rail; a 4:3 iPad has no
-    // controller, so without these the AET menus are unplayable.
-    struct Control { float x0, y0, x1, y1; const char* label; int action; };
-    std::vector<Control> Controls() const {
-        std::vector<Control> out;
-        const auto add = [&out](float x0, float x1, float y0, float y1,
-                                const char* label, int action) {
-            out.push_back({x0, y0, x1, y1, label, action});
-        };
+    // The game draws its own menus, so the port only contributes the four
+    // actions a touch device needs: back, start, cover selection and pause.
+    // They are placed on the game's pixel grid and use the game's own art.
+    PortableDsc::ChromeState MenuChrome() const {
+        PortableDsc::ChromeState state;
         using Mode = PortableDsc::FrontendMode;
         switch (frontend.mode) {
-        case Mode::Title:
-            add(1600, 1880, 1100, 1240, "START", 22);
-            break;
         case Mode::MainMenu:
-            add(40, 240, 1100, 1240, "BACK", 5);
-            add(700, 880, 1100, 1165, "UP", 20);
-            add(700, 880, 1175, 1240, "DOWN", 21);
-            add(1600, 1880, 1100, 1240, "OK", 22);
-            break;
-        case Mode::SongSelect:
-            add(40, 240, 1100, 1240, "BACK", 5);
-            add(700, 880, 1100, 1165, "UP", 20);
-            add(700, 880, 1175, 1240, "DOWN", 21);
-            if (!frontend.alternateSongLabel.empty())
-                add(920, 1200, 1100, 1240, "VOCAL", 8);
-            add(1600, 1880, 1100, 1240, "START", 23);
-            break;
         case Mode::Options:
-            add(40, 240, 1100, 1240, "BACK", 5);
-            add(700, 880, 1100, 1165, "UP", 20);
-            add(700, 880, 1175, 1240, "DOWN", 21);
-            add(1600, 1880, 1100, 1240, "OK", 22);
+            state.ShowBack = true;
             break;
+        case Mode::SongSelect: {
+            state.ShowBack = true;
+            state.ShowStart = true;
+            state.ShowCover = true;
+            const auto* song = CurrentChoice();
+            state.CoverEnabled = song != nullptr && !song->alternateAudio.empty();
+            state.CoverLabel = state.CoverEnabled ? frontend.alternateSongLabel : std::string();
+            break;
+        }
         default:
             break;
         }
-        return out;
-    }
-    int HitControl(float x, float y) const {
-        for (const auto& control : Controls())
-            if (x >= control.x0 && x <= control.x1 && y >= control.y0 && y <= control.y1)
-                return control.action;
-        return -1;
-    }
-    void DrawControls(Render::Renderer2D& target,
-                      Studio::Editor::TargetRenderHelper& helper) const {
-        const auto controls = Controls();
-        if (controls.empty()) return;
-        target.Draw(Render::RenderCommand2D(vec2(0.0f, 1080.0f), vec2(1920.0f, 180.0f),
-            vec4(0.004f, 0.035f, 0.075f, 0.94f)));
-        for (const auto& control : controls) {
-            const vec2 origin(control.x0, control.y0);
-            const vec2 size(control.x1 - control.x0, control.y1 - control.y0);
-            target.Draw(Render::RenderCommand2D(origin, size, vec4(0.20f, 0.62f, 0.68f, 0.90f)));
-            target.Draw(Render::RenderCommand2D(origin + vec2(3.0f), size - vec2(6.0f),
-                vec4(0.03f, 0.10f, 0.15f, 0.96f)));
-            helper.WithFont36([&](const auto& font) {
-                const std::string label = control.label;
-                constexpr f32 scale = 1.15f;
-                const vec2 text = target.Font().Measure(font, label) * scale;
-                const vec2 center = origin + size * 0.5f;
-                target.Font().DrawBorder(font, label,
-                    Graphics::Transform2D(vec2(0.0f), center - text * 0.5f, 0.0f, vec2(scale), 1.0f));
-            });
-        }
+        return state;
     }
     void RefreshAlternate() {
         const auto* song = CurrentChoice();
@@ -190,6 +152,12 @@ GameRuntime::~GameRuntime() {
         if (pad && impl_->backend) impl_->backend->FreeTexture(pad.get());
         pad.reset();
     }
+    auto& chrome = impl_->chrome;
+    if (chrome.Back && impl_->backend) impl_->backend->FreeTexture(chrome.Back.get());
+    if (chrome.StartPlate && impl_->backend) impl_->backend->FreeTexture(chrome.StartPlate.get());
+    if (chrome.StartLabel && impl_->backend) impl_->backend->FreeTexture(chrome.StartLabel.get());
+    if (chrome.Cover && impl_->backend) impl_->backend->FreeTexture(chrome.Cover.get());
+    chrome.Reset();
     impl_->helperEx.reset(); impl_->helper.reset();
     impl_->target.reset(); impl_->renderer.reset();
     if (impl_->backend) impl_->backend->DestroyGL();
@@ -286,6 +254,11 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
         p.pads[i] = std::move(tex);
     }
     Resize(p.width, p.height);
+    std::string chromeError;
+    if (!PortableDsc::LoadChromeAssets(bundle + "/classic", *p.renderer, p.chrome, chromeError)) {
+        error = chromeError;
+        return false;
+    }
     if (!Studio::Editor::WaitTargetRenderHelperLoaded(*p.helper, *p.renderer)) {
         error = "Missing renderer resources (dev_rom)";
         return false;
@@ -413,17 +386,14 @@ int GameRuntime::MenuTouch(float x, float y) {
     auto& f = p.frontend;
     using Mode = PortableDsc::FrontendMode;
     using Kind = PortableDsc::FrontendHitKind;
-    switch (p.HitControl(x, y)) {
-    case 5: MenuAction(5); return 5;
-    case 20: MenuScroll(-1); return 4;
-    case 21: MenuScroll(1); return 4;
-    case 8: MenuAction(8); return 6;
-    case 23: return 1;
-    case 22: MenuAction(4); return f.mode == Mode::Title ? 7 : 4;
+    const auto chrome = p.MenuChrome();
+    switch (PortableDsc::HitTestChrome(chrome, vec2(x, y), false)) {
+    case PortableDsc::ChromeButton::Back: MenuAction(5); return 5;
+    case PortableDsc::ChromeButton::Start: return 1;
+    case PortableDsc::ChromeButton::Cover: MenuAction(8); return 6;
     default: break;
     }
     if (f.mode == Mode::Title) { MenuAction(4); return 7; }
-    if (y >= 1015 && x >= 1730) { MenuAction(5); return 5; }
     const auto hit = PortableDsc::HitTestFrontendUI(*p.helper, f, vec2(x, y));
     switch (hit.kind) {
     case Kind::Menu:
@@ -515,47 +485,32 @@ void GameRuntime::Draw(bool drawBackground) {
     if (!p.backend || !p.renderer || !p.target) return;
     p.target->Param.Clear = drawBackground;
     p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
-    // The 1920x1080 stage is centred vertically in the taller 4:3 surface for
-    // gameplay, frontend and result screens alike, so the chart, the PV and the
-    // HUD keep their original relative positions. The free band above and below
-    // the stage only holds the touch controls.
     const bool frontendMode = p.game == nullptr || p.loadingScreen;
+    const bool centerStage = !frontendMode;
+    const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
     const vec2 savedCamera = p.camera.Position;
-    p.camera.Position.y -= std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
+    if (centerStage)
+        p.camera.Position.y -= band;
     p.renderer->Begin(p.camera, *p.target);
     if (frontendMode) {
         PortableDsc::DrawFrontendUI(*p.renderer, *p.helper, p.frontend);
-        p.DrawControls(*p.renderer, *p.helper);
+        PortableDsc::DrawChrome(*p.renderer, *p.helper, p.MenuChrome(), p.chrome, false);
     } else {
         PortableDsc::RenderPlaySessionFrame(*p.game, *p.renderer, *p.helper, *p.helperEx,
             drawBackground, [&](Render::Renderer2D& target) {
                 for (int i = 0; i < 4; ++i) {
                     if (!p.pads[i]) continue;
-                    const float size = std::min(p.layout.width / 4.0f - 28.0f, 182.0f);
+                    const float size = std::min(p.layout.width / 4.0f - 32.0f, 260.0f);
                     target.Draw(Render::RenderCommand2D(
                         Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                        vec2(p.layout.PadCenterX(i, 4), 1080.0f - 155.0f),
+                        vec2(p.layout.PadCenterX(i, 4), 1080.0f + band * 0.5f),
                         0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                         Graphics::AetBlendMode::Normal, 0.88f));
                 }
-            }, 1920.0f, 0.0f);
-        // Visible pause affordance in the free band under the stage.
-        const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
-        if (band > 0.0f) {
-            const vec2 origin(1780.0f, 1100.0f);
-            const vec2 size(126.0f, 140.0f);
-            p.renderer->Draw(Render::RenderCommand2D(origin, size, vec4(0.20f, 0.62f, 0.68f, 0.90f)));
-            p.renderer->Draw(Render::RenderCommand2D(origin + vec2(3.0f), size - vec2(6.0f),
-                vec4(0.03f, 0.10f, 0.15f, 0.96f)));
-            p.helper->WithFont36([&](const auto& font) {
-                const std::string label = "II";
-                constexpr f32 scale = 1.25f;
-                const vec2 text = p.renderer->Font().Measure(font, label) * scale;
-                p.renderer->Font().DrawBorder(font, label,
-                    Graphics::Transform2D(vec2(0.0f), origin + size * 0.5f - text * 0.5f,
-                        0.0f, vec2(scale), 1.0f));
-            });
-        }
+            }, 1920.0f, band);
+        PortableDsc::ChromeState pauseState;
+        pauseState.ShowPause = true;
+        PortableDsc::DrawChrome(*p.renderer, *p.helper, pauseState, p.chrome, true);
     }
     p.renderer->End();
     p.camera.Position = savedCamera;
@@ -593,36 +548,36 @@ void GameRuntime::Slide(int id, bool right, double time) {
         right ? PortableDsc::SlidePosition::Right : PortableDsc::SlidePosition::Left}, time);
 }
 void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
-    if (!impl_->game) return;
+    auto& p = *impl_;
+    if (!p.game) return;
     if (!began) { Release(id, time); return; }
-    // The gameplay stage is anchored to the top of the 1920x1440 virtual
-    // screen; the extra 360 units below hold the anchored bottom HUD.
-    const float stageY = y;
-    if (impl_->game->Frame().pauseMenu.active) {
-        impl_->game->ClickPauseMenu(x, stageY); return;
+    const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
+    const float stageY = y - band;
+    if (p.game->Frame().pauseMenu.active) {
+        p.game->ClickPauseMenu(x, stageY); return;
     }
-    if (impl_->game->Frame().resultMenu.active) {
-        impl_->game->ClickResultMenu(x, stageY); return;
+    if (p.game->Frame().resultMenu.active) {
+        p.game->ClickResultMenu(x, stageY); return;
     }
-    if (stageY < 110 && x > 1920 - 170) { Pause(); return; }
-    // Visible pause button drawn at the right end of the bottom band.
-    if (stageY >= 1080.0f && x >= 1770.0f) { Pause(); return; }
-    // Note lanes live inside the 1080 stage, which is centred on screen; the
-    // band below it only holds the pause button.
-    if (stageY >= 432.0f && stageY <= 1080.0f) {
-        const int lane = std::clamp(static_cast<int>(x * 4 / 1920.0f), 0, 3);
-        Press(id, 1 << lane, time);
+    // Pause button in the top band (HUD area) - double tap to open.
+    if (stageY < 0 && x >= 1470.0f && x <= 1884.0f) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool doubleTap = p.pauseTapPending &&
+            std::chrono::duration<double>(now - p.lastPauseTap).count() < 0.35 &&
+            std::hypot(x - p.pauseTapX, stageY - p.pauseTapY) < 80.0f;
+        p.lastPauseTap = now;
+        p.pauseTapX = x;
+        p.pauseTapY = stageY;
+        p.pauseTapPending = true;
+        if (doubleTap) { Pause(); p.pauseTapPending = false; }
         return;
     }
-    float best = 95.0f * 95.0f;
-    int type = -1;
-    for (const auto& item : impl_->game->Frame().targets) {
-        const float dx = x - impl_->layout.ChartX(item.target.x);
-        const float dy = stageY - item.target.y;
-        const float squared = dx * dx + dy * dy;
-        if (squared < best) { best = squared; type = static_cast<int>(item.target.type); }
+    // Lane columns span the full screen height so any tap in a column
+    // registers the matching button, matching the Android port's behaviour.
+    if (x >= 0.0f && x <= 1920.0f) {
+        const int lane = std::clamp(static_cast<int>(x * 4 / 1920.0f), 0, 3);
+        Press(id, 1 << lane, time);
     }
-    if (type >= 0 && type <= 5) Press(id, 1 << type, time);
 }
 std::vector<RuntimeCommand> GameRuntime::Commands() {
     std::vector<RuntimeCommand> out;

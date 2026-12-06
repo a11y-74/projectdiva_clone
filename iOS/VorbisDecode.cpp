@@ -61,9 +61,12 @@ bool DecodeOggWindow(const std::string& path, int outputRate, double startSecond
     if (stb_vorbis_seek(file, start) != 1) {
         stb_vorbis_close(file); return false;
     }
-    std::vector<float> interleaved(static_cast<size_t>(want) * 2);
+    // Read all source channels so a 4-channel OGG (instrumental + vocal) can
+    // be mixed down to stereo instead of dropping the vocal track.
+    const int readChannels = sourceChannels;
+    std::vector<float> interleaved(static_cast<size_t>(want) * readChannels);
     const int got = stb_vorbis_get_samples_float_interleaved(
-        file, 2, interleaved.data(), static_cast<int>(interleaved.size()));
+        file, readChannels, interleaved.data(), static_cast<int>(interleaved.size()));
     stb_vorbis_close(file);
     if (got <= 0) return false;
     const size_t frames = static_cast<size_t>(got);
@@ -77,8 +80,11 @@ bool DecodeOggWindow(const std::string& path, int outputRate, double startSecond
         const size_t next = std::min(first + 1, frames - 1);
         const float frac = static_cast<float>(at - first);
         for (int c = 0; c < 2; ++c) {
-            const float a = interleaved[first * 2 + c];
-            const float b = interleaved[next * 2 + c];
+            const float srcC = c;
+            const float a = interleaved[first * readChannels + srcC] +
+                (sourceChannels >= 4 ? interleaved[first * readChannels + (2 + c)] : 0.0f);
+            const float b = interleaved[next * readChannels + srcC] +
+                (sourceChannels >= 4 ? interleaved[next * readChannels + (2 + c)] : 0.0f);
             stereo[i * 2 + c] = a + (b - a) * frac;
         }
     }

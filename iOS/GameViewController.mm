@@ -453,7 +453,7 @@
                 _runtime->MenuAction(dx < 0 ? 3 : 2);
                 [self uiSound:"se_ft_music_selector_difficulty_change_01"];
             } else {
-                switch (_runtime->MenuTouch(x, y - std::max(0.0f, layout.height - 1080.0f) * 0.5f)) {
+                switch (_runtime->MenuTouch(x, y)) {
                 case 1:
                     [self uiSound:"se_ft_music_selector_enter_01"];
                     [self startSelectedSong];

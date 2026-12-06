@@ -26,6 +26,7 @@ add_library(comfy_dsc STATIC
     src/PortableSfxEngine.cpp
     src/PortableRenderSession.cpp
     src/PortableCamera2D.cpp
+    src/PortableChrome.cpp
     src/PortableFArc.cpp
     src/ModSongPack.cpp
     ../engine/ComfyLib/src/Graphics/Auth2D/Aet/AetSet.cpp

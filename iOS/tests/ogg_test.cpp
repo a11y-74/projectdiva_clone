@@ -65,6 +65,10 @@ int main(int argc, char** argv) {
         Rms(stereoOnly, windowRms);
         std::printf("preview window: %zu frames rms=%.4f\n", stereoOnly.size() / 2, windowRms);
         if (windowRms <= 0.001) { std::printf("FAIL: preview window silent\n"); return 1; }
+        if (windowRms <= instrumentalRms) {
+            std::printf("FAIL: preview is not louder than instrumental (vocal missing)\n");
+            return 1;
+        }
         if (stereoOnly.size() > instrumental.size()) {
             std::printf("FAIL: preview window larger than the whole track\n");
             return 1;
