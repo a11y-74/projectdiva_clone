@@ -56,8 +56,10 @@ struct GameRuntime::Impl {
             row.hasVocal = row.hasOgg;
             row.hasMp4 = !song.video.empty();
             for (const auto& other : songs)
-                if (other.pvId == song.pvId && other.artworkRoot == song.artworkRoot)
+                if (other.pvId == song.pvId && other.artworkRoot == song.artworkRoot) {
                     row.availableDifficulties[other.difficulty] = true;
+                    row.ratings[other.difficulty] = other.rating;
+                }
             frontend.songs.push_back(std::move(row));
             visibleSongs.push_back(i);
         }
@@ -112,7 +114,7 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
                     std::filesystem::is_regular_file(song.charts[difficulty].path))
                     p.songs.push_back({song.titleEnglish.empty() ? song.title : song.titleEnglish,
                         song.charts[difficulty].path, song.audio, song.movie, difficulty,
-                        song.id, song.romRoot});
+                        song.id, song.romRoot, song.charts[difficulty].rating});
     }
     std::vector<PortableDsc::ModSong> songPacks;
     std::string songError;
@@ -123,7 +125,7 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
                     std::filesystem::is_regular_file(song.charts[difficulty].path))
                     p.songs.push_back({song.titleEnglish.empty() ? song.title : song.titleEnglish,
                         song.charts[difficulty].path, song.audio, song.movie, difficulty,
-                        song.id, song.romRoot});
+                        song.id, song.romRoot, song.charts[difficulty].rating});
     std::error_code scanError;
     for (std::filesystem::directory_iterator it(documents + "/songs", scanError), end;
          !scanError && it != end; it.increment(scanError)) {

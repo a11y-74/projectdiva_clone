@@ -8,6 +8,7 @@ struct SongChoice {
     int difficulty = 3;
     int pvId = -1;
     std::string artworkRoot;
+    float rating = -1.0f;
 };
 struct GameOffsets { double song = 0, movie = 0, duration = 0; };
 struct RuntimeCommand { int type = 0; bool flag = false; double time = 0; };

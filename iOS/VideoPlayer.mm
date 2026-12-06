@@ -38,6 +38,7 @@ void VideoPlayer::Pause() { paused_ = true; [player_ pause]; }
 void VideoPlayer::Resume() { if (player_) { paused_ = false; [player_ play]; } }
 void VideoPlayer::Seek(double seconds) {
     if (!player_) return;
+    if (texture_) { CFRelease(texture_); texture_ = nullptr; }
     [player_ seekToTime:CMTimeMakeWithSeconds(std::max(0.0, seconds), 600)
       toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
     nextDriftCheck_ = std::max(0.0, seconds) + 5.0;
