@@ -524,14 +524,18 @@ void GameRuntime::Draw(bool drawBackground) {
                         const float size = std::min(p.layout.width / 4.0f - 32.0f, 260.0f);
                         target.Draw(Render::RenderCommand2D(
                             Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                            vec2(p.layout.PadCenterX(i, 4), 1228.0f),
+                            vec2(p.layout.PadCenterX(i, 4), 1180.0f),
                             0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                             Graphics::AetBlendMode::Normal, 0.88f));
                     }
                 }
-                // AET pads use the same bottom alignment, but are queued here
-                // rather than in the later HUD pass so notes and menus cover them.
-                auto padsHud = PortableDsc::MakeArcadeHudData(*p.game, 48.0f - band);
+                // AET's native pad position shows almost the entire circles.
+                // On the tablet reference only their upper portion peeks out
+                // from the bottom edge: lower them by 350 virtual pixels.
+                // Cancel the chart camera's band shift to keep that placement
+                // relative to the physical screen on every aspect ratio.
+                // Queue pads before notes and menus, never in the later HUD pass.
+                auto padsHud = PortableDsc::MakeArcadeHudData(*p.game, 350.0f - band);
                 padsHud.PadsOnly = true;
                 PortableDsc::DrawArcadeHUD(target, *p.helper, padsHud);
             }, 1920.0f, 0.0f, false, true);
