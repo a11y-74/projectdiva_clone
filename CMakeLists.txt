@@ -47,7 +47,7 @@ add_executable(ProjectDiva MACOSX_BUNDLE
 target_include_directories(ProjectDiva PRIVATE "${IOS_DIR}" "${ANDROID_CPP}")
 target_compile_features(ProjectDiva PRIVATE cxx_std_17)
 target_link_libraries(ProjectDiva PRIVATE comfy_dsc ios_vpx
-    "-framework UIKit" "-framework Foundation" "-framework OpenGLES"
+    "-framework UIKit" "-framework Foundation" "-framework CoreGraphics" "-framework OpenGLES"
     "-framework QuartzCore" "-framework AudioToolbox" "-framework AVFoundation"
     "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
 set_target_properties(ProjectDiva PROPERTIES
