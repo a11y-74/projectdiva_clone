@@ -2,8 +2,9 @@
 
 The iOS application is now written in Objective-C++/C++ (no Kotlin or JNI in
 the iOS target). `GameViewController.mm` replaces the Android activity for
-song selection, touch, foreground/background, audio/video transport and the
-display link. `GameRuntime.cpp` uses the real portable DSC parser, PlaySession,
+touch, foreground/background, audio/video transport and the display link.
+`GameRuntime.cpp` renders and hit-tests the original `PortableDsc::DrawFrontendUI`
+AET menus instead of the temporary UIKit song list, and uses the DSC parser, PlaySession,
 TargetRenderHelper, existing GLES3 sprite backend and bundled assets. Song
 packs are discovered from `Documents/` and `Documents/mods/<name>/rom/`;
 `Documents/songs/` also accepts `pv_db.txt` packs or a `.dsc` next to an
@@ -11,21 +12,25 @@ identically prefixed `.ogg` (e.g. `pv_096_extreme.dsc` + `pv_096.ogg`).
 The sample chart can be selected without a mod pack. `AudioUnitPlayer.mm`
 decodes OGG with the checked-in stb_vorbis and mixes the bundled SFX.
 
-**Not yet validated as a complete, playable iPad 9 port.** No macOS runner,
-iOS SDK or iPad is available in this Windows working directory. Xcode build,
-on-device GPU resource loading, touch/chart scoring, audiovisual latency and
-background safety still need an actual macOS build and device run. The HUD
+**Not yet validated as a complete, playable iPad 9 port.** GitHub Actions
+built and packaged the earlier prototype; these UI/video changes require
+a new CI run. No iPad is available here. On-device GPU resource loading,
+touch/chart scoring, audiovisual latency and background safety still need
+device verification. The HUD
 has a compact 4:3 variant and the note X positions are remapped; the original
 pause/result AET art and trajectories may still need layout corrections.
-Song selection and pause controls currently use UIKit rather than the
-requested fully engine-rendered, anchored AET menus.
+The original 1920x1080 AET frontend is currently centered and cropped to
+4:3, not fully re-laid out; edge controls may be clipped. Alternate songs,
+preview audio, loading composition and pixel-exact iPad UI adaptation remain
+unfinished. **This is not a full port.**
 Audio timeline currently counts submitted samples, not measured DAC output
-timestamps. Real-time PV texture upload uses VideoToolbox/GL texture cache
-for supported MP4 codecs. Arbitrary mod codec support is not guaranteed.
+timestamps. MP4 now uses background AVPlayer decode and CVOpenGLESTextureCache
+instead of blocking the UI for each VideoToolbox frame. Arbitrary mod codec
+support is not guaranteed.
 These are blockers to calling the port “finished”.
 Clear VP9-in-IVF `.usm` files are demultiplexed by `UsmVideo.cpp` and decoded
-with a pinned libvpx build, then streamed as GLES3 YUV textures. Unlike MP4,
-this is **software decoding** (not VideoToolbox hardware); on iPad 9 PV
+with a pinned libvpx build on a worker thread, then streamed as GLES3 YUV
+textures. Unlike MP4, this is **software decoding**; on iPad 9 PV
 frame rate and battery impact must be measured on-device. Encrypted USM,
 other codecs and high-bit-depth VP9 are rejected explicitly.
 Video defaults to Aspect Fill; write `1` to
@@ -47,19 +52,19 @@ cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
   -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
 xcodebuild -project build-ios/ProjectDiva.xcodeproj -scheme ProjectDiva \
   -configuration Release -sdk iphoneos -arch arm64 build \
-  CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-  CONFIGURATION_BUILD_DIR="$PWD/build-out"
+  CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+app="$(find build-ios -type d -name ProjectDiva.app -print -quit)"
 mkdir -p Payload
-cp -R build-out/ProjectDiva.app Payload/
+cp -R "$app" Payload/
 zip -qr ProjectDiva-iPadOS.ipa Payload
 ```
 
 `.github/workflows/build-ios.yml` configures the same build on macOS and,
 **if it succeeds**, publishes `ProjectDiva-iPadOS-ipa` under its Actions run.
-This checkout is not a git repository, so the workflow cannot be executed
-until the project is pushed to a GitHub repository. After installation, put
-user-owned mods under Files → On My iPad → ProjectDiva → mods, then tap
-“Refresh mods” in the song list (or relaunch the app). A free Apple ID
+The GitHub repository is `a11y-74/ios-diva`. After installation, put
+user-owned mods under Files → On My iPad → ProjectDiva → mods, then
+long-press the title/song screen for 1.5 seconds to refresh (or relaunch).
+A free Apple ID
 may require periodic re-signing.
 
 Typical Files layout (unzip the mod on iPad first):

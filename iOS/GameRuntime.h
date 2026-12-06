@@ -20,6 +20,12 @@ public:
     void Resize(int width, int height, float safeLeft = 0, float safeRight = 0,
                 float safeTop = 0, float safeBottom = 0);
     std::vector<SongChoice> Songs() const;
+    SongChoice SelectedSong() const;
+    void MenuAction(int action);
+    // Returns true if the engine's Start hit target was pressed.
+    bool MenuTouch(float virtualX, float virtualY);
+    void MenuScroll(int steps);
+    void MenuBack();
     bool Start(const SongChoice& song, GameOffsets& offsets, std::string& error);
     void Update(double chartTime, double dt);
     void Draw(bool drawBackground);

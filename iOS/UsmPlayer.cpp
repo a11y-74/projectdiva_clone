@@ -2,6 +2,7 @@
 #include <vpx/vp8dx.h>
 #include <vpx/vpx_image.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 namespace Comfy::IOS {
@@ -30,7 +31,7 @@ bool UsmPlayer::Open(const std::string& path, const std::string& cache, std::str
     if (!ExtractUsmIvf(path, cache, index_, error)) return false;
     cachePath_ = cache;
     input_.open(cache, std::ios::binary);
-    if (!input_ || !InitDecoder()) {
+    if (!input_) {
         error = "Cannot initialize VP9 decoder";
         Close(); return false;
     }
@@ -75,17 +76,15 @@ bool UsmPlayer::Open(const std::string& path, const std::string& cache, std::str
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
     glBindVertexArray(0);
-    Seek(0);
-    Resume();
-    if (!Frame(index_.frames.front().seconds)) {
-        error = "VP9 frame decode failed or unsupported pixel format";
-        Close(); return false;
-    }
-    Pause();
+    stop_ = false;
+    seekSeconds_ = -1.0;
+    worker_ = std::thread(&UsmPlayer::DecodeLoop, this);
     return true;
 }
 void UsmPlayer::Close() {
     Pause();
+    stop_ = true;
+    if (worker_.joinable()) worker_.join();
     if (decoderInitialized_) { vpx_codec_destroy(&decoder_); decoderInitialized_ = false; }
     if (vertices_) { glDeleteBuffers(1, &vertices_); vertices_ = 0; }
     if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
@@ -97,73 +96,138 @@ void UsmPlayer::Close() {
         std::filesystem::remove(cachePath_, ec);
         cachePath_.clear();
     }
-    index_ = {}; compressed_.clear(); ready_ = false; error_.clear();
+    index_ = {}; compressed_.clear(); ready_ = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        error_.clear(); hasPrepared_ = false; prepared_ = {};
+    }
+    failed_ = false; seekSeconds_ = -1; wantedSeconds_ = 0;
     cursor_ = 0; previousSeconds_ = -1;
 }
 void UsmPlayer::Seek(double seconds) {
     if (index_.frames.empty()) return;
-    Pause();
-    if (decoderInitialized_) { vpx_codec_destroy(&decoder_); decoderInitialized_ = false; }
-    if (!InitDecoder()) return;
-    cursor_ = 0;
-    for (size_t i = 0; i < index_.frames.size() && index_.frames[i].seconds <= seconds; ++i)
-        if (index_.frames[i].keyframe) cursor_ = i;
+    seekSeconds_ = std::max(0.0, seconds);
+    wantedSeconds_ = std::max(0.0, seconds);
     previousSeconds_ = -1;
     ready_ = false;
 }
-bool UsmPlayer::Upload(const vpx_image_t& image) {
+bool UsmPlayer::CopyPlanes(const vpx_image_t& image, Planes& planes) {
     if (image.fmt != VPX_IMG_FMT_I420 || !image.d_w || !image.d_h ||
         image.d_w > 4096 || image.d_h > 2304) return false;
-    const bool changed = videoWidth_ != static_cast<int>(image.d_w) ||
-                         videoHeight_ != static_cast<int>(image.d_h);
-    videoWidth_ = static_cast<int>(image.d_w);
-    videoHeight_ = static_cast<int>(image.d_h);
+    planes.width = static_cast<int>(image.d_w);
+    planes.height = static_cast<int>(image.d_h);
+    for (int plane = 0; plane < 3; ++plane) {
+        const int w = plane ? (planes.width + 1) / 2 : planes.width;
+        const int h = plane ? (planes.height + 1) / 2 : planes.height;
+        if (image.stride[plane] < w || !image.planes[plane]) return false;
+        planes.data[plane].resize(static_cast<size_t>(w) * h);
+        for (int row = 0; row < h; ++row)
+            std::copy_n(image.planes[plane] + row * image.stride[plane], w,
+                        planes.data[plane].data() + static_cast<size_t>(row) * w);
+    }
+    return true;
+}
+bool UsmPlayer::Upload(const Planes& planes) {
+    const bool changed = videoWidth_ != planes.width || videoHeight_ != planes.height;
+    videoWidth_ = planes.width; videoHeight_ = planes.height;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     for (int plane = 0; plane < 3; ++plane) {
         const int w = plane ? (videoWidth_ + 1) / 2 : videoWidth_;
         const int h = plane ? (videoHeight_ + 1) / 2 : videoHeight_;
-        if (image.stride[plane] < w || !image.planes[plane]) return false;
         glActiveTexture(GL_TEXTURE0 + plane);
         glBindTexture(GL_TEXTURE_2D, textures_[plane]);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, image.stride[plane]);
         if (changed)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED,
-                         GL_UNSIGNED_BYTE, image.planes[plane]);
+                         GL_UNSIGNED_BYTE, planes.data[plane].data());
         else
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED,
-                            GL_UNSIGNED_BYTE, image.planes[plane]);
+                            GL_UNSIGNED_BYTE, planes.data[plane].data());
     }
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     return glGetError() == GL_NO_ERROR;
 }
-bool UsmPlayer::Frame(double seconds) {
-    if (paused_ || !decoderInitialized_ || !input_) return ready_;
-    bool jump = previousSeconds_ > seconds + 0.05;
-    if (!jump && cursor_ < index_.frames.size() &&
-        index_.frames[cursor_].seconds < seconds - 2.0)
-        for (size_t i = cursor_ + 1; i < index_.frames.size() &&
-             index_.frames[i].seconds <= seconds; ++i)
-            if (index_.frames[i].keyframe) { jump = true; break; }
-    if (jump) { Seek(seconds); if (!decoderInitialized_) return false; Resume(); }
-    int budget = 2; // Never decode an unbounded GOP on the display-link callback.
-    while (cursor_ < index_.frames.size() && budget-- &&
-           index_.frames[cursor_].seconds <= seconds + 0.02) {
+void UsmPlayer::DecodeLoop() {
+    if (!InitDecoder()) {
+        { std::lock_guard<std::mutex> lock(mutex_); error_ = "VP9 decoder unavailable"; }
+        failed_ = true; return;
+    }
+    while (!stop_) {
+        const double seek = seekSeconds_.exchange(-1.0);
+        if (seek >= 0) {
+            vpx_codec_destroy(&decoder_); decoderInitialized_ = false;
+            if (!InitDecoder()) {
+                { std::lock_guard<std::mutex> lock(mutex_); error_ = "VP9 seek failed"; }
+                failed_ = true; return;
+            }
+            cursor_ = 0;
+            for (size_t i = 0; i < index_.frames.size() &&
+                 index_.frames[i].seconds <= seek; ++i)
+                if (index_.frames[i].keyframe) cursor_ = i;
+            std::lock_guard<std::mutex> lock(mutex_);
+            hasPrepared_ = false;
+        }
+        const double seconds = wantedSeconds_;
+        if (cursor_ >= index_.frames.size() || !playing_ ||
+            index_.frames[cursor_].seconds > seconds + 0.05) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(4)); continue;
+        }
+        bool pending;
+        { std::lock_guard<std::mutex> lock(mutex_); pending = hasPrepared_; }
+        if (pending) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
+        if (index_.frames[cursor_].seconds + 1.0 < seconds) {
+            size_t keyframe = cursor_;
+            for (size_t i = cursor_ + 1; i < index_.frames.size() &&
+                 index_.frames[i].seconds <= seconds; ++i)
+                if (index_.frames[i].keyframe) keyframe = i;
+            if (keyframe != cursor_) {
+                vpx_codec_destroy(&decoder_); decoderInitialized_ = false;
+                if (!InitDecoder()) {
+                    { std::lock_guard<std::mutex> lock(mutex_); error_ = "VP9 resync failed"; }
+                    failed_ = true; return;
+                }
+                cursor_ = keyframe;
+            }
+        }
         const auto frame = index_.frames[cursor_++];
         compressed_.resize(frame.size);
         input_.clear();
         input_.seekg(static_cast<std::streamoff>(frame.fileOffset));
         if (!input_.read(reinterpret_cast<char*>(compressed_.data()), frame.size) ||
             vpx_codec_decode(&decoder_, compressed_.data(), frame.size, nullptr, 0) != VPX_CODEC_OK) {
-            error_ = "USM VP9 frame decode failed";
-            paused_ = true; return ready_;
+            { std::lock_guard<std::mutex> lock(mutex_); error_ = "USM VP9 frame decode failed"; }
+            failed_ = true; return;
         }
         vpx_codec_iter_t iter = nullptr;
         vpx_image_t* decoded = nullptr;
         while (vpx_image_t* image = vpx_codec_get_frame(&decoder_, &iter)) decoded = image;
-        if (decoded && !(ready_ = Upload(*decoded))) {
-            error_ = "USM VP9 pixel format or GL upload unsupported";
-            paused_ = true; return false;
+        if (decoded) {
+            Planes next;
+            next.seconds = frame.seconds;
+            if (!CopyPlanes(*decoded, next)) {
+                { std::lock_guard<std::mutex> lock(mutex_); error_ = "USM VP9 pixel format unsupported"; }
+                failed_ = true; return;
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (seekSeconds_ < 0) { prepared_ = std::move(next); hasPrepared_ = true; }
         }
+    }
+}
+bool UsmPlayer::Frame(double seconds) {
+    if (paused_ || !input_) return ready_;
+    if (previousSeconds_ > seconds + 0.05) Seek(seconds);
+    wantedSeconds_ = seconds;
+    Planes next;
+    bool available = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (hasPrepared_ && prepared_.seconds <= seconds + 0.02) {
+            next = std::move(prepared_);
+            hasPrepared_ = false; available = true;
+        }
+    }
+    if (available) ready_ = Upload(next);
+    if (available && !ready_) {
+        { std::lock_guard<std::mutex> lock(mutex_); error_ = "USM GL texture upload failed"; }
+        failed_ = true;
     }
     previousSeconds_ = seconds;
     return ready_;

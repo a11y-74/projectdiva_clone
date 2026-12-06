@@ -1,91 +1,73 @@
 #include "VideoPlayer.h"
-#import <OpenGLES/EAGL.h>
+#import <QuartzCore/QuartzCore.h>
 #include <algorithm>
+#include <cmath>
 namespace Comfy::IOS {
 VideoPlayer::~VideoPlayer() { Close(); }
 void VideoPlayer::Close() {
     Pause();
-    [reader_ cancelReading];
-    reader_ = nil; output_ = nil;
-    if (decoder_) { VTDecompressionSessionWaitForAsynchronousFrames(decoder_);
-                    VTDecompressionSessionInvalidate(decoder_); CFRelease(decoder_); decoder_ = nullptr; }
+    [player_.currentItem removeOutput:output_];
+    [player_ replaceCurrentItemWithPlayerItem:nil];
+    player_ = nil; output_ = nil;
     if (texture_) { CFRelease(texture_); texture_ = nullptr; }
-    if (decoded_) { CFRelease(decoded_); decoded_ = nullptr; }
     if (cache_) { CFRelease(cache_); cache_ = nullptr; }
-    if (format_) { CFRelease(format_); format_ = nullptr; }
-    if (pending_) { CFRelease(pending_); pending_ = nullptr; }
+    nextDriftCheck_ = 0.0;
 }
 bool VideoPlayer::Open(NSURL* url, EAGLContext* context) {
     Close();
-    url_ = url;
+    if (!url || !context) return false;
     [EAGLContext setCurrentContext:context];
-    if (!url || !context ||
-        CVOpenGLESTextureCacheCreate(kCFAllocatorDefault, nullptr, context, nullptr, &cache_) != kCVReturnSuccess)
-        return false;
+    if (CVOpenGLESTextureCacheCreate(kCFAllocatorDefault, nullptr, context,
+                                     nullptr, &cache_) != kCVReturnSuccess) return false;
     AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:nil];
-    AVAssetTrack* track = [[asset tracksWithMediaType:AVMediaTypeVideo] firstObject];
-    if (!track) return false;
-    format_ = (__bridge_retained CMFormatDescriptionRef)[[track formatDescriptions] firstObject];
-    if (!format_) return false;
-    NSDictionary* attrs = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-        (id)kCVPixelBufferOpenGLESCompatibilityKey: @YES};
-    VTDecompressionOutputCallbackRecord callback = {DidDecode, this};
-    if (VTDecompressionSessionCreate(kCFAllocatorDefault, format_, nullptr,
-          (__bridge CFDictionaryRef)attrs, &callback, &decoder_) != noErr) return false;
-    Seek(0);
-    return reader_ != nil;
-}
-void VideoPlayer::Pause() { paused_ = true; }
-void VideoPlayer::Resume() { if (reader_) paused_ = false; }
-void VideoPlayer::Seek(double seconds) {
-    [reader_ cancelReading]; reader_ = nil; output_ = nil;
-    if (pending_) { CFRelease(pending_); pending_ = nullptr; }
-    if (decoded_) { CFRelease(decoded_); decoded_ = nullptr; }
-    if (texture_) { CFRelease(texture_); texture_ = nullptr; }
-    if (!url_ || !decoder_) return;
-    AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url_ options:nil];
-    AVAssetTrack* track = [[asset tracksWithMediaType:AVMediaTypeVideo] firstObject];
-    if (!track) return;
-    NSError* error = nil;
-    reader_ = [[AVAssetReader alloc] initWithAsset:asset error:&error];
-    output_ = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:nil];
-    if (!reader_ || ![reader_ canAddOutput:output_]) { reader_ = nil; return; }
-    [reader_ addOutput:output_];
-    const CMTime start = CMTimeMakeWithSeconds(std::max(0.0, seconds), 600);
-    const CMTime duration = CMTIME_IS_NUMERIC(asset.duration) && CMTimeCompare(asset.duration, start) > 0
-        ? CMTimeSubtract(asset.duration, start) : kCMTimePositiveInfinity;
-    reader_.timeRange = CMTimeRangeMake(start, duration);
-    if (![reader_ startReading]) reader_ = nil;
+    if (![asset tracksWithMediaType:AVMediaTypeVideo].count) { Close(); return false; }
+    NSDictionary* attrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferOpenGLESCompatibilityKey: @YES
+    };
+    output_ = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
+    AVPlayerItem* item = [AVPlayerItem playerItemWithAsset:asset];
+    [item addOutput:output_];
+    player_ = [AVPlayer playerWithPlayerItem:item];
+    player_.muted = YES;
+    player_.automaticallyWaitsToMinimizeStalling = NO;
     paused_ = true;
+    return player_ != nil;
 }
-void VideoPlayer::DidDecode(void* opaque, void*, OSStatus status, VTDecodeInfoFlags,
-                            CVImageBufferRef image, CMTime, CMTime) {
-    auto* self = static_cast<VideoPlayer*>(opaque);
-    if (status == noErr && image) {
-        if (self->decoded_) CFRelease(self->decoded_);
-        self->decoded_ = (CVPixelBufferRef)CFRetain(image);
-    }
+void VideoPlayer::Pause() { paused_ = true; [player_ pause]; }
+void VideoPlayer::Resume() { if (player_) { paused_ = false; [player_ play]; } }
+void VideoPlayer::Seek(double seconds) {
+    if (!player_) return;
+    [player_ seekToTime:CMTimeMakeWithSeconds(std::max(0.0, seconds), 600)
+      toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    nextDriftCheck_ = std::max(0.0, seconds) + 5.0;
 }
 GLuint VideoPlayer::Frame(double seconds, int& width, int& height) {
-    if (paused_ || !reader_ || !cache_) return texture_ ? CVOpenGLESTextureGetName(texture_) : 0;
-    // Bounded work per display frame; compressed samples are decoded by VideoToolbox.
-    for (int i = 0; i < 4; ++i) {
-        CMSampleBufferRef sample = pending_ ? pending_ : [output_ copyNextSampleBuffer];
-        pending_ = nullptr;
-        if (!sample) break;
-        const double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
-        if (pts > seconds + 0.02) { pending_ = sample; break; }
-        VTDecompressionSessionDecodeFrame(decoder_, sample, 0, nullptr, nullptr);
-        VTDecompressionSessionWaitForAsynchronousFrames(decoder_);
-        CFRelease(sample);
+    if (!output_ || !cache_) return 0;
+    // Repeated exact seeks on the display-link thread stall hardware decode.
+    // Keep audio as the clock and let the video drop late frames.
+    if (!paused_ && seconds >= nextDriftCheck_) {
+        const double movieTime = CMTimeGetSeconds(player_.currentTime);
+        if (std::isfinite(movieTime) && std::abs(movieTime - seconds) > 0.9)
+            Seek(seconds);
+        nextDriftCheck_ = seconds + 5.0;
     }
-    if (decoded_) {
-        if (texture_) { CFRelease(texture_); texture_ = nullptr; }
-        width = (int)CVPixelBufferGetWidth(decoded_);
-        height = (int)CVPixelBufferGetHeight(decoded_);
-        CVOpenGLESTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache_, decoded_,
-            nullptr, GL_TEXTURE_2D, GL_RGBA, width, height, GL_BGRA_EXT, GL_UNSIGNED_BYTE, 0, &texture_);
-        CFRelease(decoded_); decoded_ = nullptr;
+    CMTime itemTime = [output_ itemTimeForHostTime:CACurrentMediaTime()];
+    if (![output_ hasNewPixelBufferForItemTime:itemTime])
+        return texture_ ? CVOpenGLESTextureGetName(texture_) : 0;
+    CVPixelBufferRef pixel = [output_ copyPixelBufferForItemTime:itemTime itemTimeForDisplay:nullptr];
+    if (!pixel) return texture_ ? CVOpenGLESTextureGetName(texture_) : 0;
+    const int w = static_cast<int>(CVPixelBufferGetWidth(pixel));
+    const int h = static_cast<int>(CVPixelBufferGetHeight(pixel));
+    CVOpenGLESTextureRef next = nullptr;
+    const CVReturn result = CVOpenGLESTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, cache_, pixel, nullptr, GL_TEXTURE_2D,
+        GL_RGBA, w, h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, 0, &next);
+    CFRelease(pixel);
+    if (result == kCVReturnSuccess && next) {
+        if (texture_) CFRelease(texture_);
+        texture_ = next;
+        width = w; height = h;
     }
     return texture_ ? CVOpenGLESTextureGetName(texture_) : 0;
 }

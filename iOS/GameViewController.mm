@@ -11,6 +11,7 @@
 #include "VideoQuad.h"
 #include "UsmPlayer.h"
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <unordered_map>
 
@@ -19,10 +20,6 @@
     CADisplayLink* _displayLink;
     UIView* _menu;
     UILabel* _status;
-    UIScrollView* _songList;
-    UIStackView* _songStack;
-    UIButton* _pauseButton;
-    UIStackView* _pauseMenu;
     std::unique_ptr<Comfy::IOS::GameRuntime> _runtime;
     Comfy::IOS::AudioUnitPlayer _audio;
     Comfy::IOS::VideoPlayer _video;
@@ -35,6 +32,7 @@
     double _prerollRemaining;
     uint64_t _lastTick;
     std::unordered_map<int, float> _touchX;
+    std::unordered_map<int, float> _touchY;
 }
 - (void)loadView {
     _glView = [[EAGLView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -75,7 +73,7 @@
 - (void)makeMenu {
     _menu = [[UIView alloc] initWithFrame:self.view.bounds];
     _menu.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _menu.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.09 alpha:0.92];
+    _menu.backgroundColor = UIColor.blackColor;
     [self.view addSubview:_menu];
     _status = [[UILabel alloc] initWithFrame:CGRectZero];
     _status.text = @"Loading game resources…";
@@ -84,61 +82,15 @@
     _status.textAlignment = NSTextAlignmentCenter;
     _status.translatesAutoresizingMaskIntoConstraints = NO;
     [_menu addSubview:_status];
-    UIButton* refresh = [UIButton buttonWithType:UIButtonTypeSystem];
-    [refresh setTitle:@"Refresh mods" forState:UIControlStateNormal];
-    [refresh addTarget:self action:@selector(refreshMods) forControlEvents:UIControlEventTouchUpInside];
-    refresh.translatesAutoresizingMaskIntoConstraints = NO;
-    [_menu addSubview:refresh];
-    _songList = [[UIScrollView alloc] initWithFrame:CGRectZero];
-    _songList.translatesAutoresizingMaskIntoConstraints = NO;
-    [_menu addSubview:_songList];
     [NSLayoutConstraint activateConstraints:@[
-        [_status.topAnchor constraintEqualToAnchor:_menu.safeAreaLayoutGuide.topAnchor constant:24],
+        [_status.centerYAnchor constraintEqualToAnchor:_menu.centerYAnchor],
         [_status.centerXAnchor constraintEqualToAnchor:_menu.centerXAnchor],
-        [_status.widthAnchor constraintLessThanOrEqualToAnchor:_menu.widthAnchor multiplier:0.9],
-        [refresh.trailingAnchor constraintEqualToAnchor:_menu.safeAreaLayoutGuide.trailingAnchor constant:-24],
-        [refresh.topAnchor constraintEqualToAnchor:_menu.safeAreaLayoutGuide.topAnchor constant:12],
-        [refresh.heightAnchor constraintEqualToConstant:48],
-        [_songList.topAnchor constraintEqualToAnchor:_status.bottomAnchor constant:20],
-        [_songList.bottomAnchor constraintEqualToAnchor:_menu.safeAreaLayoutGuide.bottomAnchor constant:-16],
-        [_songList.centerXAnchor constraintEqualToAnchor:_menu.centerXAnchor],
-        [_songList.widthAnchor constraintEqualToAnchor:_menu.widthAnchor multiplier:0.75]
+        [_status.widthAnchor constraintLessThanOrEqualToAnchor:_menu.widthAnchor multiplier:0.9]
     ]];
-    _pauseButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_pauseButton setTitle:@"Ⅱ / ▶" forState:UIControlStateNormal];
-    _pauseButton.titleLabel.font = [UIFont boldSystemFontOfSize:28];
-    [_pauseButton addTarget:self action:@selector(togglePause) forControlEvents:UIControlEventTouchUpInside];
-    _pauseButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:_pauseButton];
-    [NSLayoutConstraint activateConstraints:@[
-        [_pauseButton.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
-        [_pauseButton.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
-        [_pauseButton.widthAnchor constraintEqualToConstant:90],
-        [_pauseButton.heightAnchor constraintEqualToConstant:54]
-    ]];
-    _pauseButton.hidden = YES;
-    _pauseMenu = [[UIStackView alloc] initWithFrame:CGRectZero];
-    _pauseMenu.axis = UILayoutConstraintAxisVertical;
-    _pauseMenu.spacing = 16;
-    _pauseMenu.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:_pauseMenu];
-    [NSLayoutConstraint activateConstraints:@[
-        [_pauseMenu.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [_pauseMenu.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-        [_pauseMenu.widthAnchor constraintEqualToConstant:290]
-    ]];
-    const NSArray<NSString*>* labels = @[@"Continue", @"Retry", @"Songs"];
-    const SEL actions[] = {@selector(togglePause), @selector(retrySong), @selector(returnToSongs)};
-    for (NSInteger i = 0; i < labels.count; ++i) {
-        UIButton* button = [UIButton buttonWithType:UIButtonTypeSystem];
-        [button setTitle:labels[i] forState:UIControlStateNormal];
-        button.titleLabel.font = [UIFont boldSystemFontOfSize:28];
-        button.backgroundColor = [UIColor colorWithRed:0.03 green:0.09 blue:0.16 alpha:0.90];
-        [button addTarget:self action:actions[i] forControlEvents:UIControlEventTouchUpInside];
-        [_pauseMenu addArrangedSubview:button];
-        [button.heightAnchor constraintEqualToConstant:66].active = YES;
-    }
-    _pauseMenu.hidden = YES;
+    UILongPressGestureRecognizer* reload = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(refreshGesture:)];
+    reload.minimumPressDuration = 1.5;
+    [_glView addGestureRecognizer:reload];
 }
 - (void)initializeEngine {
     if (_runtime || ![_glView makeCurrent] || !_glView.framebufferWidth) return;
@@ -149,35 +101,11 @@
         _status.text = [NSString stringWithUTF8String:error.c_str()];
     } else {
         [self resizeEngine];
-        _status.text = @"Choose a chart";
-        [_songStack removeFromSuperview];
-        const auto songs = _runtime->Songs();
-        UIStackView* stack = [[UIStackView alloc] initWithFrame:CGRectZero];
-        _songStack = stack;
-        stack.axis = UILayoutConstraintAxisVertical;
-        stack.spacing = 12;
-        stack.translatesAutoresizingMaskIntoConstraints = NO;
-        [_songList addSubview:stack];
-        [NSLayoutConstraint activateConstraints:@[
-            [stack.topAnchor constraintEqualToAnchor:_songList.contentLayoutGuide.topAnchor],
-            [stack.bottomAnchor constraintEqualToAnchor:_songList.contentLayoutGuide.bottomAnchor],
-            [stack.leadingAnchor constraintEqualToAnchor:_songList.contentLayoutGuide.leadingAnchor],
-            [stack.trailingAnchor constraintEqualToAnchor:_songList.contentLayoutGuide.trailingAnchor],
-            [stack.widthAnchor constraintEqualToAnchor:_songList.frameLayoutGuide.widthAnchor]
-        ]];
-        for (size_t i = 0; i < songs.size(); ++i) {
-            UIButton* button = [UIButton buttonWithType:UIButtonTypeSystem];
-            NSString* name = [NSString stringWithUTF8String:songs[i].title.c_str()];
-            [button setTitle:[NSString stringWithFormat:@"%@ • level %d", name, songs[i].difficulty]
-                    forState:UIControlStateNormal];
-            button.tag = (NSInteger)i;
-            button.titleLabel.font = [UIFont systemFontOfSize:24];
-            button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-            [button addTarget:self action:@selector(selectSong:) forControlEvents:UIControlEventTouchUpInside];
-            [stack addArrangedSubview:button];
-            [button.heightAnchor constraintEqualToConstant:64].active = YES;
-        }
+        _menu.hidden = YES;
     }
+}
+- (void)refreshGesture:(UILongPressGestureRecognizer*)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) [self refreshMods];
 }
 - (void)refreshMods {
     if (_runtime && _runtime->Playing()) return;
@@ -185,11 +113,10 @@
     _runtime.reset();
     [self initializeEngine];
 }
-- (void)selectSong:(UIButton*)sender {
+- (void)startSelectedSong {
     if (!_runtime) return;
-    const auto songs = _runtime->Songs();
-    if (sender.tag < 0 || sender.tag >= static_cast<NSInteger>(songs.size())) return;
-    const auto& choice = songs[sender.tag];
+    const auto choice = _runtime->SelectedSong();
+    if (choice.chart.empty()) return;
     std::string error;
     if (!_runtime->Start(choice, _offsets, error)) {
         _status.text = [NSString stringWithUTF8String:error.c_str()]; return;
@@ -227,9 +154,6 @@
     _chartTime = 0;
     _paused = videoError;
     if (videoError) _runtime->Pause();
-    _menu.hidden = YES;
-    _pauseButton.hidden = NO;
-    _pauseMenu.hidden = !videoError;
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -273,7 +197,6 @@
             break;
         }
     }
-    _pauseMenu.hidden = !(_runtime->Playing() && _paused);
 }
 - (void)draw:(CADisplayLink*)link {
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
@@ -297,13 +220,13 @@
         }
         _runtime->Update(_chartTime, dt);
         if (_runtime->Finished() && !_paused) [self pauseGame];
-        _pauseMenu.hidden = !_paused || (!_runtime->Paused() && !_runtime->Finished());
         for (const auto& sound : _runtime->Sounds()) _audio.Effect(sound.name, sound.volume);
         [self applyCommands];
         if (_runtime->ExitRequest()) {
             [self returnToSongs];
         }
     }
+    if (_runtime && !_runtime->Playing()) _runtime->Update(0, dt);
     glViewport(0, 0, _glView.framebufferWidth, _glView.framebufferHeight);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
@@ -335,13 +258,12 @@
         [notice addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:notice animated:YES completion:nil];
     }
-    if (_runtime && _runtime->Playing()) _runtime->Draw(!videoVisible);
+    if (_runtime) _runtime->Draw(!videoVisible);
     [_glView presentFrame];
 }
 - (void)pauseGame {
     _paused = true; _audio.Pause(); _video.Pause();
     if (_usmPlayer) _usmPlayer->Pause();
-    _pauseMenu.hidden = !_runtime || !_runtime->Playing();
 }
 - (void)resumeGame {
     if (_runtime && _runtime->Playing()) {
@@ -349,7 +271,6 @@
         if (_prerollRemaining <= 0) _audio.Play();
         if (_videoActive) _video.Resume();
         if (_usmActive) _usmPlayer->Resume();
-        _pauseMenu.hidden = YES;
     }
 }
 - (void)retrySong {
@@ -369,9 +290,6 @@
     _video.Close(); _videoActive = NO;
     _usmPlayer.reset(); _usmActive = NO;
     if (_runtime) _runtime->Stop();
-    _menu.hidden = NO;
-    _pauseButton.hidden = YES;
-    _pauseMenu.hidden = YES;
 }
 - (void)togglePause {
     if (!_runtime || !_runtime->Playing()) return;
@@ -394,14 +312,29 @@
     [self startDisplayLink];
 }
 - (void)handleTouches:(NSSet<UITouch*>*)touches began:(BOOL)began {
-    if (!_runtime || !_runtime->Playing()) return;
+    if (!_runtime) return;
     const auto layout = Comfy::IOS::Layout::FromFramebuffer(_glView.framebufferWidth,
-                                                              _glView.framebufferHeight);
+                                                               _glView.framebufferHeight);
     for (UITouch* touch in touches) {
         const CGPoint p = [touch locationInView:_glView];
         const float x = layout.TouchX(p.x * _glView.contentScaleFactor, _glView.framebufferWidth);
         const float y = layout.TouchY(p.y * _glView.contentScaleFactor, _glView.framebufferHeight);
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
+        if (!_runtime->Playing()) {
+            if (began) { _touchX[id] = x; _touchY[id] = y; continue; }
+            auto it = _touchX.find(id);
+            const float dx = it == _touchX.end() ? 0 : x - it->second;
+            auto iy = _touchY.find(id);
+            const float dy = iy == _touchY.end() ? 0 : y - iy->second;
+            _touchX.erase(id);
+            _touchY.erase(id);
+            if (std::abs(dy) > 65.0f && std::abs(dy) > std::abs(dx))
+                _runtime->MenuScroll(-static_cast<int>(std::clamp(std::round(dy / 55.0f), -6.0f, 6.0f)));
+            else if (std::abs(dx) > 85.0f) _runtime->MenuAction(dx < 0 ? 3 : 2);
+            else if (_runtime->MenuTouch(x + (1920.0f - layout.width) * 0.5f, y))
+                [self startSelectedSong];
+            continue;
+        }
         if (began) _touchX[id] = x;
         else _touchX.erase(id);
         const double touchTime = _prerollRemaining > 0 ? _chartTime :
