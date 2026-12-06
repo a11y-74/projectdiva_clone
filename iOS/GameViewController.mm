@@ -113,7 +113,8 @@
         _audio.LoadEffects(effectsPath.UTF8String);
         NSString* menuMusic = [NSBundle.mainBundle.resourcePath
             stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
-        _audio.LoadMenuMusic(menuMusic.UTF8String);
+        if (!_audio.LoadMenuMusic(menuMusic.UTF8String))
+            NSLog(@"Menu music failed to decode: %@", menuMusic);
         [self resizeEngine];
         _menu.hidden = YES;
     }
@@ -140,14 +141,14 @@
 - (void)updateMenuAudio:(double)dt {
     if (!_runtime) return;
     _audio.SetVolumes(_runtime->ButtonVolume(), _runtime->SeVolume());
-    // Main menu (1) and options (3) play the looping VOX BGM; song select (2)
-    // switches to the highlighted song's instrumental+vocal preview.
+    // Title (0), main menu (1) and options (3) play the looping VOX BGM;
+    // song select (2) switches to the highlighted song's instrumental+vocal preview.
     const int screen = _runtime->Screen();
-    const bool onMenuMusic = !_runtime->Playing() && (screen == 1 || screen == 3);
+    const bool onMenuMusic = !_runtime->Playing() && (screen == 0 || screen == 1 || screen == 3);
     if (onMenuMusic) {
         if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
         _audio.SetMenuMusicGain(0.42f);
-        _audio.PlayMenuMusic();
+        if (!_audio.MenuMusicPlaying()) _audio.PlayMenuMusic();
     } else {
         _audio.StopMenuMusic();
     }

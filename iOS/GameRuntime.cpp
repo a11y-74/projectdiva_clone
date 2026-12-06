@@ -494,7 +494,9 @@ void GameRuntime::Draw(bool drawBackground) {
     // applies Position in framebuffer pixels after the zoom scale, so the
     // world-space band must be converted with camera.Zoom.
     p.target->Param.Clear = drawBackground;
-    p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
+    // Menus keep classic black letterbox bars; gameplay keeps the themed band.
+    p.target->Param.ClearColor = frontendMode ? vec4(0.0f, 0.0f, 0.0f, 1.0f) :
+        vec4(0.004f, 0.035f, 0.075f, 1.0f);
     p.camera.Position.y -= band * p.camera.Zoom;
     p.renderer->Begin(p.camera, *p.target);
     if (frontendMode) {
@@ -513,7 +515,7 @@ void GameRuntime::Draw(bool drawBackground) {
                     const float size = std::min(p.layout.width / 4.0f - 32.0f, 260.0f);
                     target.Draw(Render::RenderCommand2D(
                         Render::TexSamplerView(p.pads[i].get()), vec2(122),
-                        vec2(p.layout.PadCenterX(i, 4), 960.0f),
+                        vec2(p.layout.PadCenterX(i, 4), 1080.0f),
                         0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                         Graphics::AetBlendMode::Normal, 0.88f));
                 }
@@ -528,7 +530,9 @@ void GameRuntime::Draw(bool drawBackground) {
         p.camera.Position = savedCamera;
         p.target->Param.Clear = false;
         p.renderer->Begin(p.camera, *p.target);
-        PortableDsc::RenderArcadeHud(*p.game, *p.renderer, *p.helper, band);
+        // With a separate top-pinned HUD pass the energy gauge/progress must
+        // keep its original arcade position, not be shifted into the stage.
+        PortableDsc::RenderArcadeHud(*p.game, *p.renderer, *p.helper, 0.0f);
         PortableDsc::ChromeState pauseState;
         pauseState.ShowPause = true;
         PortableDsc::DrawChrome(*p.renderer, *p.helper, pauseState, p.chrome, false);
