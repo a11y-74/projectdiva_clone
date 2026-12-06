@@ -14,14 +14,15 @@ curl --fail --location --retry 3 \
     -o "$DEST/libvpx.tar.gz"
 tar -xzf "$DEST/libvpx.tar.gz" --strip-components=1 -C "$DEST/src"
 cd "$DEST/build"
+export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
 CC="$(xcrun --sdk iphoneos --find clang)" \
 AR="$(xcrun --sdk iphoneos --find ar)" \
 "$DEST/src/configure" --target=arm64-darwin-gcc \
-    --prefix="$DEST/install" --extra-cflags="-miphoneos-version-min=15.0" \
+    --prefix="$DEST/install" --extra-cflags="-arch arm64 -miphoneos-version-min=15.0 -isysroot $SDKROOT" \
     --disable-examples --disable-unit-tests --disable-tools \
     --disable-install-bins --disable-install-docs \
     --disable-vp8 --disable-vp9-encoder --enable-vp9-decoder \
-    --disable-asm --disable-shared --enable-static --enable-pic
+    --disable-shared --enable-static --enable-pic
 make -j"$(sysctl -n hw.ncpu)"
 make install
 test -s "$DEST/install/lib/libvpx.a"
