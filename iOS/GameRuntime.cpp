@@ -175,7 +175,7 @@ void GameRuntime::Draw(bool drawBackground) {
                     if (!p.pads[i]) continue;
                     const float size = std::min(p.layout.width / 4.0f - 28.0f, 182.0f);
                     target.Draw(Render::RenderCommand2D(
-                        Graphics::TexSamplerView(p.pads[i].get()), vec2(122),
+                        Render::TexSamplerView(p.pads[i].get()), vec2(122),
                         vec2(p.layout.PadCenterX(i, 4), p.layout.height - 155.0f),
                         0.0f, vec2(size / 244.0f), vec4(0, 0, 244, 244),
                         Graphics::AetBlendMode::Normal, 0.88f));
