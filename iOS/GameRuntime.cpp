@@ -387,12 +387,12 @@ int GameRuntime::MenuTouch(float x, float y) {
     // Frontend stages are centred, so convert the virtual touch position
     // back into the game's own 1920x1080 interface coordinates.
     const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
-    if (f.mode == Mode::SongSelect && band >= 150.0f &&
-        y >= p.layout.height - band + 20.0f && y <= p.layout.height - band + 150.0f) {
-        if (x >= 760.0f && x <= 900.0f) { MenuScroll(-1); return 2; }
-        if (x >= 1020.0f && x <= 1160.0f) { MenuScroll(1); return 2; }
-    }
     const vec2 stagePoint(x, y - band);
+    if (f.mode == Mode::SongSelect &&
+        stagePoint.y >= 900.0f && stagePoint.y <= 1040.0f) {
+        if (x >= 1470.0f && x <= 1630.0f) { MenuScroll(-1); return 2; }
+        if (x >= 1660.0f && x <= 1820.0f) { MenuScroll(1); return 2; }
+    }
     const auto chrome = p.MenuChrome();
     switch (PortableDsc::HitTestChrome(chrome, stagePoint, false)) {
     case PortableDsc::ChromeButton::Back: MenuAction(5); return 5;
@@ -510,6 +510,21 @@ void GameRuntime::Draw(bool drawBackground) {
         PortableDsc::DrawChrome(*p.renderer, *p.helper, chrome, p.chrome, true);
         if (p.frontend.mode == PortableDsc::FrontendMode::MainMenu)
             PortableDsc::DrawMenuBgmPlate(*p.renderer, p.chrome);
+        if (p.frontend.mode == PortableDsc::FrontendMode::SongSelect) {
+            // Visible navigation plate on the song screen's black lower frame.
+            // These are stage coordinates, matching MenuTouch exactly.
+            for (int i = 0; i < 2; ++i) {
+                const float left = i == 0 ? 1470.0f : 1660.0f;
+                p.renderer->Draw(Render::RenderCommand2D(
+                    vec2(left, 900.0f), vec2(160.0f, 140.0f),
+                    vec4(0.0f, 0.0f, 0.0f, 0.94f)));
+                const vec4 ink(0.90f, 0.98f, 1.0f, 1.0f);
+                const float tip = i == 0 ? 937.0f : 1003.0f;
+                const float base = i == 0 ? 1003.0f : 937.0f;
+                p.renderer->DrawLine(vec2(left + 30.0f, base), vec2(left + 80.0f, tip), ink, 14.0f);
+                p.renderer->DrawLine(vec2(left + 80.0f, tip), vec2(left + 130.0f, base), ink, 14.0f);
+            }
+        }
         // Force the letterbox bands to pure black even if the AET backdrop
         // bleeds past the centred 1920x1080 stage.
         p.renderer->Draw(Render::RenderCommand2D(
@@ -534,39 +549,14 @@ void GameRuntime::Draw(bool drawBackground) {
                             Graphics::AetBlendMode::Normal, 0.88f));
                     }
                 }
-                // AET's native pad position shows almost the entire circles.
-                // On the tablet reference only their upper portion peeks out
-                // from the bottom edge: lower them by 350 virtual pixels.
-                // Cancel the chart camera's band shift to keep that placement
-                // relative to the physical screen on every aspect ratio.
-                // Queue pads before notes and menus, never in the later HUD pass.
+                // Lower the AET pads by 350 virtual pixels relative to their
+                // native screen position. Queue them before notes and menus.
                 auto padsHud = PortableDsc::MakeArcadeHudData(*p.game, 350.0f - band);
                 padsHud.PadsOnly = true;
                 PortableDsc::DrawArcadeHUD(target, *p.helper, padsHud);
             }, 1920.0f, 0.0f, false, true);
     }
     p.renderer->End();
-
-    // Song navigation stays in the physical black letterbox, not the
-    // centred 1080-high AET menu. Its hit rectangles match MenuTouch().
-    if (frontendMode && p.frontend.mode == PortableDsc::FrontendMode::SongSelect && band >= 150.0f) {
-        p.camera.Position = savedCamera;
-        p.target->Param.Clear = false;
-        p.renderer->Begin(p.camera, *p.target);
-        const float top = p.layout.height - band + 20.0f;
-        for (int i = 0; i < 2; ++i) {
-            const float left = i == 0 ? 760.0f : 1020.0f;
-            p.renderer->Draw(Render::RenderCommand2D(
-                vec2(left, top), vec2(140.0f, 130.0f),
-                vec4(0.12f, 0.17f, 0.24f, 0.96f)));
-            const vec4 ink(0.72f, 0.91f, 1.0f, 1.0f);
-            const float cy = top + 65.0f;
-            const float tip = cy + (i == 0 ? -23.0f : 23.0f);
-            p.renderer->DrawLine(vec2(left + 38.0f, cy), vec2(left + 70.0f, tip), ink, 9.0f);
-            p.renderer->DrawLine(vec2(left + 70.0f, tip), vec2(left + 102.0f, cy), ink, 9.0f);
-        }
-        p.renderer->End();
-    }
 
     // Pass 2: HUD + PAUSE button pinned to the top of the screen. The camera
     // is unshifted and the render target is not cleared so the centred chart
