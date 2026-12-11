@@ -112,6 +112,20 @@ void AudioUnitPlayer::Effect(const std::string& name, float gain) {
 void AudioUnitPlayer::StopSounds() {
     resetSounds_.store(true, std::memory_order_relaxed);
 }
+bool AudioUnitPlayer::DecodePreviewSamples(const char* path, double startSeconds, double seconds,
+                                           std::vector<float>& outSamples) const {
+    if (!path || !*path) return false;
+    return DecodeOggWindow(path, static_cast<int>(sampleRate_), startSeconds, seconds, outSamples);
+}
+void AudioUnitPlayer::InstallPreview(const std::vector<float>& samples) {
+    StopPreview();
+    if (samples.size() < 2) return;
+    const int inactive = 1 - previewIndex_.load(std::memory_order_relaxed);
+    preview_[inactive] = samples;
+    previewFrames_.store(preview_[inactive].size() / 2, std::memory_order_relaxed);
+    previewCursor_.store(0, std::memory_order_relaxed);
+    previewIndex_.store(inactive, std::memory_order_release);
+}
 bool AudioUnitPlayer::LoadPreview(const char* path, double startSeconds, double seconds) {
     if (!path || !*path) return false;
     StopPreview();

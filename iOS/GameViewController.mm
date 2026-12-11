@@ -7,17 +7,20 @@
 #include "FileSystem_iOS.h"
 #include "GameRuntime.h"
 #include "Layout.h"
+#include "PortableRenderSession.h"
 #include "AudioUnitPlayer.h"
 #include "VideoPlayer.h"
 #include "VideoQuad.h"
 #include "UsmPlayer.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace {
-struct PendingLaneTap { float x, y; double time; };
 struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 }
 
@@ -43,18 +46,27 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     std::string _previewPath;
     double _previewDebounce;
     bool _previewLoaded;
+    bool _previewDecoding;
+    dispatch_queue_t _previewQueue;
+    std::atomic<uint64_t> _previewGen;
+    std::vector<std::pair<std::string, std::vector<float>>> _previewCache;
     int _videoWidth, _videoHeight;
     double _chartTime;
     double _prerollRemaining;
     uint64_t _lastTick;
     std::unordered_map<int, float> _touchX;
     std::unordered_map<int, float> _touchY;
-    std::unordered_map<int, PendingLaneTap> _pendingLaneTaps;
+    std::unordered_map<int, float> _slideTouchX;
+    std::unordered_map<int, int> _slideTouchDir;
     std::unordered_map<int, HeldSongArrow> _heldSongArrows;
     int _menuDragTouchId;
     float _menuDragLastY;
+    double _menuDragLastTime;
+    float _menuDragVelY;
     float _menuDragAccumY;
     bool _menuDragScrolled;
+    float _menuMomentumY;
+    float _menuMomentumAccum;
     bool _gpStickLeft;
     bool _gpStickRight;
     bool _gpL2Down;
@@ -67,10 +79,17 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 - (void)viewDidLoad {
     [super viewDidLoad];
     _paused = true;
+    _previewQueue = dispatch_queue_create("org.comfy.preview", DISPATCH_QUEUE_SERIAL);
+    _previewGen.store(0);
+    _previewDecoding = false;
     _menuDragTouchId = -1;
     _menuDragLastY = 0.0f;
+    _menuDragLastTime = 0.0;
+    _menuDragVelY = 0.0f;
     _menuDragAccumY = 0.0f;
     _menuDragScrolled = false;
+    _menuMomentumY = 0.0f;
+    _menuMomentumAccum = 0.0f;
     _gpStickLeft = false;
     _gpStickRight = false;
     _gpL2Down = false;
@@ -432,9 +451,11 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     _audio.Effect(name, 1.0f);
 }
 - (void)stopPreview {
+    _previewGen.fetch_add(1, std::memory_order_relaxed);
     _audio.StopPreview();
     _previewPath.clear();
     _previewLoaded = false;
+    _previewDecoding = false;
     _previewDebounce = 0.0;
 }
 - (void)updateMenuAudio:(double)dt {
@@ -446,7 +467,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     const int screen = _runtime->Screen();
     const bool inResult = _runtime->Playing() && _runtime->Finished();
     if (inResult) {
-        if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
+        if (_previewLoaded || _previewDecoding || !_previewPath.empty()) [self stopPreview];
         _audio.StopMenuMusic();
         _audio.SetResultMusicGain(0.55f);
         if (_runtime->ResultFailed()) {
@@ -463,31 +484,78 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     }
     const bool onMenuMusic = !_runtime->Playing() && (screen == 1 || screen == 3 || screen == 6);
     if (onMenuMusic) {
-        if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
+        if (_previewLoaded || _previewDecoding || !_previewPath.empty()) [self stopPreview];
         _audio.SetMenuMusicGain(0.42f);
         if (!_audio.MenuMusicPlaying()) _audio.PlayMenuMusic();
     } else {
         _audio.StopMenuMusic();
     }
     if (_runtime->Playing() || screen != 2) {
-        if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
+        if (_previewLoaded || _previewDecoding || !_previewPath.empty()) [self stopPreview];
         return;
     }
     const std::string path = _runtime->PreviewAudio();
     if (path != _previewPath) {
+        // Instant stop of previous song preview, cancel any in-flight async decode
+        _previewGen.fetch_add(1, std::memory_order_relaxed);
         _previewPath = path;
         _previewDebounce = 0.0;
         _previewLoaded = false;
+        _previewDecoding = false;
         _audio.StopPreview();
     }
-    if (path.empty() || _previewLoaded) return;
-    // Instant preview switch: zero debounce after stopping previous preview.
-    if (_audio.LoadPreview(path.c_str(), 30.0, 12.0)) {
-        _audio.SetPreviewGain(0.55f);
-        _audio.PlayPreview();
+    if (path.empty() || _previewLoaded || _previewDecoding) return;
+
+    // Fast path: already decoded in LRU cache -> play instantaneously with zero hitch!
+    for (auto it = _previewCache.begin(); it != _previewCache.end(); ++it) {
+        if (it->first == path) {
+            auto entry = std::move(*it);
+            _previewCache.erase(it);
+            _audio.InstallPreview(entry.second);
+            _audio.SetPreviewGain(0.55f);
+            _audio.PlayPreview();
+            _previewCache.push_back(std::move(entry));
+            _previewLoaded = true;
+            return;
+        }
     }
-    // Either way the path is marked handled so a bad file is not retried.
-    _previewLoaded = true;
+
+    // While user is actively dragging/coasting through the song list, defer decode
+    // so the 60/120fps scroll animation never hitches.
+    const bool scrolling = (_menuDragTouchId >= 0) || (std::abs(_menuMomentumY) > 120.0f);
+    if (scrolling) {
+        _previewDebounce = 0.0;
+        return;
+    }
+    _previewDebounce += dt;
+    if (_previewDebounce < 0.07) return;
+
+    _previewDecoding = true;
+    const uint64_t gen = _previewGen.load(std::memory_order_relaxed);
+    std::string decodePath = path;
+    __weak GameViewController* weakSelf = self;
+    dispatch_async(_previewQueue, ^{
+        GameViewController* strongCheck = weakSelf;
+        if (!strongCheck || strongCheck->_previewGen.load(std::memory_order_relaxed) != gen) return;
+        std::vector<float> decoded;
+        const bool ok = strongCheck->_audio.DecodePreviewSamples(decodePath.c_str(), 30.0, 12.0, decoded);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s) return;
+            if (s->_previewGen.load(std::memory_order_relaxed) != gen) return;
+            s->_previewDecoding = false;
+            s->_previewLoaded = true;
+            if (!ok || decoded.size() < 2) return;
+            if (s->_runtime && !s->_runtime->Playing() && s->_runtime->Screen() == 2) {
+                s->_audio.InstallPreview(decoded);
+                s->_audio.SetPreviewGain(0.55f);
+                s->_audio.PlayPreview();
+            }
+            // Keep last 12 decoded previews in RAM for instant switching
+            if (s->_previewCache.size() >= 12) s->_previewCache.erase(s->_previewCache.begin());
+            s->_previewCache.emplace_back(decodePath, std::move(decoded));
+        });
+    });
 }
 - (void)openGameFiles {
     // iOS has no public folder-picker API for an app's own Documents, but the
@@ -645,7 +713,29 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
                 arrow.next += 0.12;
             }
         }
-    } else _heldSongArrows.clear();
+        // Smooth inertial momentum scrolling after finger flick in SongSelect
+        if (_menuDragTouchId < 0 && std::abs(_menuMomentumY) > 35.0f) {
+            _menuMomentumAccum += _menuMomentumY * static_cast<float>(dt);
+            constexpr float kMomentumStepPx = 62.0f;
+            int steps = 0;
+            while (std::abs(_menuMomentumAccum) >= kMomentumStepPx && steps < 4) {
+                const int dir = (_menuMomentumAccum < 0.0f) ? 1 : -1;
+                _runtime->MenuScroll(dir);
+                [self uiSound:"se_ft_music_selector_select_01"];
+                _menuMomentumAccum -= (_menuMomentumAccum < 0.0f ? -kMomentumStepPx : kMomentumStepPx);
+                ++steps;
+            }
+            _menuMomentumY *= std::exp(-5.5f * static_cast<float>(dt));
+            if (std::abs(_menuMomentumY) <= 35.0f) {
+                _menuMomentumY = 0.0f;
+                _menuMomentumAccum = 0.0f;
+            }
+        }
+    } else {
+        _heldSongArrows.clear();
+        _menuMomentumY = 0.0f;
+        _menuMomentumAccum = 0.0f;
+    }
     if (_loading && _runtime) {
         _loadingElapsed += dt;
         if (_loadingElapsed >= 0.9) {
@@ -755,9 +845,13 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 }
 - (void)returnToSongs {
     [self pauseGame];
-    _pendingLaneTaps.clear();
+    _slideTouchX.clear();
+    _slideTouchDir.clear();
     _touchX.clear();
+    _touchY.clear();
     _heldSongArrows.clear();
+    _menuMomentumY = 0.0f;
+    _menuMomentumAccum = 0.0f;
     _loading = NO;
     [self stopPreview];
     _video.Close(); _videoActive = NO;
@@ -770,8 +864,11 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     [self applyCommands];
 }
 - (void)suspendGame {
-    _pendingLaneTaps.clear();
+    _slideTouchX.clear();
+    _slideTouchDir.clear();
     _heldSongArrows.clear();
+    _menuMomentumY = 0.0f;
+    _menuMomentumAccum = 0.0f;
     if (_displayLink) { [_displayLink invalidate]; _displayLink = nil; }
     if (_runtime) _runtime->Pause();
     [self pauseGame];
@@ -790,14 +887,24 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     _lastTick = mach_absolute_time();
     [self startDisplayLink];
 }
+- (void)worldCoordsForTouch:(UITouch*)touch outX:(float*)outX outY:(float*)outY {
+    const auto vp = Comfy::PortableDsc::AdaptiveViewport::FromFramebuffer(
+        _glView.framebufferWidth, _glView.framebufferHeight);
+    const CGPoint p = [touch locationInView:_glView];
+    const float w = static_cast<float>(_glView.bounds.size.width);
+    const float h = static_cast<float>(_glView.bounds.size.height);
+    const float normX = w > 0.0f ? static_cast<float>(p.x) / w : 0.0f;
+    const float normY = h > 0.0f ? static_cast<float>(p.y) / h : 0.0f;
+    *outX = vp.left + normX * vp.width();
+    *outY = vp.top + normY * vp.height();
+}
 - (void)handleTouches:(NSSet<UITouch*>*)touches began:(BOOL)began {
     if (!_runtime || _loading) return;
-    const auto layout = Comfy::IOS::Layout::FromFramebuffer(_glView.framebufferWidth,
-                                                               _glView.framebufferHeight);
+    const auto vp = Comfy::PortableDsc::AdaptiveViewport::FromFramebuffer(
+        _glView.framebufferWidth, _glView.framebufferHeight);
     for (UITouch* touch in touches) {
-        const CGPoint p = [touch locationInView:_glView];
-        const float x = layout.TouchX(p.x * _glView.contentScaleFactor, _glView.framebufferWidth);
-        const float y = layout.TouchY(p.y * _glView.contentScaleFactor, _glView.framebufferHeight);
+        float x = 0.0f, y = 0.0f;
+        [self worldCoordsForTouch:touch outX:&x outY:&y];
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
         if (!_runtime->Playing()) {
             if (!began && _heldSongArrows.erase(id)) {
@@ -805,11 +912,11 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
                 continue;
             }
             if (began && _runtime->Screen() == 2) {
-                const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
-                if (y >= band + 900.0f && y <= band + 1040.0f) {
+                if (y >= 900.0f && y <= 1040.0f) {
                     const int direction = x >= 1470.0f && x <= 1630.0f ? -1 :
                         x >= 1660.0f && x <= 1820.0f ? 1 : 0;
                     if (direction) {
+                        _menuMomentumY = 0.0f;
                         _heldSongArrows[id] = {direction};
                         _runtime->MenuScroll(direction);
                         [self uiSound:"se_ft_music_selector_select_01"];
@@ -819,13 +926,15 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
             }
             if (began) {
                 _touchX[id] = x; _touchY[id] = y;
-                const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
-                const float stageY = y - band;
+                _menuMomentumY = 0.0f;
+                _menuMomentumAccum = 0.0f;
                 if (_runtime->Screen() == 2 && _menuDragTouchId < 0 &&
-                    x < 920.0f && stageY >= 110.0f && stageY <= 980.0f &&
-                    !(x <= 130.0f && stageY >= 955.0f)) {
+                    x < 940.0f && y >= 110.0f && y <= 980.0f &&
+                    !(x <= vp.left + 150.0f && y >= vp.bottom - 130.0f)) {
                     _menuDragTouchId = id;
-                    _menuDragLastY = stageY;
+                    _menuDragLastY = y;
+                    _menuDragLastTime = CACurrentMediaTime();
+                    _menuDragVelY = 0.0f;
                     _menuDragAccumY = 0.0f;
                     _menuDragScrolled = false;
                 }
@@ -833,8 +942,13 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
             }
             const bool wasDragged = (id == _menuDragTouchId && _menuDragScrolled);
             if (id == _menuDragTouchId) {
+                if (wasDragged && std::abs(_menuDragVelY) > 180.0f) {
+                    _menuMomentumY = std::clamp(_menuDragVelY, -2800.0f, 2800.0f);
+                    _menuMomentumAccum = 0.0f;
+                }
                 _menuDragTouchId = -1;
                 _menuDragAccumY = 0.0f;
+                _menuDragVelY = 0.0f;
                 _menuDragScrolled = false;
             }
             auto it = _touchX.find(id);
@@ -871,31 +985,21 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
             }
             continue;
         }
+        // Gameplay touch: immediate response on touch-down (no laggy lift-deferral!)
         const double touchTime = [self cbfInputTime:touch.timestamp];
-        const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
-        const bool overlap = !_runtime->Paused() && !_runtime->Finished() &&
-            x >= 0.0f && x <= 1920.0f &&
-            y >= band + Comfy::IOS::Layout::LaneStartStageY &&
-            y < band + Comfy::IOS::Layout::SlideEndStageY;
         if (began) {
-            _touchX[id] = x;
-            if (overlap) {
-                _pendingLaneTaps[id] = {x, y, touchTime};
-                continue;
+            const int hitRes = _runtime->Touch(x, y, id, true, touchTime);
+            // Only slide-zone touches (2) track horizontal slides; Classic Mode face
+            // buttons (1) never accidentally morph into slides when held.
+            if (hitRes == 2) {
+                _slideTouchX[id] = x;
+                _slideTouchDir[id] = 0;
             }
         } else {
-            _touchX.erase(id);
-            auto pending = _pendingLaneTaps.find(id);
-            if (pending != _pendingLaneTaps.end()) {
-                // Only a stationary gesture becomes a button press; use its
-                // original timestamp so arbitration does not shift judgment.
-                const auto tap = pending->second;
-                _pendingLaneTaps.erase(pending);
-                if (!_runtime->Paused() && !_runtime->Finished())
-                    _runtime->Touch(tap.x, tap.y, id, true, tap.time);
-            }
+            _slideTouchX.erase(id);
+            _slideTouchDir.erase(id);
+            _runtime->Touch(x, y, id, false, touchTime);
         }
-        _runtime->Touch(x, y, id, began, touchTime);
     }
     [self applyCommands];
     // A pause-menu tap can request "return to song selection" while transport
@@ -906,19 +1010,22 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self handleTouches:touches began:YES]; }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     if (_paused || !_runtime) return;
-    const auto layout = Comfy::IOS::Layout::FromFramebuffer(_glView.framebufferWidth,
-                                                              _glView.framebufferHeight);
     if (!_runtime->Playing()) {
         if (_runtime->Screen() == 2 && _menuDragTouchId >= 0) {
-            const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
+            const double now = CACurrentMediaTime();
             for (UITouch* touch in touches) {
                 const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
                 if (id != _menuDragTouchId) continue;
-                const CGPoint p = [touch locationInView:_glView];
-                const float y = layout.TouchY(p.y * _glView.contentScaleFactor, _glView.framebufferHeight) - band;
-                _menuDragAccumY += (y - _menuDragLastY);
+                float x = 0.0f, y = 0.0f;
+                [self worldCoordsForTouch:touch outX:&x outY:&y];
+                const float dy = y - _menuDragLastY;
+                const double dtMove = std::max(0.004, now - _menuDragLastTime);
+                const float instVel = dy / static_cast<float>(dtMove);
+                _menuDragVelY = _menuDragVelY * 0.45f + instVel * 0.55f;
                 _menuDragLastY = y;
-                constexpr float kStepPx = 74.0f;
+                _menuDragLastTime = now;
+                _menuDragAccumY += dy;
+                constexpr float kStepPx = 62.0f;
                 while (std::abs(_menuDragAccumY) >= kStepPx) {
                     const int step = (_menuDragAccumY < 0.0f) ? 1 : -1;
                     _runtime->MenuScroll(step);
@@ -930,48 +1037,28 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         }
         return;
     }
+    if (_runtime->Paused() || _runtime->Finished()) return;
     for (UITouch* touch in touches) {
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
-        if (_heldSongArrows.count(id)) continue;
-        auto it = _touchX.find(id);
-        if (it == _touchX.end()) continue;
-        const CGPoint p = [touch locationInView:_glView];
-        const float x = layout.TouchX(p.x * _glView.contentScaleFactor, _glView.framebufferWidth);
-        const float y = layout.TouchY(p.y * _glView.contentScaleFactor, _glView.framebufferHeight);
-        const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
-        auto pending = _pendingLaneTaps.find(id);
-        if (pending != _pendingLaneTaps.end()) {
-            const float dx = x - pending->second.x;
-            const float dy = y - pending->second.y;
-            if (std::abs(dx) < 48.0f || std::abs(dx) <= std::abs(dy)) continue;
-            _pendingLaneTaps.erase(pending);
-            // This finger is now exclusively a slide; no button was pressed.
-            const double touchTime = [self cbfInputTime:touch.timestamp];
-            _runtime->Slide(id, dx > 0.0f, touchTime);
-            it->second = x;
-            continue;
-        }
-        // Swipes are accepted through the overlap, but never in the lower
-        // button-only region. A stationary finger never generates a slide.
-        if (x < 0.0f || x > 1920.0f || y < 28.0f ||
-            y >= band + Comfy::IOS::Layout::SlideEndStageY) {
-            it->second = x;
-            continue;
-        }
+        auto it = _slideTouchX.find(id);
+        if (it == _slideTouchX.end()) continue;
+        float x = 0.0f, y = 0.0f;
+        [self worldCoordsForTouch:touch outX:&x outY:&y];
         const float delta = x - it->second;
-        if (std::abs(delta) < 48.0f) continue;
+        constexpr float kSlideThreshold = 26.0f;
+        if (std::abs(delta) < kSlideThreshold) continue;
+        const int dir = delta > 0.0f ? 1 : -1;
         const double touchTime = [self cbfInputTime:touch.timestamp];
-        _runtime->Slide(id, delta > 0, touchTime);
+        if (_slideTouchDir[id] != dir) {
+            _slideTouchDir[id] = dir;
+            _runtime->Slide(id, dir > 0, touchTime);
+        }
         it->second = x;
     }
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self handleTouches:touches began:NO]; }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     if (_runtime && _runtime->Playing()) {
-        for (UITouch* touch in touches) {
-            const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
-            _pendingLaneTaps.erase(id);
-        }
         [self handleTouches:touches began:NO];
         return;
     }
@@ -979,7 +1066,12 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
         _heldSongArrows.erase(id);
         _touchX.erase(id); _touchY.erase(id);
-        if (id == _menuDragTouchId) { _menuDragTouchId = -1; _menuDragAccumY = 0.0f; _menuDragScrolled = false; }
+        if (id == _menuDragTouchId) {
+            _menuDragTouchId = -1;
+            _menuDragAccumY = 0.0f;
+            _menuDragVelY = 0.0f;
+            _menuDragScrolled = false;
+        }
     }
 }
 - (void)dealloc {

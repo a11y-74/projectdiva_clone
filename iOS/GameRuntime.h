@@ -49,8 +49,10 @@ public:
     void Stop();
     void Press(int id, int flags, double chartTime, uint16_t classicMask = 0);
     void Release(int id, double chartTime);
-    void Touch(float virtualX, float virtualY, int id, bool began, double chartTime);
+    // Returns 1 if a button/pause/menu was hit, 2 if slide-eligible touch, 0 otherwise.
+    int Touch(float virtualX, float virtualY, int id, bool began, double chartTime);
     void Slide(int id, bool right, double chartTime);
+    bool ClassicControlsEnabled() const;
     void SetStandardModeForGamepad();
     void TriggerBindInput(int triggerIndex, bool pressed, double chartTime);
     std::vector<RuntimeCommand> Commands();

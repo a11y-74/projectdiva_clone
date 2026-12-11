@@ -35,6 +35,9 @@ public:
     // Song select preview: a short window decoded from the selected OGG, mixed
     // on top of the music stream and looped until the selection changes.
     bool LoadPreview(const char* path, double startSeconds, double seconds);
+    bool DecodePreviewSamples(const char* path, double startSeconds, double seconds,
+                              std::vector<float>& outSamples) const;
+    void InstallPreview(const std::vector<float>& samples);
     void PlayPreview();
     void StopPreview();
     void SetPreviewGain(float gain);

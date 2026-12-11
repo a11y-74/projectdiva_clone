@@ -439,7 +439,9 @@ void GameRuntime::Resize(int w, int h, float safeLeft, float safeRight,
     if (p.backend) p.backend->SetViewport(p.width, p.height);
     if (p.target) p.target->Param.Resolution = ivec2(p.width, p.height);
     p.camera.ProjectionSize = vec2(p.width, p.height);
-    p.camera.CenterAndZoomToFit(vec2(p.layout.width, p.layout.height));
+    // Match Android & PC exactly: fit 1920x1080 uniformly so both 4:3 iPads and
+    // ultrawide iPhones map pixel-for-pixel to AdaptiveViewport::FromFramebuffer!
+    p.camera.CenterAndZoomToFit(vec2(1920.0f, 1080.0f));
 }
 std::vector<SongChoice> GameRuntime::Songs() const { return impl_->songs; }
 SongChoice GameRuntime::SelectedSong() const {
@@ -616,10 +618,14 @@ int GameRuntime::MenuTouch(float x, float y) {
     auto& f = p.frontend;
     using Mode = PortableDsc::FrontendMode;
     using Kind = PortableDsc::FrontendHitKind;
-    // Frontend stages are centred, so convert the virtual touch position
-    // back into the game's own 1920x1080 interface coordinates.
-    const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
-    const vec2 stagePoint(x, y - band);
+    // Touch coordinates are already mapped into AdaptiveViewport world space.
+    const auto vp = PortableDsc::AdaptiveViewport::FromFramebuffer(p.width, p.height);
+    f.viewportLeft = vp.left;
+    f.viewportRight = vp.right;
+    f.viewportTop = vp.top;
+    f.viewportBottom = vp.bottom;
+    f.showMobileNav = true;
+    const vec2 stagePoint(x, y);
     if (f.mode == Mode::SongSelect) {
         if (x >= 1740.0f && x <= 1900.0f &&
             stagePoint.y >= 300.0f && stagePoint.y <= 440.0f) {
@@ -869,60 +875,38 @@ void GameRuntime::Draw(bool drawBackground) {
     p.frontend.viewportBottom = vp.bottom;
     p.frontend.showMobileNav = true;
 
-    const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
-    const vec2 savedCamera = p.camera.Position;
-
+    p.camera.ProjectionSize = vec2(static_cast<f32>(p.width), static_cast<f32>(p.height));
+    p.camera.CenterAndZoomToFit(vec2(1920.0f, 1080.0f));
     p.target->Param.Clear = drawBackground;
     p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
-    p.camera.Position.y -= band * p.camera.Zoom;
     p.renderer->Begin(p.camera, *p.target);
     if (frontendMode) {
         PortableDsc::DrawFrontendUI(*p.renderer, *p.helper, p.frontend);
     } else {
-        // Pass 1: Centred 16:9 stage/video -> Tap/Classic Touch Controls (STRICTLY UNDERNEATH chart notes!) -> Chart Notes/Trails/Buttons
-        auto underHud = PortableDsc::MakeArcadeHudData(*p.game, band);
-        underHud.ScreenLeft = vp.left;
-        underHud.ScreenRight = vp.right;
-        underHud.TopOffset = -band;
-        PortableDsc::RenderPlaySessionFrame(*p.game, *p.renderer, *p.helper, *p.helperEx,
-            drawBackground, [&](Render::Renderer2D& target) {
-                if (!p.game->Frame().resultMenu.active)
-                    PortableDsc::DrawGameplayTouchControls(target, *p.helper, underHud);
-            }, 1920.0f, 0.0f, false, true);
-    }
-    p.renderer->End();
-
-    // Pass 2: Unshifted top-pinned HUD (without re-drawing touch controls; skipped on Result screen!).
-    if (!frontendMode && !p.game->Frame().resultMenu.active) {
-        p.camera.Position = savedCamera;
-        p.target->Param.Clear = false;
-        p.renderer->Begin(p.camera, *p.target);
-        const float bottomExt = std::max(0.0f, p.layout.height - 1080.0f);
+        const float bottomExt = vp.bottom - 1080.0f;
         auto hud = PortableDsc::MakeArcadeHudData(*p.game, bottomExt);
         hud.ScreenLeft = vp.left;
         hud.ScreenRight = vp.right;
-        hud.TopOffset = 0.0f;
-        hud.DrawTouchControls = false;
+        hud.TopOffset = vp.top;
         hud.ShowTouchPauseButton = !p.game->Frame().pauseMenu.active;
         hud.PauseDoubleTapArmed = p.pauseTapPending &&
             std::chrono::duration<double>(std::chrono::steady_clock::now() - p.lastPauseTap).count() <= 0.45;
-        PortableDsc::DrawArcadeHUD(*p.renderer, *p.helper, hud);
-        p.renderer->End();
+        // Pass 1: Stage/video -> Tap/Classic Touch Controls (STRICTLY UNDERNEATH chart notes!) -> Chart Notes/Trails/Buttons
+        PortableDsc::RenderPlaySessionFrame(*p.game, *p.renderer, *p.helper, *p.helperEx,
+            drawBackground, [&](Render::Renderer2D& target) {
+                if (!p.game->Frame().resultMenu.active)
+                    PortableDsc::DrawGameplayTouchControls(target, *p.helper, hud);
+            }, 1920.0f, bottomExt, false, true);
+
+        // Pass 2: Full-width top-pinned proportional HUD & Pause notch (skipped on Result screen!)
+        if (!p.game->Frame().resultMenu.active) {
+            hud.DrawTouchControls = false;
+            PortableDsc::DrawArcadeHUD(*p.renderer, *p.helper, hud);
+        }
+        // Pass 3: Pause fade + Pause Menu strictly ON TOP of gameplay, HUD, and Tap/Classic pads.
+        PortableDsc::RenderPlaySessionPauseOverlay(*p.game, *p.renderer, *p.helper, vp);
     }
-    // Pass 3: Pause fade + Pause Menu strictly ON TOP of gameplay, HUD, and Tap Mode pads.
-    if (!frontendMode && (p.game->Frame().pauseMenu.active ||
-        p.game->Frame().pauseFadeOpacity > 0.0f || p.game->Frame().fadeOpacity > 0.0f)) {
-        p.camera.Position = savedCamera;
-        p.camera.Position.y -= band * p.camera.Zoom;
-        p.target->Param.Clear = false;
-        p.renderer->Begin(p.camera, *p.target);
-        auto fullVp = vp;
-        fullVp.top -= band;
-        fullVp.bottom += band;
-        PortableDsc::RenderPlaySessionPauseOverlay(*p.game, *p.renderer, *p.helper, fullVp);
-        p.renderer->End();
-    }
-    p.camera.Position = savedCamera;
+    p.renderer->End();
 }
 void GameRuntime::Pause() {
     if (impl_->game && !impl_->game->Frame().pauseMenu.active &&
@@ -981,21 +965,23 @@ void GameRuntime::TriggerBindInput(int triggerIndex, bool pressed, double time) 
     if (PortableDsc::ResolveTriggerBind(bind, bf, sp, cm, rightSide))
         impl_->game->Press({id, bf, sp, cm}, time);
 }
-void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
+bool GameRuntime::ClassicControlsEnabled() const {
+    const auto& s = impl_->game ? impl_->game->Settings() : impl_->frontend.settings;
+    return s.classicControls;
+}
+int GameRuntime::Touch(float x, float y, int id, bool began, double time) {
     auto& p = *impl_;
-    if (!p.game) return;
-    if (!began) { Release(id, time); return; }
-    const float band = std::max(0.0f, p.layout.height - 1080.0f) * 0.5f;
-    const float stageY = y - band;
+    if (!p.game) return 0;
+    if (!began) { Release(id, time); return 0; }
     if (p.game->Frame().pauseMenu.active) {
-        p.game->ClickPauseMenu(x, stageY); return;
+        p.game->ClickPauseMenu(x, y); return 1;
     }
     if (p.game->Frame().resultMenu.active) {
-        p.game->ClickResultMenu(x, stageY); return;
+        p.game->ClickResultMenu(x, y); return 1;
     }
     // Integrated top-center semi-transparent Pause notch (double-tap within 0.45s to pause)
     const auto vp = PortableDsc::AdaptiveViewport::FromFramebuffer(p.width, p.height);
-    if (PortableDsc::HitTestTopCenterPauseButton(vp, vec2(x, stageY))) {
+    if (PortableDsc::HitTestTopCenterPauseButton(vp, vec2(x, y))) {
         const auto now = std::chrono::steady_clock::now();
         const double elapsed = p.pauseTapPending
             ? std::chrono::duration<double>(now - p.lastPauseTap).count() : 99.0;
@@ -1006,24 +992,26 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
             p.pauseTapPending = true;
             p.lastPauseTap = now;
         }
-        return;
+        return 1;
     }
-    // Classic Gamepad Mode (dual diamonds with independent left/right feedback + 4 diagonal combo zones + corner QUAD)
+    // Classic Gamepad Mode: exact match with DrawGameplayTouchControls (AdaptiveViewport vp)
     if (p.game->Settings().classicControls) {
-        PortableDsc::AdaptiveViewport gpVp = vp;
-        gpVp.top = -band;
-        gpVp.bottom = 1080.0f + band;
-        const auto gp = PortableDsc::ClassicGamepadLayout::FromViewport(gpVp);
-        const auto hit = gp.hitTest(x, stageY, p.game->HasActiveComboNoteOnScreen());
-        if (hit.noteFlags != 0) Press(id, hit.noteFlags, time, hit.classicMask);
-        return;
+        const auto gp = PortableDsc::ClassicGamepadLayout::FromViewport(vp);
+        const auto hit = gp.hitTest(x, y, p.game->HasActiveComboNoteOnScreen());
+        if (hit.noteFlags != 0) {
+            Press(id, hit.noteFlags, time, hit.classicMask);
+            return 1;
+        }
+        return gp.isSlideZone(x, y) ? 2 : 0;
     }
-    // Full-width proportional Tap Mode lanes
+    // Full-width proportional Tap Mode lanes + upper/overlap slide zone
     const auto tap = PortableDsc::TapModeLayout::FromViewport(vp);
-    const int lane = tap.hitTestLane(x, stageY);
+    const int lane = tap.hitTestLane(x, y);
     if (lane >= 0) {
         Press(id, 1 << lane, time);
+        return 2;
     }
+    return tap.isSlideZone(x, y) ? 2 : 0;
 }
 std::vector<RuntimeCommand> GameRuntime::Commands() {
     std::vector<RuntimeCommand> out;

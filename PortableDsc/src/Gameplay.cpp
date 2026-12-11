@@ -40,12 +40,22 @@ namespace Comfy::PortableDsc
         return true;
     }
 
-    Hit EvaluateHit(double remainingSeconds, bool slide, bool matchingType)
+    Hit EvaluateHit(double remainingSeconds, bool slide, bool matchingType, bool touchForgiving)
     {
         using namespace Studio::Editor;
         const TimeSpan remaining = TimeSpan::FromSeconds(remainingSeconds);
-        const TimeSpan coolThreshold = slide ? HitThreshold::CoolSlide : HitThreshold::Cool;
-        const TimeSpan fineThreshold = slide ? HitThreshold::FineSlide : HitThreshold::Fine;
+        const TimeSpan coolThreshold = touchForgiving
+            ? TimeSpan::FromMilliseconds(slide ? 60.0 : 42.0)
+            : (slide ? HitThreshold::CoolSlide : HitThreshold::Cool);
+        const TimeSpan fineThreshold = touchForgiving
+            ? TimeSpan::FromMilliseconds(slide ? 150.0 : 90.0)
+            : (slide ? HitThreshold::FineSlide : HitThreshold::Fine);
+        const TimeSpan safeThreshold = touchForgiving
+            ? TimeSpan::FromMilliseconds(120.0)
+            : HitThreshold::Safe;
+        const TimeSpan sadThreshold = touchForgiving
+            ? TimeSpan::FromMilliseconds(150.0)
+            : HitThreshold::Sad;
         Hit hit { HitEvaluation::Worst, HitPrecision::Late, false };
         if (remaining <= coolThreshold && remaining >= -coolThreshold)
         {
@@ -59,15 +69,15 @@ namespace Comfy::PortableDsc
             hit.precision = HitThreshold::EvaluatePrecision(remaining, fineThreshold);
             hit.successful = true;
         }
-        else if (remaining <= HitThreshold::Safe && remaining >= -HitThreshold::Safe)
+        else if (remaining <= safeThreshold && remaining >= -safeThreshold)
         {
             hit.evaluation = matchingType ? HitEvaluation::Safe : HitEvaluation::WrongSafe;
-            hit.precision = HitThreshold::EvaluatePrecision(remaining, HitThreshold::Safe);
+            hit.precision = HitThreshold::EvaluatePrecision(remaining, safeThreshold);
         }
-        else if (remaining <= HitThreshold::Sad && remaining >= -HitThreshold::Sad)
+        else if (remaining <= sadThreshold && remaining >= -sadThreshold)
         {
             hit.evaluation = matchingType ? HitEvaluation::Sad : HitEvaluation::WrongSad;
-            hit.precision = HitThreshold::EvaluatePrecision(remaining, HitThreshold::Sad);
+            hit.precision = HitThreshold::EvaluatePrecision(remaining, sadThreshold);
         }
         return hit;
     }

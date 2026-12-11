@@ -860,8 +860,9 @@ namespace Comfy::PortableDsc
 
         // O(log N) lookup into the active hit window [time - Worst .. time + Sad].
         // Also ensures a slide input isn't blocked by an overlapping unhit button pair (and vice versa).
-        const double worstWindow = Studio::Editor::HitThreshold::Worst.TotalSeconds();
-        const double sadWindow = Studio::Editor::HitThreshold::Sad.TotalSeconds();
+        const bool touchForgiving = (Settings().tapMode || Settings().classicControls);
+        const double worstWindow = WorstWindowSeconds(touchForgiving);
+        const double sadWindow = SadWindowSeconds(touchForgiving);
         const bool inputHasSlide = (binding.types & (TypeFlag(ButtonType::SlideL) | TypeFlag(ButtonType::SlideR))) != 0;
         const bool inputHasFace = (binding.types & 0x0Fu) != 0;
 
@@ -956,11 +957,10 @@ namespace Comfy::PortableDsc
                     lastSlideAction = wallTime;
                 }
 
-                // Authored chart and timing offsets define the hit window; the
-                // touch-oriented tolerance scheme was removed with Tap Mode.
+                // Slightly more forgiving hit windows when playing via touchscreen Tap / Classic Mode.
                 const Hit judgement = EvaluateHit(
                     remaining,
-                    IsSlide(next->game.button), matching);
+                    IsSlide(next->game.button), matching, touchForgiving);
                 next->hit = true;
                 next->remainingOnHit = remaining;
                 next->evaluation = judgement.evaluation;
@@ -1370,7 +1370,7 @@ namespace Comfy::PortableDsc
                         score.comboCount = 0;
                     }
                 }
-                else if (!target.hit && remaining < -Studio::Editor::HitThreshold::Worst.TotalSeconds())
+                else if (!target.hit && remaining < -WorstWindowSeconds(Settings().tapMode || Settings().classicControls))
                 {
                     target.hit = true;
                     target.remainingOnHit = remaining;

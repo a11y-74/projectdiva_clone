@@ -1190,8 +1190,6 @@ Java_org_comfy_port_MainActivity_gameTouchDown(JNIEnv*, jobject, jint pointerId,
         if (hit.noteFlags != 0)
         {
             game->Press({ 10000 + pointerId, hit.noteFlags, Comfy::PortableDsc::SlidePosition::None, hit.classicMask }, time);
-            activeTouchLanes.push_back({ pointerId, -1, pt.x, pt.x, 0 });
-            RebuildTapLanePressed();
             return JNI_TRUE;
         }
         if (gp.isSlideZone(pt.x, pt.y))
