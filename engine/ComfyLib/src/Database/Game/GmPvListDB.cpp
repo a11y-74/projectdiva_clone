@@ -3,7 +3,14 @@
 #include "Misc/StringParseHelper.h"
 #include "Misc/TextDatabaseParser.h"
 #include "IO/Stream/Manipulator/StreamWriter.h"
+#if defined(__has_include) && __has_include(<memory_resource>) && !defined(__APPLE__)
 #include <memory_resource>
+#define COMFY_USE_PMR_PV_LIST 1
+#else
+#include <string>
+#include <vector>
+#define COMFY_USE_PMR_PV_LIST 0
+#endif
 
 namespace Comfy::Database
 {
@@ -118,8 +125,12 @@ namespace Comfy::Database
 
 	IO::StreamResult GmPvListDB::Write(IO::StreamWriter& writer)
 	{
+#if COMFY_USE_PMR_PV_LIST
 		std::pmr::monotonic_buffer_resource bufferResource {};
 		std::pmr::vector<std::pmr::string> lines { &bufferResource };
+#else
+		std::vector<std::string> lines;
+#endif
 		lines.reserve(Entries.size() * 60);
 
 		char b[256];

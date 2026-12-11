@@ -50,14 +50,14 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     std::unordered_map<int, float> _touchY;
     std::unordered_map<int, PendingLaneTap> _pendingLaneTaps;
     std::unordered_map<int, HeldSongArrow> _heldSongArrows;
-    int _menuDragTouchId = -1;
-    float _menuDragLastY = 0.0f;
-    float _menuDragAccumY = 0.0f;
-    bool _menuDragScrolled = false;
-    bool _gpStickLeft = false;
-    bool _gpStickRight = false;
-    bool _gpL2Down = false;
-    bool _gpR2Down = false;
+    int _menuDragTouchId;
+    float _menuDragLastY;
+    float _menuDragAccumY;
+    bool _menuDragScrolled;
+    bool _gpStickLeft;
+    bool _gpStickRight;
+    bool _gpL2Down;
+    bool _gpR2Down;
 }
 - (void)loadView {
     _glView = [[EAGLView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -66,6 +66,14 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 - (void)viewDidLoad {
     [super viewDidLoad];
     _paused = true;
+    _menuDragTouchId = -1;
+    _menuDragLastY = 0.0f;
+    _menuDragAccumY = 0.0f;
+    _menuDragScrolled = false;
+    _gpStickLeft = false;
+    _gpStickRight = false;
+    _gpL2Down = false;
+    _gpR2Down = false;
     NSString* fitConfig = [NSString stringWithUTF8String:Comfy::IOS::DocumentsPath().c_str()];
     fitConfig = [fitConfig stringByAppendingPathComponent:@"config/pv_aspect_fit.txt"];
     NSString* value = [[NSString stringWithContentsOfFile:fitConfig
