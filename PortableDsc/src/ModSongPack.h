@@ -13,10 +13,13 @@ namespace Comfy::PortableDsc
 
     struct ModSong
     {
-        struct AlternateSong { std::string name, nameEnglish, audio; };
+        struct AlternateSong { std::string name, nameEnglish, audio, vocalName, vocalNameEnglish; };
         int id = -1;
         std::string title, titleEnglish, audio, movie, romRoot;
+        std::string defaultVocalName, defaultVocalNameEnglish;
         std::string music, lyricsAuthor, illustrator;
+        double previewStart = -1.0;
+        double previewDuration = 25.0;
         std::array<ModChart, 5> charts;
         std::map<int, std::string> lyrics, lyricsEnglish;
         std::vector<AlternateSong> alternateSongs;

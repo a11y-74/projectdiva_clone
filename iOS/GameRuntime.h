@@ -47,10 +47,12 @@ public:
     void Resume();
     void Retry();
     void Stop();
-    void Press(int id, int flags, double chartTime);
+    void Press(int id, int flags, double chartTime, uint16_t classicMask = 0);
     void Release(int id, double chartTime);
     void Touch(float virtualX, float virtualY, int id, bool began, double chartTime);
     void Slide(int id, bool right, double chartTime);
+    void SetStandardModeForGamepad();
+    void TriggerBindInput(int triggerIndex, bool pressed, double chartTime);
     std::vector<RuntimeCommand> Commands();
     // Raw engine sound events; the host mixes them through ButtonAudio so
     // volumes, slide/chain sound selection and fades match the arcade.
@@ -59,6 +61,7 @@ public:
     bool Playing() const;
     bool Paused() const;
     bool Finished() const;
+    bool ResultFailed() const;
     // False after a Bad/Awful hit so the guide vocal mutes like the arcade.
     bool VocalsActive() const;
     // 0 = title, 1 = main menu, 2 = song select, 3 = options, 4 = loading.
@@ -68,6 +71,10 @@ public:
     // Current button / SE volumes as 0..1, from the in-game settings.
     float ButtonVolume() const;
     float SeVolume() const;
+    double TimingOffsetSeconds() const;
+    void SetHitSoundNames(std::vector<std::string> names);
+    int HitSoundIndex() const;
+    void SetSongAudioDuration(double endChartTimeSeconds);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

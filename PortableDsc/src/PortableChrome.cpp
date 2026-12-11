@@ -18,6 +18,7 @@ namespace Comfy::PortableDsc
 		// The start plate encloses the game's native start hit rect and the
 		// cover icon sits inside the native alternate-vocal hit rect.
 		constexpr vec4 kBackRect { 36.0f, 36.0f, 148.0f, 137.0f };
+		constexpr vec4 kSongBackRect { 36.0f, 935.0f, 148.0f, 1036.0f };
 		constexpr vec4 kStartPlateRect { 905.0f, 800.0f, 1345.0f, 940.0f };
 		constexpr vec4 kStartLabelRect { 985.0f, 848.0f, 1265.0f, 892.0f };
 		constexpr vec4 kCoverRect { 1680.0f, 752.0f, 1780.0f, 852.0f };
@@ -114,7 +115,7 @@ namespace Comfy::PortableDsc
 	{
 		(void)stageCentered;
 		ChromeRects rects {};
-		if (state.ShowBack) rects.Back = kBackRect;
+		if (state.ShowBack) rects.Back = state.BackAtBottom ? kSongBackRect : kBackRect;
 		if (state.ShowStart) { rects.Start = kStartPlateRect; rects.StartLabel = kStartLabelRect; }
 		if (state.ShowCover) rects.Cover = kCoverRect;
 		if (state.ShowPause) rects.Pause = kPauseRectHud;
@@ -129,6 +130,34 @@ namespace Comfy::PortableDsc
 		if (state.ShowCover && Inside(rects.Cover, point)) return ChromeButton::Cover;
 		if (state.ShowPause && Inside(rects.Pause, point)) return ChromeButton::Pause;
 		return ChromeButton::None;
+	}
+
+	bool LoadPngTextureFromMemory(Render::Renderer2D& renderer, const std::string& name,
+		const u8* bytes, size_t size, std::unique_ptr<Graphics::Tex>& out)
+	{
+		if (!bytes || size == 0) return false;
+		int width = 0, height = 0, channels = 0;
+		stbi_uc* pixels = stbi_load_from_memory(bytes, static_cast<int>(size), &width, &height, &channels, 4);
+		if (pixels == nullptr || width <= 0 || height <= 0)
+		{
+			stbi_image_free(pixels);
+			return false;
+		}
+		std::vector<u8> flipped;
+		FlipRows(pixels, width, height, flipped);
+		stbi_image_free(pixels);
+
+		auto tex = std::make_unique<Graphics::Tex>();
+		tex->Name = name;
+		auto& mip = tex->MipMapsArray.emplace_back().emplace_back();
+		mip.Size = ivec2(width, height);
+		mip.Format = Graphics::TextureFormat::RGBA8;
+		mip.DataSize = static_cast<u32>(flipped.size());
+		mip.Data = std::make_unique<u8[]>(flipped.size());
+		std::copy(flipped.begin(), flipped.end(), mip.Data.get());
+		renderer.UploadToGPUFreeCPUMemory(*tex);
+		out = std::move(tex);
+		return true;
 	}
 
 	bool LoadChromeAssets(const std::string& classicDirectory, Render::Renderer2D& renderer,

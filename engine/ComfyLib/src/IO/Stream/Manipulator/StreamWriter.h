@@ -1,9 +1,10 @@
-#pragma once
+﻿#pragma once
 #include "Types.h"
 #include "StreamManipulator.h"
 #include <list>
 #include <map>
 #include <functional>
+#include <unordered_map>
 
 namespace Comfy::IO
 {

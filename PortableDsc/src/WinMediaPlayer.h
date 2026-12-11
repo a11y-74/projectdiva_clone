@@ -20,6 +20,8 @@ namespace Comfy::PortableDsc
 		std::vector<i16> vocal48k;
 
 		bool LoadOggFile(const std::string& path);
+		bool LoadOggPreview(const std::string& path, double startSec, double durationSec);
+		bool LoadMediaFile(const std::string& path);
 		void Clear();
 		double DurationSeconds() const;
 		bool HasVocalTrack() const { return !vocal48k.empty(); }
@@ -39,6 +41,7 @@ namespace Comfy::PortableDsc
 
 		void SetSong(std::shared_ptr<const SongAudioBuffer> songBuffer);
 		void SetSongPlaying(bool playing);
+		void SetLoopRange(bool enabled, double startSec = 0.0, double endSec = 0.0);
 		void SeekSongSeconds(double songSeconds);
 		void SetVocalTargetGain(float gain);
 		void SetVolumes(float bgmGain, float buttonGain, float seGain);

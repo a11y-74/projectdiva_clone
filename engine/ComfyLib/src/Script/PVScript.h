@@ -1,8 +1,7 @@
-#pragma once
+﻿#pragma once
 #include "Types.h"
 #include "IO/Stream/FileInterfaces.h"
 #include "Time/TimeSpan.h"
-#include <memory_resource>
 #include <map>
 
 namespace Comfy
@@ -491,7 +490,8 @@ namespace Comfy
 		std::vector<PVCommand> Create();
 
 	private:
-		std::pmr::monotonic_buffer_resource bufferResource {};
-		std::pmr::map<PVCommandLayout::Time, std::pmr::vector<PVCommand>> timedCommandGroups { &bufferResource };
+		// Portable build: the PS4 toolchain ships libc++ 11, which has no
+		// <memory_resource>. Plain containers keep the same ordering.
+		std::map<PVCommandLayout::Time, std::vector<PVCommand>> timedCommandGroups;
 	};
 }

@@ -1,4 +1,4 @@
-# Builds and optionally runs the portable DSC + ComfyEngine core on Windows.
+﻿# Builds and optionally runs the portable DSC + ComfyEngine core on Windows.
 #
 #   .\build_pc.ps1              # build dsc-test.exe, dsc-inspect.exe, dsc-play.exe
 #   .\build_pc.ps1 -Run         # also run synthetic tests, real chart, dev_rom SFX/AET/renderer tests
@@ -55,6 +55,7 @@ $sources = @(
     (Join-Path $PSScriptRoot 'src\PortableChrome.cpp'),
     (Join-Path $PSScriptRoot 'src\PortableFArc.cpp'),
     (Join-Path $PSScriptRoot 'src\ModSongPack.cpp'),
+    (Join-Path $PSScriptRoot 'src\MenuMusic.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Aet\AetSet.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Aet\AetSetFile.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Aet\AetUtil.cpp'),
@@ -88,7 +89,8 @@ $includes = @(
     "-I$(Join-Path $root 'engine\ComfyStudio\src')",
     "-I$(Join-Path $root 'engine\Dependencies\glm\include')",
     "-I$(Join-Path $root 'engine\Dependencies\zlib\include')",
-    "-I$(Join-Path $root 'engine\Dependencies\stb\include')"
+    "-I$(Join-Path $root 'engine\Dependencies\stb\include')",
+    "-I$(Join-Path $root 'engine\Dependencies\dr_libs')"
 )
 
 $common = @('-std=c++17', '-O2', '-Wno-abstract-final-class') + $includes

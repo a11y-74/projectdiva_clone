@@ -53,9 +53,13 @@ namespace Comfy::PortableDsc
 		hudData.Modifiers = frame.hud.modifiers;
 		hudData.TouchPadHeld = frame.hud.touchPadHeld;
 		hudData.TouchPadTapElapsed = frame.hud.touchPadTapElapsed;
+		hudData.TouchPadGlow = frame.hud.touchPadGlow;
+		hudData.ClassicButtonGlow = frame.hud.classicButtonGlow;
+		hudData.TapPadOpacity = Clamp(static_cast<f32>(session.Settings().tapPadOpacity) * 0.01f, 0.0f, 1.0f);
 		hudData.Language = frame.pauseMenu.settings.language;
 		hudData.CurrentLyric = frame.hud.currentLyric;
 		hudData.BottomOffset = bottomOffset;
+		hudData.ShowTouchPauseButton = !frame.pauseMenu.active && !frame.resultMenu.active;
 		return hudData;
 	}
 
@@ -93,6 +97,20 @@ namespace Comfy::PortableDsc
 		renderHelper.UpdateAsyncLoading(renderer);
 		renderHelper.SetAetSprGetter(renderer);
 		SetTargetRenderHelperMixMode(renderHelper, renderer, frame.hud.modifiers.tapMode);
+		SetTargetRenderHelperIconStyle(renderHelper, session.Settings().noteIconStyle);
+
+		// Result screen is a completely separate screen (never an overlay over gameplay video/HUD).
+		if (frame.resultMenu.active)
+		{
+			DrawResultMenu(renderer, renderHelper, frame.resultMenu);
+			if (frame.fadeOpacity > 0.0f)
+			{
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(-960.0f, -540.0f), vec2(3840.0f, 2160.0f),
+					vec4(0.0f, 0.0f, 0.0f, Clamp(frame.fadeOpacity, 0.0f, 1.0f))));
+			}
+			return;
+		}
 
 		// 1. Background + SyncHoldInfo (PlayTestCore.cpp:474-550)
 		if (drawBackground)
@@ -110,10 +128,10 @@ namespace Comfy::PortableDsc
 				vec2(0.0f, 1080.0f), vec2(virtualWidth, bottomHudOffset),
 				vec4(0.004f, 0.035f, 0.075f, 1.0f)));
 
-		// In tap mode the large pad sprites live under every flying note and
-		// under the pause/result popups. Draw them before queueing targets so
-		// the later flush definitely paints notes on top.
-		if (frame.hud.modifiers.tapMode && (session.Settings().classicControls || drawPadsForAllControls) && drawClassicPads)
+		// Classic pads sit under every flying note and under the pause/result
+		// popups. Draw them before queueing targets so the later flush paints
+		// notes on top.
+		if ((session.Settings().classicControls || drawPadsForAllControls) && drawClassicPads)
 			drawClassicPads(renderer);
 
 		if (frame.holdInfo.active)
@@ -243,44 +261,27 @@ namespace Comfy::PortableDsc
 			out.Scale = b.scale;
 		}
 
+		// In Tap Mode the four large pad sprites belong behind the chart,
+		// not on top of authored targets/buttons/trails.
+		if (!frame.hud.modifiers.tapMode)
+			renderHelperEx.Flush(renderer, renderHelper);
+
 		// 3. Original Arcade / Future Tone HUD (Life, Clear Gauge %, Score, LevelInfo without Practice bar)
 		// drawHud=false lets the host draw the HUD in a separate top-pinned pass
 		// while this pass keeps the chart/video vertically centred.
-		const ArcadeHUDData hudData = MakeArcadeHudData(session, bottomHudOffset);
+		ArcadeHUDData hudData = MakeArcadeHudData(session, bottomHudOffset);
 		if (drawHud)
 		{
-			if (virtualWidth >= 1919.0f)
-				DrawArcadeHUD(renderer, renderHelper, hudData);
-			else
+			if (virtualWidth > 1920.0f)
 			{
-				// Tablet HUD: keep text/sprites at their original pixel proportions
-				// and anchor the replacement bars to the actual virtual screen.
-				const f32 margin = 24.0f;
-				const f32 lifeWidth = (virtualWidth - margin * 2.0f) * 0.44f;
-				renderer.Draw(Render::RenderCommand2D(
-					vec2(margin, 9.0f), vec2(virtualWidth - margin * 2.0f, 115.0f),
-					vec4(0.015f, 0.025f, 0.06f, 0.83f)));
-				renderer.Draw(Render::RenderCommand2D(
-					vec2(margin, 92.0f), vec2(lifeWidth * Clamp(static_cast<f32>(hudData.Life) /
-						std::max(1, hudData.MaxLife), 0.0f, 1.0f), 12.0f),
-					vec4(0.20f, 0.9f, 0.75f, 0.95f)));
-				renderer.Draw(Render::RenderCommand2D(
-					vec2(virtualWidth - margin - lifeWidth, 92.0f),
-					vec2(lifeWidth * Clamp(static_cast<f32>(hudData.CompletionPercent / 100.0), 0.0f, 1.0f), 12.0f),
-					vec4(0.98f, 0.55f, 0.35f, 0.95f)));
-				renderHelper.WithFont36([&](const Graphics::BitmapFont& font) {
-					char numbers[128];
-					std::snprintf(numbers, sizeof(numbers), "SCORE %lld   %.2f%%",
-						static_cast<long long>(hudData.TotalScore), hudData.CompletionPercent);
-					const std::string title = std::string(hudData.SongTitle).substr(0, 40);
-					renderer.Font().DrawBorder(font, title,
-						Graphics::Transform2D(vec2(0), vec2(margin, 26), 0, vec2(0.7f), 1));
-					renderer.Font().DrawBorder(font, numbers,
-						Graphics::Transform2D(vec2(0), vec2(virtualWidth - 420.0f, 26), 0, vec2(0.64f), 1));
-				});
+				const f32 extra = (virtualWidth - 1920.0f) * 0.5f;
+				hudData.ScreenLeft = -extra;
+				hudData.ScreenRight = 1920.0f + extra;
 			}
+			DrawArcadeHUD(renderer, renderHelper, hudData);
 		}
-		renderHelperEx.Flush(renderer, renderHelper);
+		if (frame.hud.modifiers.tapMode)
+			renderHelperEx.Flush(renderer, renderHelper);
 
 		// 4. Score text (PlayTestCore.cpp:775-830)
 		if (frame.hasChainText)
@@ -303,24 +304,24 @@ namespace Comfy::PortableDsc
 			renderHelper.DrawTargetComboText(renderer, comboTextData);
 		}
 		if (frame.chanceSuccessElapsed >= 0.0f)
-			renderHelper.WithFont36([&](const Graphics::BitmapFont& font)
-			{
-				const f32 alpha = Clamp((1.2f - frame.chanceSuccessElapsed) * 2.0f, 0.0f, 1.0f);
-				renderer.Font().DrawBorder(font, UiText(session.Settings().language, "success"),
-					Graphics::Transform2D(vec2(870.0f, 440.0f)),
-					vec3(0.25f * alpha, 0.95f * alpha, 0.75f * alpha));
-			});
+			DrawChanceSuccessBanner(renderer, renderHelper, frame.chanceSuccessElapsed);
 
-		// 5. Pause toggle fade (PlayTestCore.cpp:837-869)
-		if (frame.pauseFadeOpacity > 0.0f)
+		// 5. Pause toggle fade & Pause Menu (PlayTestCore.cpp:837-869).
+		// When drawHud=false the host draws DrawArcadeHUD right after this pass,
+		// so the host calls RenderPlaySessionPauseOverlay AFTER DrawArcadeHUD to
+		// guarantee the Pause Menu always renders strictly on top of HUD & Tap Mode pads.
+		if (drawHud)
 		{
-			renderer.Draw(Render::RenderCommand2D(
-				vec2(0.0f), Rules::PlacementAreaSize,
-				vec4(0.0f, 0.0f, 0.0f, Clamp(frame.pauseFadeOpacity, 0.0f, 1.0f))));
-		}
+			if (frame.pauseFadeOpacity > 0.0f)
+			{
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(0.0f), Rules::PlacementAreaSize,
+					vec4(0.0f, 0.0f, 0.0f, Clamp(frame.pauseFadeOpacity, 0.0f, 1.0f))));
+			}
 
-		if (frame.pauseMenu.active)
-			DrawPauseMenu(renderer, renderHelper, frame.pauseMenu);
+			if (frame.pauseMenu.active)
+				DrawPauseMenu(renderer, renderHelper, frame.pauseMenu);
+		}
 
 		if (frame.resultMenu.active)
 			DrawResultMenu(renderer, renderHelper, frame.resultMenu);
@@ -338,10 +339,38 @@ namespace Comfy::PortableDsc
 		}
 
 		// 7. Fade in/out (PlayTestCore.cpp:949-971)
-		if (frame.fadeOpacity > 0.0f)
+		if (drawHud && frame.fadeOpacity > 0.0f)
 		{
 			renderer.Draw(Render::RenderCommand2D(
 				vec2(0.0f), Rules::PlacementAreaSize,
+				vec4(0.0f, 0.0f, 0.0f, Clamp(frame.fadeOpacity, 0.0f, 1.0f))));
+		}
+	}
+
+	void RenderPlaySessionPauseOverlay(
+		const PlaySession& session,
+		Render::Renderer2D& renderer,
+		Studio::Editor::TargetRenderHelper& renderHelper,
+		const AdaptiveViewport& vp)
+	{
+		const auto& frame = session.Frame();
+		const vec2 fullPos(vp.left - 8.0f, vp.top - 8.0f);
+		const vec2 fullSize(vp.width() + 16.0f, vp.height() + 16.0f);
+
+		if (!frame.resultMenu.active && frame.pauseFadeOpacity > 0.0f)
+		{
+			renderer.Draw(Render::RenderCommand2D(
+				fullPos, fullSize,
+				vec4(0.0f, 0.0f, 0.0f, Clamp(frame.pauseFadeOpacity, 0.0f, 1.0f))));
+		}
+
+		if (frame.pauseMenu.active)
+			DrawPauseMenu(renderer, renderHelper, frame.pauseMenu);
+
+		if (frame.fadeOpacity > 0.0f)
+		{
+			renderer.Draw(Render::RenderCommand2D(
+				fullPos, fullSize,
 				vec4(0.0f, 0.0f, 0.0f, Clamp(frame.fadeOpacity, 0.0f, 1.0f))));
 		}
 	}

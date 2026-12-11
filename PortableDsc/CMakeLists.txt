@@ -29,6 +29,7 @@ add_library(comfy_dsc STATIC
     src/PortableChrome.cpp
     src/PortableFArc.cpp
     src/ModSongPack.cpp
+    src/MenuMusic.cpp
     ../engine/ComfyLib/src/Graphics/Auth2D/Aet/AetSet.cpp
     ../engine/ComfyLib/src/Graphics/Auth2D/Aet/AetSetFile.cpp
     ../engine/ComfyLib/src/Graphics/Auth2D/Aet/AetUtil.cpp
@@ -61,7 +62,8 @@ target_include_directories(comfy_dsc PUBLIC
     ../engine/ComfyEngine/src
     ../engine/ComfyStudio/src
     ../engine/Dependencies/glm/include
-    ../engine/Dependencies/stb/include)
+    ../engine/Dependencies/stb/include
+    ../engine/Dependencies/dr_libs)
 target_link_libraries(comfy_dsc PUBLIC comfy_zlib)
 target_compile_features(comfy_dsc PUBLIC cxx_std_17)
 

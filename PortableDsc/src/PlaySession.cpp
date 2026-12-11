@@ -1,4 +1,4 @@
-#include "PlaySession.h"
+﻿#include "PlaySession.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -318,7 +318,7 @@ namespace Comfy::PortableDsc
         else
             evaluatedReferenceScore = referenceNoteScore;
 
-        if (!autoplay && !inSafety && score.life <= 0)
+        if (!autoplay && !modifiers.noFail && !inSafety && score.life <= 0)
         {
             score.life = 0;
             score.failed = true;
@@ -455,12 +455,13 @@ namespace Comfy::PortableDsc
             case PauseOptionItem::SeVolume: s.seVolume = std::clamp(s.seVolume + dir * 10, 0, 100); break;
             case PauseOptionItem::Vibration: s.vibration = !s.vibration; break;
             case PauseOptionItem::Speaker: s.controllerSpeaker = !s.controllerSpeaker; break;
-            case PauseOptionItem::TapMode:
+            case PauseOptionItem::ClassicControls:
             {
+                // 3-way cycle: 0 = Standard (PS4 FT), 1 = Tap Mode, 2 = Classic Pads
                 int mode = !s.tapMode ? 0 : (s.classicControls ? 2 : 1);
                 mode = (mode + (dir < 0 ? 2 : 1)) % 3;
-                s.tapMode = mode != 0;
-                s.classicControls = mode == 2;
+                s.tapMode = (mode != 0);
+                s.classicControls = (mode == 2);
                 break;
             }
             case PauseOptionItem::TimingCommon: s.timingCommonMs = std::clamp(s.timingCommonMs + dir, -50, 50); break;
@@ -582,7 +583,7 @@ namespace Comfy::PortableDsc
             {
                 if (std::abs(worldY - 72.0f) <= 38.0f)
                 {
-                    pauseOptionCursor = static_cast<i32>(PauseOptionItem::TapMode);
+                    pauseOptionCursor = static_cast<i32>(PauseOptionItem::ClassicControls);
                     PauseMenuConfirm();
                     return true;
                 }
@@ -836,8 +837,9 @@ namespace Comfy::PortableDsc
             (holdHistory.back().type == HoldEventType::Start || holdHistory.back().type == HoldEventType::Addition) &&
             time - holdHistory.back().time >= Studio::Editor::MaxTargetHoldDuration.TotalSeconds())
         {
-            const i32 earned = MaxHoldScore();
+            // Push MaxOut before computing MaxHoldScore() (which inspects holdHistory.back() == MaxOut).
             holdHistory.push_back({ HoldEventType::MaxOut, heldTypes, time, std::numeric_limits<std::size_t>::max() });
+            const i32 earned = MaxHoldScore();
             completedHoldScore += earned;
             score.totalScore += earned;
             heldTypes = 0;
@@ -849,22 +851,47 @@ namespace Comfy::PortableDsc
     {
         if (binding.types == 0) return;
         if (IsDown(down, binding.id)) return; // IsPressed(..., false), no repeats.
+        if (binding.types & TypeFlag(ButtonType::Triangle)) { touchPadTapElapsed[0] = 0.0f; touchPadGlow[0] = 1.0f; }
+        if (binding.types & TypeFlag(ButtonType::Square))   { touchPadTapElapsed[1] = 0.0f; touchPadGlow[1] = 1.0f; }
+        if (binding.types & TypeFlag(ButtonType::Cross))    { touchPadTapElapsed[2] = 0.0f; touchPadGlow[2] = 1.0f; }
+        if (binding.types & TypeFlag(ButtonType::Circle))   { touchPadTapElapsed[3] = 0.0f; touchPadGlow[3] = 1.0f; }
         down.push_back(binding);
-        if (binding.types & TypeFlag(ButtonType::Triangle)) touchPadTapElapsed[0] = 0.0f;
-        if (binding.types & TypeFlag(ButtonType::Square))   touchPadTapElapsed[1] = 0.0f;
-        if (binding.types & TypeFlag(ButtonType::Cross))    touchPadTapElapsed[2] = 0.0f;
-        if (binding.types & TypeFlag(ButtonType::Circle))   touchPadTapElapsed[3] = 0.0f;
         if (autoplay || !playing || fadeOutElapsed >= 0.0f) return;
 
-        // PlayTestCore.cpp:237-249: first suitable unhit on-screen sync pair.
+        // O(log N) lookup into the active hit window [time - Worst .. time + Sad].
+        // Also ensures a slide input isn't blocked by an overlapping unhit button pair (and vice versa).
+        const double worstWindow = Studio::Editor::HitThreshold::Worst.TotalSeconds();
+        const double sadWindow = Studio::Editor::HitThreshold::Sad.TotalSeconds();
+        const bool inputHasSlide = (binding.types & (TypeFlag(ButtonType::SlideL) | TypeFlag(ButtonType::SlideR))) != 0;
+        const bool inputHasFace = (binding.types & 0x0Fu) != 0;
+
+        auto firstIt = std::lower_bound(pairs.begin(), pairs.end(), time - worstWindow,
+            [](const PlayPair& p, double t) { return p.buttonTime < t; });
         std::size_t pairIndex = pairs.size();
-        for (std::size_t i = 0; i < pairs.size(); ++i)
+        for (std::size_t i = static_cast<std::size_t>(firstIt - pairs.begin()); i < pairs.size(); ++i)
         {
             auto& pair = pairs[i];
             const double remaining = pair.buttonTime - time;
-            if (pair.added && !pair.invalid && !AllHit(pair) &&
-                remaining <= Studio::Editor::HitThreshold::Sad.TotalSeconds() &&
-                remaining >= -Studio::Editor::HitThreshold::Worst.TotalSeconds())
+            if (remaining > sadWindow)
+                break;
+            if (!pair.added || pair.invalid || AllHit(pair))
+                continue;
+            if (remaining < -worstWindow)
+                continue;
+
+            bool hasCompatibleTarget = false;
+            for (std::size_t t = 0; t < pair.targetCount; ++t)
+            {
+                const auto& tg = pair.targets[t];
+                if (tg.hit || tg.timedOut || tg.flags.IsChain) continue;
+                const bool targetSlide = IsSlide(tg.game.button);
+                if ((targetSlide && inputHasSlide) || (!targetSlide && inputHasFace))
+                {
+                    hasCompatibleTarget = true;
+                    break;
+                }
+            }
+            if (hasCompatibleTarget)
             {
                 pairIndex = i;
                 break;
@@ -929,11 +956,10 @@ namespace Comfy::PortableDsc
                     lastSlideAction = wallTime;
                 }
 
-                // Tap Mode: a small symmetric 10% tolerance within the
-                // original note-acquisition window. Standard mode and the
-                // authored chart/timing offsets retain their original rules.
+                // Authored chart and timing offsets define the hit window; the
+                // touch-oriented tolerance scheme was removed with Tap Mode.
                 const Hit judgement = EvaluateHit(
-                    remaining * (modifiers.tapMode ? 0.90 : 1.0),
+                    remaining,
                     IsSlide(next->game.button), matching);
                 next->hit = true;
                 next->remainingOnHit = remaining;
@@ -1044,20 +1070,27 @@ namespace Comfy::PortableDsc
                     if (target.hit || target.flags.IsChain) continue;
 
                     EmitSound(IsSlide(target.game.button) ? SoundEventType::Slide : SoundEventType::Button, playbackTime);
+                    if (target.game.button == ButtonType::Triangle) { touchPadTapElapsed[0] = 0.0f; touchPadGlow[0] = 1.0f; }
+                    else if (target.game.button == ButtonType::Square) { touchPadTapElapsed[1] = 0.0f; touchPadGlow[1] = 1.0f; }
+                    else if (target.game.button == ButtonType::Cross) { touchPadTapElapsed[2] = 0.0f; touchPadGlow[2] = 1.0f; }
+                    else if (target.game.button == ButtonType::Circle) { touchPadTapElapsed[3] = 0.0f; touchPadGlow[3] = 1.0f; }
                     target.remainingOnHit = 0.0;
                     target.hit = true;
                     target.evaluation = Studio::Editor::HitEvaluation::Cool;
                     target.precision = Studio::Editor::HitPrecision::Just;
-                    if (target.game.button == ButtonType::Triangle) touchPadTapElapsed[0] = 0.0f;
-                    else if (target.game.button == ButtonType::Square) touchPadTapElapsed[1] = 0.0f;
-                    else if (target.game.button == ButtonType::Cross) touchPadTapElapsed[2] = 0.0f;
-                    else if (target.game.button == ButtonType::Circle) touchPadTapElapsed[3] = 0.0f;
                     RecordEvaluation(target.evaluation, playbackTime);
 
                     if (AllHit(pair))
                     {
                         ++score.comboCount;
                         score.maxCombo = std::max(score.maxCombo, score.comboCount);
+                        if (std::any_of(pair.targets.begin(),
+                            pair.targets.begin() + pair.targetCount,
+                            [](const auto& t) { return t.flags.IsChance; }))
+                        {
+                            chanceSuccessElapsed = 0.0f;
+                            EmitOneShot("se_ft_game_chance_success_01", playbackTime);
+                        }
                         ProcessHoldForPair(p, playbackTime);
                     }
                 }
@@ -1189,6 +1222,8 @@ namespace Comfy::PortableDsc
         hud.autoplay = autoplay;
         hud.modifiers = modifiers;
         hud.touchPadTapElapsed = touchPadTapElapsed;
+        hud.touchPadGlow = touchPadGlow;
+        hud.classicButtonGlow = classicButtonGlow;
         hud.touchPadHeld.fill(false);
         for (const auto& b : down)
         {
@@ -1554,19 +1589,68 @@ namespace Comfy::PortableDsc
         frame = RenderFrame {};
         deltaSeconds = std::max(0.0, deltaSeconds);
         wallTime += deltaSeconds;
-        if (chanceSuccessElapsed >= 0.0f) {
-            chanceSuccessElapsed += static_cast<f32>(deltaSeconds);
-            if (chanceSuccessElapsed > 1.2f) chanceSuccessElapsed = -1.0f;
-        }
-        for (auto& elapsed : sliderSoundElapsed) elapsed += deltaSeconds;
-        for (auto& te : touchPadTapElapsed)
+        std::array<bool, 4> curPadHeld {};
+        std::array<bool, 10> curClassicHeld {};
+        for (const auto& b : down)
         {
-            if (te >= 0.0f)
+            if (b.types & TypeFlag(ButtonType::Triangle)) curPadHeld[0] = true;
+            if (b.types & TypeFlag(ButtonType::Square))   curPadHeld[1] = true;
+            if (b.types & TypeFlag(ButtonType::Cross))    curPadHeld[2] = true;
+            if (b.types & TypeFlag(ButtonType::Circle))   curPadHeld[3] = true;
+
+            if (b.classicMask != 0)
             {
-                te += static_cast<f32>(deltaSeconds);
-                if (te > 0.65f) te = -1.0f;
+                for (size_t k = 0; k < 10; ++k)
+                    if (b.classicMask & (1u << k)) curClassicHeld[k] = true;
+            }
+            else if (b.types & 0x0Fu)
+            {
+                // Map keyboard/gamepad bindings to their own side ONLY (never light both clusters at once!)
+                const bool rightSide =
+                    (b.id == 101 || b.id == 102 || b.id == 104 || b.id == 105 ||
+                     b.id == 107 || b.id == 108 || b.id == 110 || b.id == 111 ||
+                     (b.id >= 800 && b.id <= 803) || b.id == 30005);
+                if ((b.types & 0x0Fu) == 0x0Fu)
+                {
+                    curClassicHeld[rightSide ? 9 : 8] = true;
+                }
+                else
+                {
+                    const size_t base = rightSide ? 4 : 0;
+                    if (b.types & TypeFlag(ButtonType::Triangle)) curClassicHeld[base + 0] = true;
+                    if (b.types & TypeFlag(ButtonType::Square))   curClassicHeld[base + 1] = true;
+                    if (b.types & TypeFlag(ButtonType::Cross))    curClassicHeld[base + 2] = true;
+                    if (b.types & TypeFlag(ButtonType::Circle))   curClassicHeld[base + 3] = true;
+                }
             }
         }
+        // Instant press response; smooth 0.16s linear release so the renderer can apply
+        // a true cubic ease-in-out curve from pressed back to idle without any double-image.
+        const f32 releaseStep = static_cast<f32>(deltaSeconds) / 0.16f;
+        for (size_t i = 0; i < 4; ++i)
+        {
+            if (touchPadTapElapsed[i] >= 0.0f)
+            {
+                touchPadTapElapsed[i] += static_cast<f32>(deltaSeconds);
+                if (touchPadTapElapsed[i] > 0.35f) touchPadTapElapsed[i] = -1.0f;
+            }
+            if (curPadHeld[i])
+                touchPadGlow[i] = 1.0f;
+            else
+                touchPadGlow[i] = std::max(0.0f, touchPadGlow[i] - releaseStep);
+        }
+        for (size_t k = 0; k < 10; ++k)
+        {
+            if (curClassicHeld[k])
+                classicButtonGlow[k] = 1.0f;
+            else
+                classicButtonGlow[k] = std::max(0.0f, classicButtonGlow[k] - releaseStep);
+        }
+        if (chanceSuccessElapsed >= 0.0f) {
+            chanceSuccessElapsed += static_cast<f32>(deltaSeconds);
+            if (chanceSuccessElapsed > 1.35f) chanceSuccessElapsed = -1.0f;
+        }
+        for (auto& elapsed : sliderSoundElapsed) elapsed += deltaSeconds;
         // Commands stay queued until the host consumes them with
         // ClearCommands()/gameCommands(), so a restart issued between frames
         // can never be dropped.
@@ -1617,13 +1701,13 @@ namespace Comfy::PortableDsc
         AllocateOnScreenPairs(playbackTime);
         UpdateCompletionRate(playbackTime);
 
-        // Some imported PV_END markers extend far beyond the last playable
-        // note (or are missing). Do not strand the player on the gameplay
-        // screen indefinitely after the chart is over.
+        // Strictly orient song completion on the real song audio end when audio is loaded.
+        // Fall back to chartDuration only in chart-only mode (no song audio).
         const double lastNote = initialPairs.empty() ? chartDuration : initialPairs.back().buttonTime;
-        const double finishAt = std::max(lastNote + 1.25,
-            std::min(chartDuration + 0.75, lastNote + 8.0));
-        if (playing && !score.failed && !score.completed && chartDuration > 0.0 && playbackTime >= finishAt)
+        const double finishAt = (songAudioEndTime > 0.0)
+            ? songAudioEndTime
+            : (chartDuration > 0.0 ? chartDuration : (lastNote + 1.25));
+        if (playing && !score.failed && !score.completed && finishAt > 0.0 && playbackTime >= finishAt)
         {
             score.completed = true;
             playing = false;
@@ -1675,7 +1759,7 @@ namespace Comfy::PortableDsc
         if (score.failed || score.completed)
         {
             endAnimElapsed += deltaSeconds;
-            frame.pauseFadeOpacity = score.failed ? 0.65f : 0.72f;
+            frame.pauseFadeOpacity = 0.0f;
             frame.resultMenu.active = true;
             frame.resultMenu.failed = score.failed;
             frame.resultMenu.cleared = (!score.failed && score.completionPercent >= score.clearBorderPercent);

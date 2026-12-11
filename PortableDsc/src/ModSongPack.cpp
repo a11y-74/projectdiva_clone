@@ -85,10 +85,16 @@ namespace Comfy::PortableDsc
             for (int i = 0; i < alternateCount; ++i) {
                 const auto key = "another_song." + std::to_string(i) + ".";
                 const auto audio = LocalPath(root, get(key + "song_file_name"));
-                if (!audio.empty())
+                const auto vocalName = get(key + "vocal_disp_name");
+                const auto vocalNameEn = get(key + "vocal_disp_name_en");
+                if (i == 0 && audio.empty()) {
+                    song.defaultVocalName = vocalName;
+                    song.defaultVocalNameEnglish = vocalNameEn;
+                } else if (!audio.empty()) {
                     song.alternateSongs.push_back({
-                        get(key + "name"), get(key + "name_en"), audio
+                        get(key + "name"), get(key + "name_en"), audio, vocalName, vocalNameEn
                     });
+                }
             }
             song.movie = LocalPath(root, get("movie_file_name"));
             // MegaMix+ PVDBs often name an MP4 while the actual movie is a
@@ -103,6 +109,13 @@ namespace Comfy::PortableDsc
             song.music = get("songinfo.music");
             song.lyricsAuthor = get("songinfo.lyrics");
             song.illustrator = get("songinfo.illustrator");
+            if (const std::string sabiStart = get("sabi.start_time"); !sabiStart.empty())
+                song.previewStart = std::max(0.0, std::strtod(sabiStart.c_str(), nullptr));
+            if (const std::string sabiPlay = get("sabi.play_time"); !sabiPlay.empty())
+            {
+                const double dur = std::strtod(sabiPlay.c_str(), nullptr);
+                if (dur >= 5.0 && dur <= 120.0) song.previewDuration = dur;
+            }
             const char* names[] = { "easy", "normal", "hard", "extreme", "encore" };
             for (int d = 0; d < 5; ++d) {
                 const std::string base = std::string("difficulty.") + names[d] + ".";
@@ -168,15 +181,19 @@ namespace Comfy::PortableDsc
         const auto base = PathFromUtf8(root);
         readFolder(base);
         const auto mods = base / "mods";
-        std::error_code ec;
-        if (fs::is_directory(mods, ec))
+        std::error_code modsEc;
+        if (fs::is_directory(mods, modsEc) && !modsEc)
+        {
+            std::error_code ec;
             for (fs::directory_iterator it(mods, ec), end; !ec && it != end; it.increment(ec))
             {
-                if (!it->is_directory(ec)) continue;
+                std::error_code entryEc;
+                if (!it->is_directory(entryEc) || entryEc) continue;
                 const auto nestedRom = it->path() / "rom";
-                readFolder(fs::is_directory(nestedRom, ec) ? nestedRom : it->path());
+                std::error_code romEc;
+                readFolder(fs::is_directory(nestedRom, romEc) && !romEc ? nestedRom : it->path());
             }
-        if (ec) { error = ec.message(); return false; }
+        }
         if (songs.empty()) { error = "No PV records found in rom or rom/mods/*"; return false; }
         return true;
     }

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "Graphics/Auth2D/Aet/AetSet.h"
 #include <cmath>
 #include <algorithm>
@@ -16,15 +16,29 @@ namespace Comfy::PortableDsc
         const auto end = layer.FindMarkerFrame(endMarker).value_or(layer.EndFrame - 1.0f);
         const float elapsed = static_cast<float>(std::max(0.0, seconds) * 60.0);
         if (exiting) return std::min(start + elapsed, end);
-        if (elapsed <= end - start) return start + elapsed;
+        const float introLen = std::max(0.0f, end - start + 1.0f);
+        if (elapsed < introLen) return start + elapsed;
         const auto loopStart = layer.FindMarkerFrame("st_lp");
         const auto loopEnd = layer.FindMarkerFrame("ed_lp");
         if (loopStart && loopEnd)
         {
-            const float intoLoop = std::max(0.0f, elapsed - (end - start + 1.0f));
-            const float period = std::max(1.0f, *loopEnd - *loopStart + 1.0f);
-            return std::min(*loopEnd, *loopStart + std::fmod(intoLoop, period));
+            const float intoLoop = std::max(0.0f, elapsed - introLen);
+            const float span = *loopEnd - *loopStart + 1.0f;
+            if (span <= 0.5f) return *loopStart;
+            return *loopStart + std::fmod(intoLoop, span);
         }
         return end;
+    }
+
+    // Evaluates a sub-range [inStart..inEnd] followed by looping [loopStart..loopEnd]
+    // for multi-segment AET layers (e.g. nsw_menu_selector_selecting, lv_tab_arcade).
+    inline frame_t FrontendAetRangeFrame(frame_t inStart, frame_t inEnd, frame_t loopStart, frame_t loopEnd, double seconds)
+    {
+        const float elapsed = static_cast<float>(std::max(0.0, seconds) * 60.0);
+        const float introLen = std::max(0.0f, inEnd - inStart);
+        if (elapsed <= introLen) return inStart + elapsed;
+        const float span = loopEnd - loopStart;
+        if (span <= 0.5f) return loopStart;
+        return loopStart + std::fmod(elapsed - introLen, span);
     }
 }

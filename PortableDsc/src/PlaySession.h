@@ -14,6 +14,7 @@ namespace Comfy::PortableDsc
         int id;                 // Stable identity for this held physical/touch input.
         ButtonFlags types;      // Original ButtonTypeFlags bit positions.
         SlidePosition position = SlidePosition::None;
+        u16 classicMask = 0;    // Optional 10-bit mask of physical Classic pads (0..3 left, 4..7 right, 8 L-QUAD, 9 R-QUAD).
     };
 
     enum class HoldEventType : u8 { Start, Addition, Cancel, MaxOut };
@@ -105,6 +106,119 @@ namespace Comfy::PortableDsc
     enum class PlayExitRequest : u8 { None, ReturnCurrentTime, ReturnPrePlayTest };
 
     enum class UiLanguage : u8 { English = 0, Japanese = 1, Russian = 2 };
+    enum class NoteIconStyle : u8 { PlayStation = 0, SwitchABXY = 1, Arrows = 2, ArrowsColor = 3, Count = 4 };
+
+    enum class TriggerBind : u8
+    {
+        SlideLeft = 0,
+        SlideRight = 1,
+        Quad = 2,
+        TriSquare = 3,
+        TriCircle = 4,
+        SquareCross = 5,
+        CrossCircle = 6,
+        TriCross = 7,
+        SquareCircle = 8,
+        Triangle = 9,
+        Square = 10,
+        Cross = 11,
+        Circle = 12,
+        None = 13,
+        Count = 14
+    };
+
+    inline const char* TriggerBindLabel(TriggerBind b)
+    {
+        switch (b)
+        {
+        case TriggerBind::SlideLeft:    return "Slide left";
+        case TriggerBind::SlideRight:   return "Slide right";
+        case TriggerBind::Quad:         return "Quad (all 4)";
+        case TriggerBind::TriSquare:    return "Tri + sq";
+        case TriggerBind::TriCircle:    return "Tri + cir";
+        case TriggerBind::SquareCross:  return "Sq + cross";
+        case TriggerBind::CrossCircle:  return "Cross + cir";
+        case TriggerBind::TriCross:     return "Tri + cross";
+        case TriggerBind::SquareCircle: return "Sq + cir";
+        case TriggerBind::Triangle:     return "Triangle";
+        case TriggerBind::Square:       return "Square";
+        case TriggerBind::Cross:        return "Cross";
+        case TriggerBind::Circle:       return "Circle";
+        case TriggerBind::None:
+        default:                        return "Off";
+        }
+    }
+
+    inline bool ResolveTriggerBind(
+        TriggerBind b,
+        ButtonFlags& outFlags,
+        SlidePosition& outSlide,
+        u16& outClassicMask,
+        bool rightSide = false)
+    {
+        outFlags = 0;
+        outSlide = SlidePosition::None;
+        outClassicMask = 0;
+        const int shift = rightSide ? 4 : 0;
+        switch (b)
+        {
+        case TriggerBind::SlideLeft:
+            outFlags = static_cast<u8>(1 << 4);
+            outSlide = SlidePosition::Left;
+            return true;
+        case TriggerBind::SlideRight:
+            outFlags = static_cast<u8>(1 << 5);
+            outSlide = SlidePosition::Right;
+            return true;
+        case TriggerBind::Quad:
+            outFlags = 0x0Fu;
+            outClassicMask = static_cast<u16>(rightSide ? (1u << 9) : (1u << 8));
+            return true;
+        case TriggerBind::TriSquare:
+            outFlags = static_cast<u8>((1 << 0) | (1 << 1));
+            outClassicMask = static_cast<u16>((1u << (0 + shift)) | (1u << (1 + shift)));
+            return true;
+        case TriggerBind::TriCircle:
+            outFlags = static_cast<u8>((1 << 0) | (1 << 3));
+            outClassicMask = static_cast<u16>((1u << (0 + shift)) | (1u << (3 + shift)));
+            return true;
+        case TriggerBind::SquareCross:
+            outFlags = static_cast<u8>((1 << 1) | (1 << 2));
+            outClassicMask = static_cast<u16>((1u << (1 + shift)) | (1u << (2 + shift)));
+            return true;
+        case TriggerBind::CrossCircle:
+            outFlags = static_cast<u8>((1 << 2) | (1 << 3));
+            outClassicMask = static_cast<u16>((1u << (2 + shift)) | (1u << (3 + shift)));
+            return true;
+        case TriggerBind::TriCross:
+            outFlags = static_cast<u8>((1 << 0) | (1 << 2));
+            outClassicMask = static_cast<u16>((1u << (0 + shift)) | (1u << (2 + shift)));
+            return true;
+        case TriggerBind::SquareCircle:
+            outFlags = static_cast<u8>((1 << 1) | (1 << 3));
+            outClassicMask = static_cast<u16>((1u << (1 + shift)) | (1u << (3 + shift)));
+            return true;
+        case TriggerBind::Triangle:
+            outFlags = static_cast<u8>(1 << 0);
+            outClassicMask = static_cast<u16>(1u << (0 + shift));
+            return true;
+        case TriggerBind::Square:
+            outFlags = static_cast<u8>(1 << 1);
+            outClassicMask = static_cast<u16>(1u << (1 + shift));
+            return true;
+        case TriggerBind::Cross:
+            outFlags = static_cast<u8>(1 << 2);
+            outClassicMask = static_cast<u16>(1u << (2 + shift));
+            return true;
+        case TriggerBind::Circle:
+            outFlags = static_cast<u8>(1 << 3);
+            outClassicMask = static_cast<u16>(1u << (3 + shift));
+            return true;
+        case TriggerBind::None:
+        default:
+            return false;
+        }
+    }
 
     enum class PauseScreen : u8 { Main, Options };
     enum class PauseMainItem : u8 { Resume, Retry, Option, Exit, Count };
@@ -115,7 +229,7 @@ namespace Comfy::PortableDsc
         SeVolume,
         Vibration,
         Speaker,
-        TapMode,
+        ClassicControls,
         TimingCommon,
         TimingSong,
         Back,
@@ -126,14 +240,25 @@ namespace Comfy::PortableDsc
     {
         i32 bgmVolume = 100;         // 0..100
         i32 buttonVolume = 100;      // 0..100
+        i32 hitSoundIndex = 0;
+        i32 slideSoundIndex = 0;
+        i32 chainSlideSoundIndex = 0;
+        NoteIconStyle noteIconStyle = NoteIconStyle::PlayStation;
         i32 seVolume = 100;          // 0..100
         bool vibration = true;
         bool controllerSpeaker = false;
-        bool tapMode = false;
+        // Classic presentation: the original circle/cross/square/triangle pad
+        // set instead of the Future Tone HUD. There is no touch/tap scheme.
+        bool tapMode = true;
         bool classicControls = false;
+        i32 tapPadOpacity = 100;     // 0..100 (%)
         UiLanguage language = UiLanguage::English;
         i32 timingCommonMs = 0;      // -50..+50
         i32 timingSongMs = 0;        // -50..+50
+        TriggerBind bindL1 = TriggerBind::SlideLeft;
+        TriggerBind bindR1 = TriggerBind::SlideRight;
+        TriggerBind bindL2 = TriggerBind::Quad;
+        TriggerBind bindR2 = TriggerBind::Quad;
     };
 
     struct GameModifiers
@@ -141,7 +266,8 @@ namespace Comfy::PortableDsc
         bool hiSpeed = false;
         bool hidden = false;
         bool sudden = false;
-        bool tapMode = false;
+        bool tapMode = true;
+        bool noFail = false;
     };
 
     enum class ResultMenuItem : u8 { Next, Retry, Back, Count };
@@ -285,6 +411,8 @@ namespace Comfy::PortableDsc
         GameModifiers modifiers {};
         std::array<bool, 4> touchPadHeld {};
         std::array<f32, 4> touchPadTapElapsed { -1.0f, -1.0f, -1.0f, -1.0f };
+        std::array<f32, 4> touchPadGlow { 0.0f, 0.0f, 0.0f, 0.0f };
+        std::array<f32, 10> classicButtonGlow {};
         std::string currentLyric;
     };
 
@@ -351,6 +479,7 @@ namespace Comfy::PortableDsc
         void SetArtworkInfo(i32 songPvId, std::string root = {}) { pvId = songPvId; artworkRoot = std::move(root); }
         void SetModifiers(const GameModifiers& value) { modifiers = value; pauseSettings.tapMode = value.tapMode; }
         const GameModifiers& Modifiers() const { return modifiers; }
+        void SetSongAudioDuration(double endChartTimeSeconds) { songAudioEndTime = endChartTimeSeconds; }
         void SetLyrics(std::vector<std::pair<double, std::string>> timedLyrics) { lyrics = std::move(timedLyrics); }
         // PlayTestCore::FadeOutThenExit.
         void FadeOutThenExit(PlayExitRequest request);
@@ -445,6 +574,7 @@ namespace Comfy::PortableDsc
 
         double resetPoint = 0.0;
         double chartDuration = 60.0;
+        double songAudioEndTime = -1.0;
         double lastPlaybackTime = 0.0;
         std::string songTitle;
         i32 difficulty = 0;
@@ -459,6 +589,8 @@ namespace Comfy::PortableDsc
         PlayExitRequest exitRequest = PlayExitRequest::None;
         std::array<double, 2> sliderSoundElapsed { 0.0, 0.0 };
         std::array<f32, 4> touchPadTapElapsed { -1.0f, -1.0f, -1.0f, -1.0f };
+        std::array<f32, 4> touchPadGlow { 0.0f, 0.0f, 0.0f, 0.0f };
+        std::array<f32, 10> classicButtonGlow {};
 
         RenderFrame frame;
         std::vector<SoundEvent> soundEvents;

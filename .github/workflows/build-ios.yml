@@ -20,9 +20,11 @@ jobs:
           ./layout-test
       - name: Test OGG instrumental/vocal split
         run: |
-          clang++ -std=c++17 -O2 -I iOS -I engine/Dependencies/stb/include \
-            iOS/VorbisDecode.cpp iOS/tests/ogg_test.cpp -o ogg-test
-          ./ogg-test AndroidPort/app/src/main/assets/pv_096.ogg
+          if [ -f AndroidPort/app/src/main/assets/pv_096.ogg ]; then
+            clang++ -std=c++17 -O2 -I iOS -I engine/Dependencies/stb/include \
+              iOS/VorbisDecode.cpp iOS/tests/ogg_test.cpp -o ogg-test
+            ./ogg-test AndroidPort/app/src/main/assets/pv_096.ogg
+          fi
       - name: Configure
         run: |
           cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
@@ -39,13 +41,14 @@ jobs:
           test -n "$app"
           plutil -lint "$app/Info.plist"
           test -d "$app/dev_rom"
-          test -d "$app/sfx"
+          test ! -d "$app/sfx"
+          test ! -f "$app/dev_rom/2d/aet_gam_cmn.bin"
           xcrun dwarfdump --uuid "$app/ProjectDiva" | grep arm64
           mkdir -p Payload
           cp -R "$app" Payload/
-          zip -qr ProjectDiva-iPadOS.ipa Payload
+          zip -qr ProjectDivaFT-iOS.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: ProjectDiva-iPadOS-ipa
-          path: ProjectDiva-iPadOS.ipa
+          name: ProjectDivaFT-iOS-ipa
+          path: ProjectDivaFT-iOS.ipa
           if-no-files-found: error

@@ -11,7 +11,9 @@ void VideoPlayer::Close() {
     player_ = nil; output_ = nil;
     if (texture_) { CFRelease(texture_); texture_ = nullptr; }
     if (cache_) { CFRelease(cache_); cache_ = nullptr; }
-    nextDriftCheck_ = 0.0;
+    seeking_->store(false, std::memory_order_relaxed);
+    currentRate_ = 1.0f;
+    lastSyncHostTime_ = 0.0;
 }
 bool VideoPlayer::Open(NSURL* url, EAGLContext* context) {
     Close();
@@ -32,28 +34,69 @@ bool VideoPlayer::Open(NSURL* url, EAGLContext* context) {
     player_.muted = YES;
     player_.automaticallyWaitsToMinimizeStalling = NO;
     paused_ = true;
+    seeking_->store(false, std::memory_order_relaxed);
+    currentRate_ = 1.0f;
+    lastSyncHostTime_ = 0.0;
     return player_ != nil;
 }
-void VideoPlayer::Pause() { paused_ = true; [player_ pause]; }
-void VideoPlayer::Resume() { if (player_) { paused_ = false; [player_ play]; } }
+void VideoPlayer::Pause() {
+    paused_ = true;
+    currentRate_ = 1.0f;
+    [player_ pause];
+}
+void VideoPlayer::Resume() {
+    if (player_) {
+        paused_ = false;
+        currentRate_ = 1.0f;
+        player_.rate = 1.0f;
+        lastSyncHostTime_ = 0.0;
+    }
+}
 void VideoPlayer::Seek(double seconds) {
     if (!player_) return;
+    const double clamped = std::max(0.0, seconds);
+    seeking_->store(true, std::memory_order_relaxed);
+    currentRate_ = 1.0f;
+    lastSyncHostTime_ = CACurrentMediaTime();
     if (texture_) { CFRelease(texture_); texture_ = nullptr; }
-    [player_ seekToTime:CMTimeMakeWithSeconds(std::max(0.0, seconds), 600)
-      toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-    nextDriftCheck_ = std::max(0.0, seconds) + 5.0;
+    auto seekingFlag = seeking_;
+    __weak AVPlayer* weakPlayer = player_;
+    const bool pausedAtSeek = paused_;
+    [player_ seekToTime:CMTimeMakeWithSeconds(clamped, 600)
+        toleranceBefore:kCMTimeZero
+         toleranceAfter:kCMTimeZero
+      completionHandler:^(BOOL) {
+          seekingFlag->store(false, std::memory_order_relaxed);
+          AVPlayer* strongPlayer = weakPlayer;
+          if (strongPlayer && !pausedAtSeek && strongPlayer.rate == 0.0f)
+              strongPlayer.rate = 1.0f;
+      }];
 }
 GLuint VideoPlayer::Frame(double seconds, int& width, int& height) {
     if (!output_ || !cache_) return 0;
-    // Repeated exact seeks on the display-link thread stall hardware decode.
-    // Keep audio as the clock and let the video drop late frames.
-    if (!paused_ && seconds >= nextDriftCheck_) {
+    const double nowHost = CACurrentMediaTime();
+    // Hard PLL sync: AVPlayer runs on host time independently from AudioUnit samples,
+    // so MP4 tends to drift ahead of music unless continuously locked to `seconds`.
+    if (!paused_ && !seeking_->load(std::memory_order_relaxed) && seconds >= 0.0 && (nowHost - lastSyncHostTime_) >= 0.08) {
+        lastSyncHostTime_ = nowHost;
         const double movieTime = CMTimeGetSeconds(player_.currentTime);
-        if (std::isfinite(movieTime) && std::abs(movieTime - seconds) > 0.9)
-            Seek(seconds);
-        nextDriftCheck_ = seconds + 5.0;
+        if (std::isfinite(movieTime)) {
+            const double drift = seconds - movieTime; // negative => MP4 is ahead of audio
+            if (std::abs(drift) > 0.22) {
+                Seek(seconds);
+            } else if (std::abs(drift) > 0.020) {
+                const float targetRate = static_cast<float>(std::clamp(1.0 + drift * 1.5, 0.85, 1.15));
+                if (std::abs(targetRate - currentRate_) > 0.005f) {
+                    currentRate_ = targetRate;
+                    player_.rate = targetRate;
+                }
+            } else if (std::abs(currentRate_ - 1.0f) > 0.001f) {
+                currentRate_ = 1.0f;
+                player_.rate = 1.0f;
+            }
+        }
     }
-    CMTime itemTime = [output_ itemTimeForHostTime:CACurrentMediaTime()];
+    CMTime itemTime = [output_ itemTimeForHostTime:nowHost];
     if (![output_ hasNewPixelBufferForItemTime:itemTime])
         return texture_ ? CVOpenGLESTextureGetName(texture_) : 0;
     CVPixelBufferRef pixel = [output_ copyPixelBufferForItemTime:itemTime itemTimeForDisplay:nullptr];

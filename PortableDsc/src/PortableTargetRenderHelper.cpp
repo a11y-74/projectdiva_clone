@@ -1,6 +1,8 @@
-#include "GameTheme.h"
+﻿#include "GameTheme.h"
 #include "PortableRenderSession.h"
 #include "PortableRenderer2D.h"
+#include "PortableTrueTypeFont.h"
+#include "PortableChrome.h"
 #include "FrontendAet.h"
 #include "ModSongPack.h"
 #include "UiText.h"
@@ -75,12 +77,16 @@ namespace Comfy::Studio::Editor
 				if (sprMixGameCommonFuture.valid()) sprMixGameCommonFuture.wait();
 				if (aetGameFuture.valid()) aetGameFuture.wait();
 				if (sprGameFuture.valid()) sprGameFuture.wait();
+				if (aetNswGameFuture.valid()) aetNswGameFuture.wait();
+				if (sprNswGameFuture.valid()) sprNswGameFuture.wait();
 				if (sprFont36Future.valid()) sprFont36Future.wait();
 				if (fontMapFuture.valid()) fontMapFuture.wait();
 				if (aetAdvFuture.valid()) aetAdvFuture.wait();
 				if (sprAdvFuture.valid()) sprAdvFuture.wait();
 				if (aetMenuFuture.valid()) aetMenuFuture.wait();
 				if (sprMenuFuture.valid()) sprMenuFuture.wait();
+				if (aetSongSortFuture.valid()) aetSongSortFuture.wait();
+				if (sprSongSortFuture.valid()) sprSongSortFuture.wait();
 				if (aetCmnBgFuture.valid()) aetCmnBgFuture.wait();
 				if (sprCmnBgFuture.valid()) sprCmnBgFuture.wait();
 				if (aetOptFuture.valid()) aetOptFuture.wait();
@@ -118,9 +124,32 @@ namespace Comfy::Studio::Editor
 		{
 			// Backend caches are keyed by Tex*. Release before freeing CPU
 			// objects; a newly allocated atlas may reuse exactly the same address.
-			for (const auto* set : { ps4Common.spr.get(), mixCommon.spr.get(), sprGame.get(), sprAdv.get(), sprMenu.get(),
-				sprCmnBg.get(), sprOpt.get(), sprCmn.get(), sprResult.get(), frontendSong.get(), frontendModule.get(), frontendFtOption.get() })
+			for (const auto* set : { ps4Common.spr.get(), mixCommon.spr.get(), sprGame.get(), sprNswGame.get(), sprAdv.get(), sprMenu.get(),
+				sprSongSort.get(), sprCmnBg.get(), sprOpt.get(), sprCmn.get(), sprResult.get(), frontendSong.get(), frontendModule.get(), frontendFtOption.get() })
 				ReleaseFrontendTextures(renderer, set);
+			if (auto backend = PortableDsc::GetRenderer2DBackend(renderer); backend)
+			{
+				for (const auto* t : { customBackTex.get(), customPauseTex.get(), classicPadCircleTex.get(),
+					modClosedTex.get(), modOpenedPanelTex.get(), modAutoOnTex.get(), modAutoOffTex.get(),
+					modNoFailOnTex.get(), modNoFailOffTex.get(),
+					diffDefaultTex.get(), diffExtraTex.get(), coverPlateTex.get(), creditsTex.get() })
+					if (t) backend->FreeTexture(t);
+			}
+			rodinFont.ReleaseGpu(renderer);
+			customBackTex.reset();
+			customPauseTex.reset();
+			classicPadCircleTex.reset();
+			modClosedTex.reset();
+			modOpenedPanelTex.reset();
+			modAutoOnTex.reset();
+			modAutoOffTex.reset();
+			modNoFailOnTex.reset();
+			modNoFailOffTex.reset();
+			diffDefaultTex.reset();
+			diffExtraTex.reset();
+			coverPlateTex.reset();
+			creditsTex.reset();
+			customIconsLoaded = false;
 			if (auto font = GetFontPracticeNum()) font->Texture.reset();
 			frontendSong.reset();
 			frontendSongId = -2;
@@ -146,8 +175,12 @@ namespace Comfy::Studio::Editor
 			// language reload, and their VideoSource sprite caches stale.
 			aetGame.reset();
 			sprGame.reset();
+			aetNswGame.reset();
+			sprNswGame.reset();
 			aetGameFuture = IO::File::LoadAsync<AetSet>("dev_rom/2d/aet_ps4_game.bin");
 			sprGameFuture = IO::File::LoadAsync<SprSet>("dev_rom/2d/spr_ps4_game.farc<spr_ps4_game.bin>");
+			aetNswGameFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_nswgam_game.bin");
+			sprNswGameFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_nswgam_game.farc<spr_nswgam_game.bin>");
 			if (reloadCoreIfMissing)
 			{
 				if (!sprFont36) sprFont36Future = IO::File::LoadAsync<SprSet>("dev_rom/2d/spr_fnt_36.farc<spr_fnt_36.bin>");
@@ -157,6 +190,8 @@ namespace Comfy::Studio::Editor
 			sprAdv.reset();
 			aetMenu.reset();
 			sprMenu.reset();
+			aetSongSort.reset();
+			sprSongSort.reset();
 			aetCmnBg.reset();
 			sprCmnBg.reset();
 			aetOpt.reset();
@@ -174,6 +209,8 @@ namespace Comfy::Studio::Editor
 			sprAdvFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_ps4_adv.farc<spr_ps4_adv.bin>");
 			aetMenuFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_ps4_menu.bin");
 			sprMenuFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_ps4_menu.farc<spr_ps4_menu.bin>");
+			aetSongSortFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_nswgam_songselector.bin");
+			sprSongSortFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_nswgam_songselector.farc<spr_nswgam_songselector.bin>");
 			aetCmnBgFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_nswgam_cmnbg.bin");
 			sprCmnBgFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_nswgam_cmnbg.farc<spr_nswgam_cmnbg.bin>");
 			aetOptFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_nswgam_option.bin");
@@ -189,12 +226,16 @@ namespace Comfy::Studio::Editor
 			if (sprMixGameCommonFuture.valid()) sprMixGameCommonFuture.wait();
 			if (aetGameFuture.valid()) aetGameFuture.wait();
 			if (sprGameFuture.valid()) sprGameFuture.wait();
+			if (aetNswGameFuture.valid()) aetNswGameFuture.wait();
+			if (sprNswGameFuture.valid()) sprNswGameFuture.wait();
 			if (sprFont36Future.valid()) sprFont36Future.wait();
 			if (fontMapFuture.valid()) fontMapFuture.wait();
 			if (aetAdvFuture.valid()) aetAdvFuture.wait();
 			if (sprAdvFuture.valid()) sprAdvFuture.wait();
 			if (aetMenuFuture.valid()) aetMenuFuture.wait();
 			if (sprMenuFuture.valid()) sprMenuFuture.wait();
+			if (aetSongSortFuture.valid()) aetSongSortFuture.wait();
+			if (sprSongSortFuture.valid()) sprSongSortFuture.wait();
 			if (aetCmnBgFuture.valid()) aetCmnBgFuture.wait();
 			if (sprCmnBgFuture.valid()) sprCmnBgFuture.wait();
 			if (aetOptFuture.valid()) aetOptFuture.wait();
@@ -225,8 +266,39 @@ namespace Comfy::Studio::Editor
 			static_cast<GameCommonSpriteCache&>(sprites) = src.sprites;
 			appliedMixMode = effectiveMix;
 			hasAppliedCommon = true;
+			ApplyIconStyle(activeIconStyle);
 			if (renderer != nullptr)
 				SetAetSprGetter(*renderer);
+		}
+
+		void ApplyIconStyle(PortableDsc::NoteIconStyle style) const
+		{
+			activeIconStyle = style;
+			const size_t idx = std::min<size_t>(static_cast<size_t>(style), 3);
+			const auto& src = layers.IconSets[idx];
+			const auto& mixSrc = mixCommon.aetLoaded ? mixCommon.layers.IconSets[idx] : src;
+			const auto& fallback = layers.IconSets[0];
+			static constexpr std::array<ButtonType, 4> kFace = {
+				ButtonType::Triangle, ButtonType::Square, ButtonType::Cross, ButtonType::Circle
+			};
+			for (size_t i = 0; i < 4; ++i)
+			{
+				const size_t b = static_cast<size_t>(kFace[i]);
+				auto pick = [&](const auto& a, const auto& m, const auto& fb) { return a ? a : (m ? m : fb); };
+				layers.Targets[b] = pick(src.Targets[i], mixSrc.Targets[i], fallback.Targets[i]);
+				layers.TargetsSync[b] = pick(src.TargetsSync[i], mixSrc.TargetsSync[i], fallback.TargetsSync[i]);
+				layers.TargetsHold[b] = pick(src.TargetsHold[i], mixSrc.TargetsHold[i], fallback.TargetsHold[i]);
+				layers.TargetsSyncHold[b] = pick(src.TargetsSyncHold[i], mixSrc.TargetsSyncHold[i], fallback.TargetsSyncHold[i]);
+				layers.TargetsChance[b] = pick(src.TargetsChance[i], mixSrc.TargetsChance[i], fallback.TargetsChance[i]);
+				layers.TargetsChanceHold[b] = pick(src.TargetsChanceHold[i], mixSrc.TargetsChanceHold[i], fallback.TargetsChanceHold[i]);
+				layers.TargetsChanceSync[b] = pick(src.TargetsChanceSync[i], mixSrc.TargetsChanceSync[i], fallback.TargetsChanceSync[i]);
+				layers.TargetsChanceSyncHold[b] = pick(src.TargetsChanceSyncHold[i], mixSrc.TargetsChanceSyncHold[i], fallback.TargetsChanceSyncHold[i]);
+				layers.Buttons[b] = pick(src.Buttons[i], mixSrc.Buttons[i], fallback.Buttons[i]);
+				layers.ButtonsSync[b] = pick(src.ButtonsSync[i], mixSrc.ButtonsSync[i], fallback.ButtonsSync[i]);
+				layers.ButtonShadowsBlack[b] = pick(src.ButtonShadowsBlack[i], mixSrc.ButtonShadowsBlack[i], fallback.ButtonShadowsBlack[i]);
+				layers.ButtonShadowsWhite[b] = pick(src.ButtonShadowsWhite[i], mixSrc.ButtonShadowsWhite[i], fallback.ButtonShadowsWhite[i]);
+				layers.TouchPads[i] = pick(src.TouchPads[i], mixSrc.TouchPads[i], fallback.TouchPads[i]);
+			}
 		}
 
 		void UpdateAsyncLoading(Render::Renderer2D& renderer)
@@ -598,6 +670,44 @@ namespace Comfy::Studio::Editor
 				registerTypeLayer(ButtonType::SlideL, "white_slide_s25_l", l.ButtonShadowsWhiteFrag);
 				registerTypeLayer(ButtonType::SlideR, "white_slide_s25_r", l.ButtonShadowsWhiteFrag);
 
+				// Populate all 4 selectable note & Tap Mode icon sets (PlayStation, Switch ABXY, Arrows, Arrows Color)
+				static constexpr const char* kIconStem[4][4] = {
+					{ "sankaku", "shikaku", "batsu", "maru" },
+					{ "xbtn",    "ybtn",    "bbtn",  "abtn" },
+					{ "sankaku", "shikaku", "batsu", "maru" },
+					{ "sankaku", "shikaku", "batsu", "maru" },
+				};
+				static constexpr const char* kIconSuffix[4] = { "", "", "_01", "_02" };
+				static constexpr const char* kTouchPadName[4][4] = {
+					{ "touch_pad_sankaku", "touch_pad_shikaku", "touch_pad_batsu", "touch_pad_maru" },
+					{ "touch_pad_x",       "touch_pad_y",       "touch_pad_b",     "touch_pad_a" },
+					{ "touch_pad_up_02",   "touch_pad_left_02", "touch_pad_down_02","touch_pad_right_02" },
+					{ "touch_pad_up_01",   "touch_pad_left_01", "touch_pad_down_01","touch_pad_right_01" },
+				};
+				for (size_t sIdx = 0; sIdx < 4; ++sIdx)
+				{
+					auto& set = l.IconSets[sIdx];
+					const std::string suf = kIconSuffix[sIdx];
+					for (size_t i = 0; i < 4; ++i)
+					{
+						const std::string stem = kIconStem[sIdx][i];
+						set.Targets[i] = findLayer(aet, "target_" + stem + suf);
+						set.TargetsSync[i] = findLayer(aet, "target_" + stem + "_sync" + suf);
+						set.TargetsHold[i] = findLayer(aet, "target_" + stem + "_hold" + suf);
+						set.TargetsSyncHold[i] = findLayer(aet, "target_" + stem + "_synchold" + suf);
+						set.TargetsChance[i] = findLayer(aet, "target_sp_" + stem + suf);
+						set.TargetsChanceHold[i] = findLayer(aet, "target_sp_" + stem + "_hold" + suf);
+						set.TargetsChanceSync[i] = findLayer(aet, "target_sp_" + stem + "_sync" + suf);
+						set.TargetsChanceSyncHold[i] = findLayer(aet, "target_sp_" + stem + "_synchold" + suf);
+						set.Buttons[i] = findLayer(aet, "button_" + stem + suf);
+						set.ButtonsSync[i] = findLayer(aet, "button_" + stem + "_sync" + suf);
+						set.ButtonShadowsBlack[i] = findLayer(aet, "shadow_" + stem + suf);
+						set.ButtonShadowsWhite[i] = findLayer(aet, "white_" + stem + suf);
+						set.TouchPads[i] = findLayer(aet, kTouchPadName[sIdx][i]);
+					}
+				}
+				l.TouchPads = l.IconSets[0].TouchPads;
+
 				v.TargetHand = findVideo(aet, "GAM_CMN_TARGET_HAND");
 				out.aetLoaded = true;
 			};
@@ -608,6 +718,21 @@ namespace Comfy::Studio::Editor
 				auto& s = out.sprites;
 				s.ButtonTrail = findSprite(spr, "KISEKI");
 				s.ButtonSyncLine = findSprite(spr, "KISEKI_SYNC");
+
+				static constexpr const char* kPadSprStem[4][4] = {
+					{ "BTN_SANKAKU", "BTN_SHIKAKU", "BTN_BATSU",  "BTN_MARU" },
+					{ "BTN_X",       "BTN_Y",       "BTN_B",      "BTN_A" },
+					{ "BTN_UP02",    "BTN_LEFT02",  "BTN_DOWN02", "BTN_RIGHT02" },
+					{ "BTN_UP01",    "BTN_LEFT01",  "BTN_DOWN01", "BTN_RIGHT01" },
+				};
+				for (size_t si = 0; si < 4; ++si)
+				{
+					for (size_t i = 0; i < 4; ++i)
+					{
+						s.TapPadOff[si][i] = findSprite(spr, std::string(kPadSprStem[si][i]) + "_OFF");
+						s.TapPadOn[si][i] = findSprite(spr, std::string(kPadSprStem[si][i]) + "_ON");
+					}
+				}
 
 				s.ComboNumbers[0] = findSprite(spr, "CMB_NUM_00");
 				s.ComboNumbers[1] = findSprite(spr, "CMB_NUM_01");
@@ -823,6 +948,13 @@ namespace Comfy::Studio::Editor
 					spr.Name = "PS4_GAME_" + spr.Name;
 			}
 
+			GetFutureIfReady(aetNswGameFuture, aetNswGame);
+			if (GetFutureIfReady(sprNswGameFuture, sprNswGame) && sprNswGame != nullptr)
+			{
+				renderer.UploadToGPUFreeCPUMemory(*sprNswGame);
+				PrefixSprites(*sprNswGame, "NSWGAM_GAME_");
+			}
+
 			if (GetFutureIfReady(aetAdvFuture, aetAdv) && aetAdv != nullptr)
 			{
 				layers.AdvBgFT = findLayer(*aetAdv, "adv_bg_ft__f");
@@ -866,6 +998,7 @@ namespace Comfy::Studio::Editor
 				if (!layers.MenuFooter) layers.MenuFooter = findLayer(*aetMenu, "menu_footer");
 				layers.MenuListIn = findLayer(*aetMenu, "menu_list_in02");
 
+				// All 6 Future Tone main menu tabs (0 = Rhythm Game & 5 = Settings active; 1..4 are stubs)
 				static constexpr const char* kCharaNames[6] = {
 					"menu_chara_game", "menu_chara_custom", "menu_chara_pv",
 					"menu_chara_myroom", "menu_chara_store", "menu_chara_option"
@@ -883,7 +1016,7 @@ namespace Comfy::Studio::Editor
 					{ "menu_plate_option_sel_ft", "menu_plate_option_sel_f", "menu_plate_option_sel_t" },
 				};
 				static constexpr const char* kTxtNames[6] = {
-					"menu_txt_game", "menu_txt_custom_ft", "menu_txt_pv",
+					"menu_txt_game", "menu_txt_custom", "menu_txt_pv",
 					"menu_txt_myroom", "menu_txt_store", "menu_txt_option"
 				};
 				for (int i = 0; i < 6; ++i)
@@ -902,8 +1035,18 @@ namespace Comfy::Studio::Editor
 				layers.GameFooter = findLayer(*aetMenu, "game_footer_00");
 				if (!layers.GameFooter) layers.GameFooter = findLayer(*aetMenu, "game_footer");
 				layers.SongBelt = findLayer(*aetMenu, "belt");
+				layers.SongBeltExtra = findLayer(*aetMenu, "belt_extra");
 				layers.SortBase = findLayer(*aetMenu, "sort_base");
-				layers.SortName = findLayer(*aetMenu, "sort_name_01");
+				layers.SortSetName = findLayer(*aetMenu, "sort_set_name");
+				layers.SortSetLevel = findLayer(*aetMenu, "sort_set_level");
+				layers.SortSetClear = findLayer(*aetMenu, "sort_set_clear");
+				for (int i = 0; i < 12; ++i)
+				{
+					char buf[32];
+					std::snprintf(buf, sizeof(buf), "sort_name_%02d", i + 1);
+					layers.SortNames[i] = findLayer(*aetMenu, buf);
+				}
+				layers.SortName = layers.SortNames[0];
 				layers.LevelTabs[0] = findLayer(*aetMenu, "level_easy");
 				layers.LevelTabs[1] = findLayer(*aetMenu, "level_nomal");
 				layers.LevelTabs[2] = findLayer(*aetMenu, "level_hard");
@@ -925,11 +1068,18 @@ namespace Comfy::Studio::Editor
 				}
 				layers.UserInfo = findLayer(*aetMenu, "user_info");
 				layers.SettingBase01 = findLayer(*aetMenu, "setting_base01");
+				layers.ConfStartBtnGame = findLayer(*aetMenu, "conf_start_btn_game");
 			}
 			if (GetFutureIfReady(sprMenuFuture, sprMenu) && sprMenu != nullptr)
 			{
 				renderer.UploadToGPUFreeCPUMemory(*sprMenu);
 				PrefixSprites(*sprMenu, "PS4_MENU_");
+			}
+			GetFutureIfReady(aetSongSortFuture, aetSongSort);
+			if (GetFutureIfReady(sprSongSortFuture, sprSongSort) && sprSongSort != nullptr)
+			{
+				renderer.UploadToGPUFreeCPUMemory(*sprSongSort);
+				PrefixSprites(*sprSongSort, "NSWGAM_SONGSELECTOR_");
 			}
 
 			if (GetFutureIfReady(aetOptFuture, aetOpt) && aetOpt != nullptr)
@@ -1001,6 +1151,8 @@ namespace Comfy::Studio::Editor
 
 			if (const auto font36 = GetFont36(); font36 != nullptr && sprFont36 != nullptr)
 			{
+				// Always keep original Future Tone spr_fnt_36 everywhere by default;
+				// real OpenType RodinWanpakuPro (rodinFont) is drawn directly for Options, Customization, Cover, and Modifiers preview!
 				if (font36->Texture == nullptr && !sprFont36->TexSet.Textures.empty())
 					font36->Texture = sprFont36->TexSet.Textures.front();
 			}
@@ -1021,7 +1173,7 @@ namespace Comfy::Studio::Editor
 		{
 			renderer.Aet().SetSprGetter([this](const Aet::VideoSource& source) -> Render::TexSprView
 			{
-				for (const SprSet* s : { sprGameCommon.get(), sprGame.get(), sprAdv.get(), sprMenu.get(), sprCmnBg.get(), sprOpt.get(), sprCmn.get(), sprResult.get(), frontendFtOption.get() })
+				for (const SprSet* s : { sprGameCommon.get(), mixCommon.spr.get(), ps4Common.spr.get(), sprNswGame.get(), sprGame.get(), sprAdv.get(), sprMenu.get(), sprSongSort.get(), sprCmnBg.get(), sprOpt.get(), sprCmn.get(), sprResult.get(), frontendFtOption.get() })
 				{
 					if (auto result = Render::SprSetNameStringSprGetterExact(source, s); result)
 						return result;
@@ -1196,7 +1348,7 @@ namespace Comfy::Studio::Editor
 			}
 		}
 
-		void DrawScoreDigits(Render::Renderer2D& renderer, i64 totalScore, vec2 rightMostCenterPos = vec2(1868.0f, 40.0f), f32 stepX = 48.0f, f32 scale = 1.0f, frame_t playbackFrame = 0.0f, bool useAetPlaceholders = false) const
+		void DrawScoreDigits(Render::Renderer2D& renderer, i64 totalScore, vec2 rightMostCenterPos = vec2(1868.0f, 40.0f), f32 stepX = 48.0f, f32 scale = 1.0f, frame_t playbackFrame = 0.0f, bool useAetPlaceholders = false, f32 yOffset = 0.0f) const
 		{
 			i64 val = Clamp<i64>(totalScore, 0, 9999999);
 			for (i32 i = 0; i < 7; ++i)
@@ -1208,6 +1360,7 @@ namespace Comfy::Studio::Editor
 				{
 					const auto tf = TryGetTransform(layers.ScoreDigits[i], playbackFrame);
 					pos = tf.Position;
+					pos.y += yOffset;
 					sc = tf.Scale * scale;
 				}
 				DrawSpriteCentered(renderer, sprites.ScoreNumbers[d], pos, sc);
@@ -1246,20 +1399,21 @@ namespace Comfy::Studio::Editor
 			if (IsLayerActive(layer)) renderer.Aet().DrawLayerLooped(*layer, frame, transform);
 		}
 
-		void DrawThemeFrames(Render::Renderer2D& renderer, frame_t playbackFrame, bool inDanger = false, bool drawBottom = true, f32 bottomOffset = 0.0f) const
+		void DrawThemeFrames(Render::Renderer2D& renderer, frame_t playbackFrame, bool inDanger = false, bool drawBottom = true, f32 bottomOffset = 0.0f, f32 topOffset = 0.0f) const
 		{
+			const Graphics::Transform2D topShift(vec2(0.0f, topOffset));
 			const Graphics::Transform2D bottomShift(vec2(0.0f, bottomOffset));
 			if (appliedMixMode)
 			{
-				TryDrawActiveLayerLooped(renderer, inDanger ? layers.FrameUpDangerFT : layers.FrameUpFT, playbackFrame);
+				TryDrawActiveLayerLooped(renderer, inDanger ? layers.FrameUpDangerFT : layers.FrameUpFT, playbackFrame, topShift);
 				return;
 			}
-			TryDrawActiveLayerLooped(renderer, PickTheme(layers.FrameUpFT, layers.FrameUpF, layers.FrameUpT), playbackFrame);
+			TryDrawActiveLayerLooped(renderer, PickTheme(layers.FrameUpFT, layers.FrameUpF, layers.FrameUpT), playbackFrame, topShift);
 			if (drawBottom)
 				TryDrawActiveLayerLooped(renderer, PickTheme(layers.FrameBottomFT, layers.FrameBottomF, layers.FrameBottomT), playbackFrame, bottomShift);
 			if (inDanger && gameTheme == GameTheme::PS4FutureTone)
 			{
-				TryDrawActiveLayerLooped(renderer, layers.FrameUpDangerFT, playbackFrame);
+				TryDrawActiveLayerLooped(renderer, layers.FrameUpDangerFT, playbackFrame, topShift);
 				if (drawBottom)
 					TryDrawActiveLayerLooped(renderer, layers.FrameBottomDangerFT, playbackFrame, bottomShift);
 			}
@@ -1321,6 +1475,85 @@ namespace Comfy::Studio::Editor
 			}
 		}
 
+		void DrawTapModeOverlay(Render::Renderer2D& renderer, const PortableDsc::AdaptiveViewport& vp, const std::array<bool, 4>& lanePressed) const
+		{
+			const auto tap = PortableDsc::TapModeLayout::FromViewport(vp);
+			const f32 lw = tap.laneWidth();
+			const f32 padBandH = 195.0f;
+			const f32 padTopY = vp.bottom - padBandH;
+
+			// Subtle bottom Tap Mode bar spanning full screen width
+			renderer.Draw(Render::RenderCommand2D(vec2(vp.left, padTopY), vec2(vp.width(), padBandH),
+				vec4(0.01f, 0.025f, 0.06f, 0.42f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(vp.left, padTopY), vec2(vp.width(), 2.0f),
+				vec4(0.30f, 0.88f, 0.98f, 0.48f)));
+
+			static constexpr std::array<ButtonType, 4> kLaneButtons = {
+				ButtonType::Triangle, ButtonType::Square, ButtonType::Cross, ButtonType::Circle
+			};
+			static constexpr std::array<vec4, 4> kLaneColors = {
+				vec4(0.18f, 0.88f, 0.48f, 0.32f), // Triangle (green)
+				vec4(0.92f, 0.42f, 0.72f, 0.32f), // Square (pink)
+				vec4(0.28f, 0.62f, 0.98f, 0.32f), // Cross (blue)
+				vec4(0.96f, 0.32f, 0.38f, 0.32f), // Circle (red)
+			};
+
+			// Uniform 1:1 icon scale (never stretched horizontally on wide or narrow displays)
+			const size_t styleIdx = std::min<size_t>(static_cast<size_t>(activeIconStyle), 3);
+			const f32 fallbackIconScale = Clamp(std::min(lw * 0.42f, padBandH * 0.72f) / 112.0f, 0.85f, 1.35f);
+
+			for (i32 i = 0; i < 4; ++i)
+			{
+				const f32 lx = vp.left + lw * static_cast<f32>(i);
+				if (i > 0)
+					renderer.Draw(Render::RenderCommand2D(vec2(lx - 1.0f, padTopY), vec2(2.0f, padBandH),
+						vec4(1.0f, 1.0f, 1.0f, 0.16f)));
+
+				// Only light up the lane when actively held; idle pads stay clean.
+				if (lanePressed[i])
+				{
+					renderer.Draw(Render::RenderCommand2D(vec2(lx, padTopY), vec2(lw, padBandH), kLaneColors[i]));
+					renderer.Draw(Render::RenderCommand2D(vec2(lx, padTopY), vec2(lw, 6.0f),
+						vec4(kLaneColors[i].r, kLaneColors[i].g, kLaneColors[i].b, 0.90f)));
+				}
+
+				// Authentic Mega Mix / Future Tone Tap Mode pad sprite (BTN_*_ON / BTN_*_OFF), 1:1 aspect ratio
+				Spr* padSpr = lanePressed[i]
+					? (sprites.TapPadOn[styleIdx][i] ? sprites.TapPadOn[styleIdx][i] : sprites.TapPadOn[0][i])
+					: (sprites.TapPadOff[styleIdx][i] ? sprites.TapPadOff[styleIdx][i] : sprites.TapPadOff[0][i]);
+				if (padSpr && sprGameCommon && InBounds(padSpr->TextureIndex, sprGameCommon->TexSet.Textures))
+				{
+					const auto* tex = sprGameCommon->TexSet.Textures[padSpr->TextureIndex].get();
+					const vec2 sprSz(padSpr->PixelRegion.z, padSpr->PixelRegion.w);
+					const f32 fitScale = Clamp(std::min((lw * 0.78f) / std::max(1.0f, sprSz.x), (padBandH * 0.82f) / std::max(1.0f, sprSz.y)), 0.55f, 1.25f);
+					const f32 sc = lanePressed[i] ? (fitScale * 1.06f) : fitScale;
+					renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(tex), sprSz * 0.5f,
+						vec2(tap.laneCenterX(i), tap.padCenterY), 0.0f, vec2(sc, sc), padSpr->PixelRegion,
+						Graphics::AetBlendMode::Normal, lanePressed[i] ? 1.0f : 0.90f));
+				}
+				else if (const auto& btnLayer = layers.Buttons[static_cast<size_t>(kLaneButtons[i])])
+				{
+					const f32 sc = lanePressed[i] ? (fallbackIconScale * 1.10f) : fallbackIconScale;
+					const Transform2D iconTf(vec2(0.0f), vec2(tap.laneCenterX(i), tap.padCenterY), 0.0f, vec2(sc, sc), lanePressed[i] ? 1.0f : 0.85f);
+					DrawNativeGraph(renderer, btnLayer, 0.0f, iconTf);
+				}
+			}
+		}
+
+		void DrawChanceSuccessBanner(Render::Renderer2D& renderer, f32 elapsedSeconds) const
+		{
+			if (elapsedSeconds < 0.0f || !aetGameCommon || !sprGameCommon)
+				return;
+			SetAetSprGetter(renderer);
+			if (layers.SuccessInfo)
+			{
+				const f32 frame = elapsedSeconds * 60.0f;
+				const f32 maxFrame = std::max(1.0f, layers.SuccessInfo->EndFrame - 1.0f);
+				if (frame <= maxFrame)
+					DrawNativeGraph(renderer, layers.SuccessInfo, frame);
+			}
+		}
+
 		void DrawArcadeHUD(Render::Renderer2D& renderer, const PortableDsc::ArcadeHUDData& hud) const
 		{
 			const bool tapMode = hud.Modifiers.tapMode;
@@ -1329,25 +1562,30 @@ namespace Comfy::Studio::Editor
 				return;
 
 			const auto playbackFrame = hud.PlaybackTime.ToFrames();
-			if (hud.PadsOnly)
-			{
-				DrawArcadeTouchPads(renderer, hud, playbackFrame);
-				return;
-			}
 			const bool isMixUi = appliedMixMode;
 			const bool inDanger = (hud.SafetyTimeRemaining <= 0.0 && hud.Life > 0 && hud.Life <= 64);
+			const f32 screenLeft = hud.ScreenLeft;
+			const f32 screenRight = (hud.ScreenRight > hud.ScreenLeft + 100.0f) ? hud.ScreenRight : 1920.0f;
+			// Lock all HUD elements onto their exact native frame_up_ft / frame_bottom_ft plates
+			// (shifted only vertically by TopOffset / BottomOffset so text & gauges never detach on ultrawide!).
+			const f32 leftEdgeDx = 0.0f;
+			const f32 rightEdgeDx = 0.0f;
+			const Graphics::Transform2D topLeftShift(vec2(0.0f, hud.TopOffset));
+			const Graphics::Transform2D topRightShift(vec2(0.0f, hud.TopOffset));
+			const Graphics::Transform2D bottomLeftShift(vec2(0.0f, hud.BottomOffset));
 			const Graphics::Transform2D bottomShift(vec2(0.0f, hud.BottomOffset));
-			DrawThemeFrames(renderer, playbackFrame, inDanger, !isMixUi, hud.BottomOffset);
 
-			// 1. Life Gauge: positions/scales come directly from lifegauge_start_l and lifegauge_end_r in active AET.
-			TryDrawActiveLayerLooped(renderer, layers.LifeGauge, playbackFrame);
+			DrawThemeFrames(renderer, playbackFrame, inDanger, !isMixUi, hud.BottomOffset, hud.TopOffset);
+
+			// 1. Life Gauge: anchored to top-left of screen without changing proportions.
+			TryDrawActiveLayerLooped(renderer, layers.LifeGauge, playbackFrame, topLeftShift);
 			const auto startTf = (layers.LifeGaugeStartL != nullptr) ? TryGetTransform(layers.LifeGaugeStartL, playbackFrame) : Transform2D(vec2(135.0f, 60.0f));
 			const auto endTf = (layers.LifeGaugeEndR != nullptr) ? TryGetTransform(layers.LifeGaugeEndR, playbackFrame) : Transform2D(vec2(1321.0f, 60.0f));
-			const f32 startX = startTf.Position.x;
-			const f32 endX = endTf.Position.x;
+			const f32 startX = startTf.Position.x + leftEdgeDx;
+			const f32 endX = endTf.Position.x + leftEdgeDx;
 			const f32 barScaleY = (startTf.Scale.y > 0.01f) ? startTf.Scale.y : 1.0f;
 			const f32 totalBarWidth = std::max(24.0f, endX - startX);
-			const f32 barCenterY = startTf.Position.y + 11.0f * barScaleY;
+			const f32 barCenterY = startTf.Position.y + hud.TopOffset + 11.0f * barScaleY;
 			{
 				const f32 maxLifeF = (hud.MaxLife > 0) ? static_cast<f32>(hud.MaxLife) : 255.0f;
 				const f32 ratio = (hud.MaxLife > 0) ? Clamp(static_cast<f32>(hud.Life) / maxLifeF, 0.0f, 1.0f) : 0.0f;
@@ -1384,7 +1622,7 @@ namespace Comfy::Studio::Editor
 				}
 
 				if (hud.MaxLife > 0 && hud.Life >= hud.MaxLife)
-					TryDrawActiveLayerLooped(renderer, layers.LifeGaugeFull, playbackFrame);
+					TryDrawActiveLayerLooped(renderer, layers.LifeGaugeFull, playbackFrame, topLeftShift);
 			}
 
 			if (hud.SafetyTimeRemaining > 0.0 && IsLayerActive(layers.LifeSafeText))
@@ -1409,7 +1647,7 @@ namespace Comfy::Studio::Editor
 				};
 				setSafeDigit(layers.LifeSafeNum10, (secs / 10) % 10, showCountdown);
 				setSafeDigit(layers.LifeSafeNum01, secs % 10, showCountdown);
-				const f32 safeX = isMixUi ? (startX + totalBarWidth * 0.25f) : 275.0f;
+				const f32 safeX = isMixUi ? (startX + totalBarWidth * 0.25f) : (275.0f + leftEdgeDx);
 				renderer.Aet().DrawLayerLooped(*layers.LifeSafeText, playbackFrame, Graphics::Transform2D(vec2(safeX, barCenterY)));
 			}
 
@@ -1438,15 +1676,17 @@ namespace Comfy::Studio::Editor
 				setBonusDigit(layers.LifeBonusNum3, d100, bonusVal >= 100);
 				setBonusDigit(layers.LifeBonusNum2, d10, bonusVal >= 10);
 				setBonusDigit(layers.LifeBonusNum1, d1, true);
-				TryDrawActiveLayer(renderer, layers.LifeBonus, static_cast<frame_t>(hud.LifeBonusElapsed * 60.0));
+				TryDrawActiveLayer(renderer, layers.LifeBonus, static_cast<frame_t>(hud.LifeBonusElapsed * 60.0), topLeftShift);
 			}
 
-			// 2. Song Icon, Difficulty badge, Song Title & Modifier Badges
-			TryDrawActiveLayerLooped(renderer, layers.SongIconLoop, playbackFrame);
-			DrawDifficultyBadge(renderer, hud.Difficulty, playbackFrame);
+			// 2. Song Icon, Difficulty badge, Song Title & Modifier Badges (top-left anchored, 1:1 proportions)
+			TryDrawActiveLayerLooped(renderer, layers.SongIconLoop, playbackFrame, topLeftShift);
+			DrawDifficultyBadge(renderer, hud.Difficulty, playbackFrame, vec2(leftEdgeDx, hud.TopOffset));
 			if (const auto* font = GetFont36(); font != nullptr && !hud.SongTitle.empty() && IsLayerActive(layers.SongTitle))
 			{
 				auto titleTf = TryGetTransform(layers.SongTitle, playbackFrame);
+				titleTf.Position.x += leftEdgeDx;
+				titleTf.Position.y += hud.TopOffset;
 				if (const auto& vid = layers.SongTitle->GetVideoItem(); vid != nullptr && vid->Size.x > 0)
 				{
 					const f32 maxW = static_cast<f32>(vid->Size.x);
@@ -1459,29 +1699,55 @@ namespace Comfy::Studio::Editor
 
 			if (hud.Modifiers.hiSpeed || hud.Modifiers.hidden || hud.Modifiers.sudden)
 			{
-				TryDrawActiveLayerLooped(renderer, layers.OptionInfoBase, playbackFrame);
-				if (hud.Modifiers.hiSpeed) TryDrawActiveLayerLooped(renderer, layers.OptionInfoHispeedA, playbackFrame);
-				if (hud.Modifiers.hidden) TryDrawActiveLayerLooped(renderer, layers.OptionInfoHiddenA, playbackFrame);
-				if (hud.Modifiers.sudden) TryDrawActiveLayerLooped(renderer, layers.OptionInfoSuddenA, playbackFrame);
+				TryDrawActiveLayerLooped(renderer, layers.OptionInfoBase, playbackFrame, topRightShift);
+				if (hud.Modifiers.hiSpeed) TryDrawActiveLayerLooped(renderer, layers.OptionInfoHispeedA, playbackFrame, topRightShift);
+				if (hud.Modifiers.hidden) TryDrawActiveLayerLooped(renderer, layers.OptionInfoHiddenA, playbackFrame, topRightShift);
+				if (hud.Modifiers.sudden) TryDrawActiveLayerLooped(renderer, layers.OptionInfoSuddenA, playbackFrame, topRightShift);
 			}
 			if (hud.Autoplay)
 			{
 				if (const auto* font = GetFont36(); font != nullptr)
 				{
-					const vec2 autoPos = isMixUi ? vec2(960.0f, 18.0f) : vec2(1705.0f, 92.0f);
+					const vec2 autoPos = isMixUi
+						? vec2((screenLeft + screenRight) * 0.5f, hud.TopOffset + 18.0f)
+						: vec2(screenRight - 215.0f, hud.TopOffset + 92.0f);
 					renderer.Font().DrawBorder(*font, "AUTOPLAY", ScaledTextTransform(autoPos, 0.68f), vec3(0.45f, 0.95f, 1.0f));
 				}
 			}
 
-			// 3. Top-right Score (7 digits from p_score01_c..p_score07_c)
-			DrawScoreDigits(renderer, hud.TotalScore, vec2(1868.0f, 40.0f), 48.0f, 1.0f, playbackFrame, true);
+			// 3. Top-right Score (locked onto native frame_up_ft SCORE plate placeholders)
+			DrawScoreDigits(renderer, hud.TotalScore, vec2(1868.0f, hud.TopOffset + 40.0f), 48.0f, 1.0f, playbackFrame, true, hud.TopOffset);
+
+			// Integrated engine top-center semi-transparent Pause notch (double-tap activated, flush to top edge)
+			if (hud.ShowTouchPauseButton)
+			{
+				EnsureCustomUiIcons(renderer);
+				const f32 cx = (screenLeft + screenRight) * 0.5f;
+				const f32 py = hud.TopOffset;
+				const f32 pw = 188.0f;
+				const f32 ph = 56.0f;
+				const f32 op = hud.PauseDoubleTapArmed ? 0.85f : 0.48f;
+				if (customPauseTex && !customPauseTex->MipMapsArray.empty() && !customPauseTex->MipMapsArray.front().empty())
+				{
+					const vec2 native = vec2(customPauseTex->MipMapsArray.front().front().Size);
+					renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(customPauseTex.get()),
+						vec2(native.x * 0.5f, 0.0f), vec2(cx, py), 0.0f,
+						vec2(pw / std::max(1.0f, native.x), ph / std::max(1.0f, native.y)),
+						vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, op));
+				}
+				else
+				{
+					renderer.Draw(Render::RenderCommand2D(vec2(cx - pw * 0.5f, py), vec2(pw, ph), vec4(0.02f, 0.04f, 0.08f, op)));
+				}
+			}
 
 			// Lyrics line at p_song_lyric_lt (only if visible and non-zero scaled in active AET; hidden in Mix Mode).
 			if (!hud.CurrentLyric.empty() && IsLayerActive(layers.SongLyric))
 			{
 				if (const auto* font = GetFont36(); font != nullptr)
 				{
-					const auto lyricTf = TryGetTransform(layers.SongLyric, playbackFrame);
+					auto lyricTf = TryGetTransform(layers.SongLyric, playbackFrame);
+					lyricTf.Position.y += hud.BottomOffset;
 					if (std::abs(lyricTf.Scale.x) > 0.01f && std::abs(lyricTf.Scale.y) > 0.01f && lyricTf.Position.y < 1075.0f)
 						renderer.Font().DrawBorder(*font, hud.CurrentLyric, lyricTf);
 				}
@@ -1497,44 +1763,45 @@ namespace Comfy::Studio::Editor
 
 				const auto& baseLayer = PickTheme(layers.SongEnergyBaseFT, layers.SongEnergyBaseF, layers.SongEnergyBase);
 				const auto& reachBaseLayer = PickTheme(layers.SongEnergyBaseReachFT, layers.SongEnergyBaseReachF, layers.SongEnergyBaseReach);
+				const Graphics::Transform2D& energyShift = isMixUi ? topLeftShift : bottomShift;
 				// In PS4 gam_cmn, SongEnergyBase* is vis=1; in Mix Mode, frame_up_ft carries the backdrop and SongEnergyBase* is vis=0.
-				TryDrawActiveLayer(renderer, baseLayer, border, bottomShift);
+				TryDrawActiveLayer(renderer, baseLayer, border, energyShift);
 				if (reached)
-					TryDrawActiveLayer(renderer, reachBaseLayer, border, bottomShift);
+					TryDrawActiveLayer(renderer, reachBaseLayer, border, energyShift);
 
 				if (reached || hud.OnClearPace)
 				{
-					TryDrawActiveLayer(renderer, layers.SongEnergyReach, pct, bottomShift);
+					TryDrawActiveLayer(renderer, layers.SongEnergyReach, pct, energyShift);
 					if (reached)
-						TryDrawActiveLayer(renderer, layers.SongEnergyEffReach, pct, bottomShift);
+						TryDrawActiveLayer(renderer, layers.SongEnergyEffReach, pct, energyShift);
 					if (hud.CompletionPercent >= 100.0)
-						TryDrawActiveLayerLooped(renderer, layers.SongEnergyFull, playbackFrame, bottomShift);
+						TryDrawActiveLayerLooped(renderer, layers.SongEnergyFull, playbackFrame, energyShift);
 				}
 				else
 				{
-					TryDrawActiveLayer(renderer, layers.SongEnergyNormal, pct, bottomShift);
+					TryDrawActiveLayer(renderer, layers.SongEnergyNormal, pct, energyShift);
 					const f32 blinkPhase = 0.5f - 0.5f * std::cos(static_cast<f32>(hud.PlaybackTime.TotalSeconds()) * 16.0f);
 					if (blinkPhase > 0.25f)
-						TryDrawActiveLayer(renderer, layers.SongEnergyEffNormal, pct, bottomShift);
+						TryDrawActiveLayer(renderer, layers.SongEnergyEffNormal, pct, energyShift);
 				}
 				const auto& edgeLineLayer = IsLayerActive(layers.SongEnergyEdgeLine02) ? layers.SongEnergyEdgeLine02 : layers.SongEnergyEdgeLine;
 				if (pct > 0.0f && pct < 100.0f)
-					TryDrawActiveLayer(renderer, edgeLineLayer, pct, bottomShift);
+					TryDrawActiveLayer(renderer, edgeLineLayer, pct, energyShift);
 
 				if (hud.CannotClear)
 				{
-					TryDrawActiveLayerLooped(renderer, layers.SongEnergyNotClear, playbackFrame, bottomShift);
-					TryDrawActiveLayer(renderer, layers.SongEnergyNotClearText, border, bottomShift);
+					TryDrawActiveLayerLooped(renderer, layers.SongEnergyNotClear, playbackFrame, energyShift);
+					TryDrawActiveLayer(renderer, layers.SongEnergyNotClearText, border, energyShift);
 				}
 				else
 				{
-					TryDrawActiveLayer(renderer, layers.SongEnergyClearText, border, bottomShift);
+					TryDrawActiveLayer(renderer, layers.SongEnergyClearText, border, energyShift);
 				}
 
 				const f32 evalScale = Clamp(static_cast<f32>(hud.EvaluatedPercent) / 100.0f, 0.0f, 1.0f);
-				TryDrawActiveLayer(renderer, layers.SongEnergyBorderExcellent, excellentBorder * evalScale, bottomShift);
-				TryDrawActiveLayer(renderer, layers.SongEnergyBorderGreat, greatBorder * evalScale, bottomShift);
-				TryDrawActiveLayer(renderer, layers.SongEnergyBorder, border * evalScale, bottomShift);
+				TryDrawActiveLayer(renderer, layers.SongEnergyBorderExcellent, excellentBorder * evalScale, energyShift);
+				TryDrawActiveLayer(renderer, layers.SongEnergyBorderGreat, greatBorder * evalScale, energyShift);
+				TryDrawActiveLayer(renderer, layers.SongEnergyBorder, border * evalScale, energyShift);
 
 				const auto& numArr = reached ? sprites.EnergyReachNumbers : sprites.EnergyNumbers;
 				Spr* dotSpr = reached ? sprites.EnergyReachDot : sprites.EnergyDot;
@@ -1552,7 +1819,7 @@ namespace Comfy::Studio::Editor
 						pos = tf.Position;
 						sc = tf.Scale;
 					}
-					pos.y += hud.BottomOffset;
+					pos.y += isMixUi ? hud.TopOffset : hud.BottomOffset;
 					DrawSpriteCentered(renderer, spr, pos, sc);
 				};
 
@@ -1585,16 +1852,27 @@ namespace Comfy::Studio::Editor
 				}
 			}
 
-			// 5. Touch / Tap Mode Bottom Pads (aet_gam_cmn touch_pad_*: ed_in is off.pic, st_lp..ed_lp is on.pic)
-			if (hud.DrawPads)
-				DrawArcadeTouchPads(renderer, hud, playbackFrame);
+			if (hud.DrawTouchControls)
+				DrawGameplayTouchControls(renderer, hud);
 		}
 
-		void DrawArcadeTouchPads(Render::Renderer2D& renderer, const PortableDsc::ArcadeHUDData& hud, frame_t playbackFrame) const
+		void DrawGameplayTouchControls(Render::Renderer2D& renderer, const PortableDsc::ArcadeHUDData& hud) const
 		{
-			if (hud.Modifiers.tapMode && !hud.ClassicControls)
+			const bool tapMode = hud.Modifiers.tapMode;
+			ApplyGameCommonMode(tapMode, &renderer);
+			if (aetGameCommon == nullptr || sprGameCommon == nullptr)
+				return;
+			SetAetSprGetter(renderer);
+			const auto playbackFrame = hud.PlaybackTime.ToFrames();
+			const f32 screenLeft = hud.ScreenLeft;
+			const f32 screenRight = hud.ScreenRight;
+			const Graphics::Transform2D bottomShift(vec2(0.0f, hud.BottomOffset));
+
+			// 5. Authentic Tap Mode Bottom Pads: single draw per pad (ZERO doubling!) with
+			// original pressed pose and smooth cubic ease-in-out return to idle on release.
+			if (tapMode && !hud.ClassicControls && hud.TapPadOpacity > 0.005f)
 			{
-				const Graphics::Transform2D bottomShift(vec2(0.0f, hud.BottomOffset));
+				const f32 padOpacity = Clamp(hud.TapPadOpacity, 0.0f, 1.0f);
 				for (size_t i = 0; i < 4; ++i)
 				{
 					if (layers.TouchPads[i] == nullptr)
@@ -1604,17 +1882,90 @@ namespace Comfy::Studio::Editor
 					const frame_t edIn = pad.FindMarkerFrame("ed_in").value_or(11.0f);
 					const frame_t stLp = pad.FindMarkerFrame("st_lp").value_or(16.0f);
 					const frame_t edLp = pad.FindMarkerFrame("ed_lp").value_or(18.0f);
-					const frame_t stSp2 = pad.FindMarkerFrame("st_sp_02").value_or(19.0f);
-					const frame_t edSp2 = pad.FindMarkerFrame("ed_sp_02").value_or(22.0f);
-					const f32 tapSec = hud.TouchPadTapElapsed[i];
+					const f32 rawGlow = Clamp(hud.TouchPadGlow[i], 0.0f, 1.0f);
+					const f32 eased = rawGlow * rawGlow * (3.0f - 2.0f * rawGlow); // cubic ease-in-out
+
 					frame_t padFrame = edIn;
-					if (hud.TouchPadHeld[i])
+					if (rawGlow >= 0.995f)
 						padFrame = stLp + std::fmod(std::max(0.0f, playbackFrame), std::max(0.5f, edLp - stLp));
-					else if (tapSec >= 0.0f && tapSec < 0.14f)
-						padFrame = std::min(edSp2, stSp2 + tapSec * 25.0f);
+					else if (rawGlow > 0.001f)
+						padFrame = edIn + (stLp - edIn) * eased;
 					else if (playbackFrame >= 0.0f && playbackFrame < (edIn - stIn))
 						padFrame = stIn + playbackFrame;
-					renderer.Aet().DrawLayer(pad, padFrame, bottomShift);
+
+					Transform2D padTf = bottomShift;
+					padTf.Opacity = padOpacity;
+					renderer.Aet().DrawLayer(pad, padFrame, padTf);
+				}
+			}
+
+			// 6. Classic Gamepad Mode: minimalist semi-transparent dark circular pads + synced
+			// active NoteIconStyle symbols + corner QUAD pads + diagonal 2-note combo zones.
+			// Left & Right clusters react INDEPENDENTLY via hud.ClassicButtonGlow[0..9]!
+			if (hud.ClassicControls && hud.TapPadOpacity > 0.005f)
+			{
+				EnsureCustomUiIcons(renderer);
+				PortableDsc::AdaptiveViewport gpVp {};
+				gpVp.left = screenLeft;
+				gpVp.right = screenRight;
+				gpVp.top = hud.TopOffset;
+				gpVp.bottom = 1080.0f + hud.BottomOffset;
+				const auto gp = PortableDsc::ClassicGamepadLayout::FromViewport(gpVp);
+				const f32 padOpacity = Clamp(hud.TapPadOpacity, 0.0f, 1.0f);
+				static constexpr std::array<ButtonType, 4> kClassicBtnTypes = {
+					ButtonType::Triangle, ButtonType::Square, ButtonType::Cross, ButtonType::Circle
+				};
+				auto drawCircle = [&](vec2 center, f32 radius, f32 alpha)
+				{
+					if (classicPadCircleTex && !classicPadCircleTex->MipMapsArray.empty() && !classicPadCircleTex->MipMapsArray.front().empty())
+					{
+						const vec2 native = vec2(classicPadCircleTex->MipMapsArray.front().front().Size);
+						const f32 sc = (radius * 2.0f) / std::max(1.0f, native.x);
+						renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(classicPadCircleTex.get()),
+							native * 0.5f, center, 0.0f, vec2(sc, sc),
+							vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, Clamp(alpha, 0.0f, 1.0f)));
+					}
+					else
+					{
+						renderer.Draw(Render::RenderCommand2D(center - vec2(radius), vec2(radius * 2.0f),
+							vec4(0.04f, 0.05f, 0.08f, Clamp(alpha, 0.0f, 1.0f))));
+					}
+				};
+				// Ultra-minimalist combo-zone touch cues between adjacent diamond buttons
+				for (const auto& c : gp.combos)
+					drawCircle(c.center, c.halfSize * 0.52f, 0.24f * padOpacity);
+
+				// Main face buttons + corner QUAD buttons (each driven ONLY by its own physical slot!)
+				for (size_t btnIdx = 0; btnIdx < gp.buttons.size(); ++btnIdx)
+				{
+					const auto& b = gp.buttons[btnIdx];
+					const f32 rawG = Clamp(hud.ClassicButtonGlow[btnIdx], 0.0f, 1.0f);
+					const f32 eased = rawG * rawG * (3.0f - 2.0f * rawG);
+					const f32 pulseSc = 1.0f + 0.06f * eased;
+					drawCircle(b.center, b.radius * pulseSc, (0.56f + 0.34f * eased) * padOpacity);
+					const f32 iconAlpha = Clamp((0.72f + 0.28f * eased) * padOpacity, 0.0f, 1.0f);
+					if (b.iconIndex >= 0 && b.iconIndex < 4)
+					{
+						if (const auto& btnL = layers.Buttons[static_cast<size_t>(kClassicBtnTypes[b.iconIndex])])
+						{
+							const f32 isc = (b.radius / 86.0f) * 1.12f * pulseSc;
+							DrawNativeGraph(renderer, btnL, 0.0f, Transform2D(vec2(0.0f), b.center, 0.0f, vec2(isc), iconAlpha));
+						}
+					}
+					else
+					{
+						// QUAD button: 4 mini synced icons in a diamond
+						const f32 mOff = b.radius * 0.42f;
+						const f32 mSc = (b.radius / 62.0f) * 0.44f * pulseSc;
+						const std::array<vec2, 4> offsets = {{
+							vec2(0.0f, -mOff), vec2(-mOff, 0.0f), vec2(0.0f, mOff), vec2(mOff, 0.0f)
+						}};
+						for (size_t k = 0; k < 4; ++k)
+						{
+							if (const auto& btnL = layers.Buttons[static_cast<size_t>(kClassicBtnTypes[k])])
+								DrawNativeGraph(renderer, btnL, 0.0f, Transform2D(vec2(0.0f), b.center + offsets[k], 0.0f, vec2(mSc), iconAlpha));
+						}
+					}
 				}
 			}
 		}
@@ -1711,18 +2062,19 @@ namespace Comfy::Studio::Editor
 
 			// Map each PauseOptionItem to its exact placeholder slot index inside gam_add_opt_base_*
 			// (note slot 02 in PS4 AET is unused; Btn SFX is row 03, SE is 04, Vib 05, Spk 06, TimingCommon 07, TimingSong 08).
-			constexpr f32 kTapModeRowY = 72.0f;
+			constexpr f32 kClassicRowY = 72.0f;
 			const auto slot01Txt = findOptSlot("p_opt_txt01_c", vec2(1163.0f, 183.0f));
 			const auto slot01ArrowL = findOptSlot("p_opt_arrow_l01_c", vec2(1028.0f, 183.0f));
 			const auto slot01ArrowR = findOptSlot("p_opt_arrow_r01_c", vec2(1298.0f, 183.0f));
 
-			// Tap Mode PC toggle row sits cleanly above native PS4 BgmVolume row (y=183, top edge 121), matching the 812px width of gam_opt_base.
-			DrawFtPlateButton(renderer, vec2(960.0f, kTapModeRowY), vec2(1.705f, 0.54f), "", cur == PortableDsc::PauseOptionItem::TapMode, animFrames * 0.1f);
+			// Classic presentation toggle sits above the native PS4 BgmVolume row
+			// (y=183, top edge 121), matching the 812px width of gam_opt_base.
+			DrawFtPlateButton(renderer, vec2(960.0f, kClassicRowY), vec2(1.705f, 0.54f), "", cur == PortableDsc::PauseOptionItem::ClassicControls, animFrames * 0.1f);
 			if (const auto* font = GetFont36(); font != nullptr)
 			{
-				const vec3 lblCol = (cur == PortableDsc::PauseOptionItem::TapMode) ? vec3(0.04f, 0.30f, 0.36f) : vec3(0.18f, 0.22f, 0.28f);
-				renderer.Font().Draw(*font, UiText(menu.settings.language, "tap_mode"),
-					ScaledTextTransform(vec2(635.0f, kTapModeRowY - 15.0f), 0.72f), lblCol);
+				const vec3 lblCol = (cur == PortableDsc::PauseOptionItem::ClassicControls) ? vec3(0.04f, 0.30f, 0.36f) : vec3(0.18f, 0.22f, 0.28f);
+				renderer.Font().Draw(*font, UiText(menu.settings.language, "classic_controls"),
+					ScaledTextTransform(vec2(635.0f, kClassicRowY - 15.0f), 0.72f), lblCol);
 			}
 
 			auto drawGameSprCentered = [&](Spr* spr, vec2 pos, vec2 scale = vec2(1.0f))
@@ -1776,21 +2128,23 @@ namespace Comfy::Studio::Editor
 					drawGameSprCentered(row.boolVal ? sprites.OptTxtOn : sprites.OptTxtOff, txtTf.Position, txtTf.Scale);
 				}
 			}
-			renderer.Draw(Render::RenderCommand2D(vec2(slot01Txt.Position.x - 75.0f, kTapModeRowY - 23.0f), vec2(150.0f, 46.0f), vec4(0.06f, 0.24f, 0.28f, 0.92f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(slot01Txt.Position.x - 100.0f, kClassicRowY - 23.0f), vec2(200.0f, 46.0f), vec4(0.06f, 0.24f, 0.28f, 0.92f)));
 			if (const auto* font = GetFont36(); font != nullptr)
-				renderer.Font().Draw(*font, !menu.settings.tapMode ? "OFF" :
-					menu.settings.classicControls ?
-						(menu.settings.language == PortableDsc::UiLanguage::Russian ? "8 КНОПОК" : "8 BUTTONS") :
-						(menu.settings.language == PortableDsc::UiLanguage::Russian ? "4 ПОЛОСЫ" : "4 LANES"),
-					ScaledTextTransform(vec2(slot01Txt.Position.x - 70.0f, kTapModeRowY - 15.0f), 0.62f),
+			{
+				const char* ctrlStr = !menu.settings.tapMode ? "STANDARD"
+					: (menu.settings.classicControls ? "CLASSIC" : "TAP MODE");
+				const vec2 sz = renderer.Font().Measure(*font, ctrlStr) * 0.60f;
+				renderer.Font().Draw(*font, ctrlStr,
+					ScaledTextTransform(vec2(slot01Txt.Position.x - sz.x * 0.5f, kClassicRowY - 15.0f), 0.60f),
 					vec3(0.9f, 0.95f, 1.0f));
+			}
 
 			constexpr std::array<i32, 8> optionToSlot = { 1, 3, 4, 5, 6, -1, 7, 8 };
 			if (menu.optionCursor >= 0 && menu.optionCursor < static_cast<i32>(optionToSlot.size()))
 			{
 				const i32 slot = optionToSlot[menu.optionCursor];
-				vec2 posL(slot01ArrowL.Position.x, kTapModeRowY);
-				vec2 posR(slot01ArrowR.Position.x, kTapModeRowY);
+				vec2 posL(slot01ArrowL.Position.x, kClassicRowY);
+				vec2 posR(slot01ArrowR.Position.x, kClassicRowY);
 				if (slot > 0)
 				{
 					char bufL[32] = {}, bufR[32] = {};
@@ -1876,9 +2230,28 @@ namespace Comfy::Studio::Editor
 			const f32 winStartFrame = ahvLayer ? ahvLayer->FindMarkerFrame("win_st").value_or(260.0f) : 260.0f;
 			const auto& sc = menu.score;
 
-			// Phase 1: PS4 opening fanfare (eff_clear + eff_clear_ahv, or eff_not_clear until win_st).
+			if (menu.pvId >= 0)
+				SelectFrontendSong(renderer, menu.pvId, menu.artworkRoot);
+
+			// 0. Completely opaque Future Tone Result backdrop (for BOTH Phase 1 CLEAR/NOT CLEAR and Phase 2 breakdown!)
+			renderer.Draw(Render::RenderCommand2D(vec2(-960.0f, -540.0f), vec2(3840.0f, 2160.0f),
+				vec4(0.018f, 0.035f, 0.070f, 1.0f)));
+			if (aetMenu && !aetMenu->GetScenes().empty())
+			{
+				const char* bgSuffix = gameTheme == GameTheme::PS4FutureSound ? "f" : gameTheme == GameTheme::PS4ColorfulTone ? "t" : "ft";
+				if (const auto menuBg = aetMenu->GetScenes().front()->FindLayer(std::string("cmn_bg01_") + bgSuffix + "__f"))
+				{
+					const Transform2D fullCover(vec2(960.0f, 540.0f), vec2(960.0f, 540.0f), 0.0f, vec2(1.45f), 0.92f);
+					DrawNativeGraph(renderer, menuBg, PortableDsc::FrontendAetFrame(*menuBg, menu.animElapsed), fullCover);
+				}
+			}
+
+			// Phase 1: PS4 opening fanfare (eff_clear + eff_clear_ahv, or eff_not_clear until win_st) over Result backdrop.
 			if (animFrames < winStartFrame)
 			{
+				// Very light contrast wash behind CLEAR / NOT CLEAR fanfare banner so it stays bright and clear
+				renderer.Draw(Render::RenderCommand2D(vec2(-960.0f, -540.0f), vec2(3840.0f, 2160.0f),
+					vec4(0.010f, 0.020f, 0.045f, 0.12f)));
 				if (menu.cleared && !menu.failed)
 				{
 					if (const auto clearEff = resLayer("eff_clear"))
@@ -1923,17 +2296,34 @@ namespace Comfy::Studio::Editor
 					DrawNativeGraph(renderer, l, std::fmod(std::max(0.0f, t - inDur), std::max(1.0f, l->EndFrame - l->StartFrame)));
 			};
 
-			if (menu.pvId >= 0)
-				SelectFrontendSong(renderer, menu.pvId, menu.artworkRoot);
+			// 1. Achievement Rate & Result Window Base FIRST (carries rsrt_bg_ft teal backing behind jacket/logo!)
+			{
+				char ahvBuf[16] = {};
+				FormatPercentTwoDecimals(ahvBuf, sizeof(ahvBuf), sc.completionPercent);
+				renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra)
+				{
+					const auto& n = obj.SourceLayer->GetName();
+					if (n != "p_song_energy_num_rt") return false;
+					DrawResultNumStrip(renderer, sprites.ResultAhvNum, ahvBuf, Aet::Util::CombineTransformsCopy(obj.Transform, extra));
+					return true;
+				});
+				drawInLoop("win_base", 65.0f);
+				renderer.Aet().SetObjCallback({});
+			}
 
-			// 1. Background & top/bottom metallic belts
-			if (const auto bg = resLayer("rsrt_bg_ft"))
-				DrawNativeGraph(renderer, bg, std::fmod(t, std::max(1.0f, bg->EndFrame - bg->StartFrame)));
+			// 2. Top & bottom metallic belts + RESULT title + Difficulty badge (extend edges across ultrawide)
+			renderer.Draw(Render::RenderCommand2D(vec2(-960.0f, 0.0f), vec2(962.0f, 118.0f), vec4(0.06f, 0.08f, 0.12f, 0.96f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(1918.0f, 0.0f), vec2(962.0f, 118.0f), vec4(0.06f, 0.08f, 0.12f, 0.96f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(-960.0f, 940.0f), vec2(962.0f, 140.0f), vec4(0.04f, 0.05f, 0.08f, 0.96f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(1918.0f, 940.0f), vec2(962.0f, 140.0f), vec4(0.04f, 0.05f, 0.08f, 0.96f)));
 
 			renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D&)
 			{
 				const auto& n = obj.SourceLayer->GetName();
-				return (n == "p_belt_rank_f_lt" || n == "p_belt_rank_t_lt" || n == "p_belt_vp_rt");
+				return (n == "p_belt_rank_f_lt" || n == "p_belt_rank_t_lt" || n == "p_belt_vp_rt" ||
+					n.find("ps4_result_txt_vp") != std::string::npos ||
+					n.find("ps4_result_txt_fs_rank") != std::string::npos ||
+					n.find("ps4_result_txt_ct_rank") != std::string::npos);
 			});
 			drawInLoop("belt_gam_rslt", 41.0f);
 			renderer.Aet().SetObjCallback({});
@@ -1945,7 +2335,7 @@ namespace Comfy::Studio::Editor
 			};
 			drawInLoop(kLevelPrefix[Clamp<i32>(menu.difficulty, 0, 4)], 11.0f);
 
-			// 2. Jacket & Logo (with SONG_JK / SONG_LOGO override)
+			// 3. Jacket & Logo drawn ON TOP of win_base (never tinted teal or clipped behind the platform!)
 			auto drawArtworkSprite = [&](Render::TexSprView view, const Aet::Util::Obj& obj, const Transform2D& extra)
 			{
 				if (!view) return;
@@ -2012,20 +2402,6 @@ namespace Comfy::Studio::Editor
 				renderer.Aet().SetObjCallback({});
 			}
 
-			// 3. Achievement Rate Box (win_base) - drawn before Clear/Rank headers so it doesn't occlude them
-			{
-				char ahvBuf[16] = {};
-				FormatPercentTwoDecimals(ahvBuf, sizeof(ahvBuf), sc.completionPercent);
-				renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra)
-				{
-					if (obj.SourceLayer->GetName() != "p_song_energy_num_rt") return false;
-					DrawResultNumStrip(renderer, sprites.ResultAhvNum, ahvBuf, Aet::Util::CombineTransformsCopy(obj.Transform, extra));
-					return true;
-				});
-				drawInLoop("win_base", 65.0f);
-				renderer.Aet().SetObjCallback({});
-			}
-
 			// 4. Clear / Not Clear header & Rank banner
 			drawInLoop((menu.cleared && !menu.failed) ? "tit_clear" : "tit_not_clear", 130.0f);
 
@@ -2044,12 +2420,13 @@ namespace Comfy::Studio::Editor
 			}
 			drawInLoop(valueCompName, 130.0f);
 
-			// 5. Breakdown table (win or win_slide + win_score)
+			// 5. Breakdown table (win or win_slide; exact row mapping & consistent percentage rounding)
 			{
 				const bool useSlideWin = (sc.slideBonusTotal > 0 || sc.lifeBonusTotal > 0);
 				const std::string prefix = useSlideWin ? "win_slide" : "win";
-				const i32 totalJudged = std::max(1, sc.coolCount + sc.fineCount + sc.safeCount + sc.sadCount + sc.worstCount);
-				const std::array<i32, 5> judgeCounts = { sc.coolCount, sc.fineCount, sc.safeCount, sc.sadCount, sc.worstCount };
+				const i32 worstTotal = sc.worstCount + sc.wrongCount;
+				const i32 totalJudged = std::max(1, sc.coolCount + sc.fineCount + sc.safeCount + sc.sadCount + worstTotal);
+				const std::array<i32, 5> judgeCounts = { sc.coolCount, sc.fineCount, sc.safeCount, sc.sadCount, worstTotal };
 				const f32 countT = Clamp((t - 65.0f) / 45.0f, 0.0f, 1.0f);
 				const bool inLoopStage = (t >= 195.0f);
 				const std::shared_ptr<Aet::Layer> winLayer =
@@ -2062,6 +2439,8 @@ namespace Comfy::Studio::Editor
 				renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra)
 				{
 					const auto& n = obj.SourceLayer->GetName();
+					if (n.find("txt_set_new") != std::string::npos || n.find("txt_new_record") != std::string::npos)
+						return true;
 					auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
 					int idx = -1;
 					char buf[32] = {};
@@ -2076,7 +2455,12 @@ namespace Comfy::Studio::Editor
 						}
 						if (idx >= 6 && idx <= 9)
 						{
-							const i32 raw = (idx == 6) ? sc.maxCombo : (idx == 7) ? sc.holdBonusTotal : (idx == 8) ? sc.slideBonusTotal : sc.lifeBonusTotal;
+							// Exact row order in win_slide / win:
+							// 6 = COMBO, 7 = CHALLENGE TIME / LIFE BONUS, 8 = HOLD BONUS, 9 = SLIDE BONUS
+							const i32 raw = (idx == 6) ? sc.maxCombo
+								: (idx == 7) ? sc.lifeBonusTotal
+								: (idx == 8) ? sc.holdBonusTotal
+								: sc.slideBonusTotal;
 							const i32 v = static_cast<i32>(std::round(raw * countT));
 							std::snprintf(buf, sizeof(buf), "%d", v);
 							DrawResultNumStrip(renderer, sprites.ResultScoNum34, buf, tf);
@@ -2086,16 +2470,16 @@ namespace Comfy::Studio::Editor
 					else if (std::sscanf(n.c_str(), "p_count_per_%d_rt", &idx) == 1 && idx >= 1 && idx <= 5)
 					{
 						const f64 p = (100.0 * judgeCounts[idx - 1] / totalJudged) * countT;
-						const i32 whole = Clamp<i32>(static_cast<i32>(std::floor(p + 1e-4)), 0, 100);
-						std::snprintf(buf, sizeof(buf), "%d", whole);
+						const i32 hundredths = Clamp<i32>(static_cast<i32>(std::round(p * 100.0)), 0, 10000);
+						std::snprintf(buf, sizeof(buf), "%d", hundredths / 100);
 						DrawResultNumStrip(renderer, sprites.ResultFsNum, buf, tf);
 						return true;
 					}
 					else if (std::sscanf(n.c_str(), "p_count_per_f_%d_rt", &idx) == 1 && idx >= 1 && idx <= 5)
 					{
 						const f64 p = (100.0 * judgeCounts[idx - 1] / totalJudged) * countT;
-						const i32 frac = Clamp<i32>(static_cast<i32>(std::round(p * 100.0)) % 100, 0, 99);
-						std::snprintf(buf, sizeof(buf), "%02d", frac);
+						const i32 hundredths = Clamp<i32>(static_cast<i32>(std::round(p * 100.0)), 0, 10000);
+						std::snprintf(buf, sizeof(buf), "%02d", hundredths % 100);
 						DrawResultNumStrip(renderer, sprites.ResultFsNum, buf, tf);
 						return true;
 					}
@@ -2110,22 +2494,6 @@ namespace Comfy::Studio::Editor
 				});
 				if (winLayer)
 					DrawNativeGraph(renderer, winLayer, winFrame);
-				renderer.Aet().SetObjCallback({});
-
-				renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D&)
-				{
-					return obj.SourceLayer->GetName().find("txt_new_record") != std::string::npos;
-				});
-				if (t >= 65.0f && !inLoopStage)
-				{
-					if (const auto sLayer = resLayer("win_score_count"))
-						DrawNativeGraph(renderer, sLayer, t - 65.0f);
-				}
-				else if (inLoopStage)
-				{
-					if (const auto sLayer = resLayer("win_score_loop"))
-						DrawNativeGraph(renderer, sLayer, std::fmod(t - 195.0f, std::max(1.0f, sLayer->EndFrame - sLayer->StartFrame)));
-				}
 				renderer.Aet().SetObjCallback({});
 			}
 
@@ -2189,8 +2557,81 @@ namespace Comfy::Studio::Editor
 					tf.Scale, view.Spr->PixelRegion, AetBlendMode::Normal, tf.Opacity));
 		}
 
+		void EnsureCustomUiIcons(Render::Renderer2D& renderer) const
+		{
+			if (customIconsLoaded) return;
+			customIconsLoaded = true;
+			auto loadOne = [&](const char* path, std::unique_ptr<Graphics::Tex>& dst) {
+				std::vector<u8> bytes;
+				if (IO::File::ReadAllBytes(path, bytes) && !bytes.empty())
+					PortableDsc::LoadPngTextureFromMemory(renderer, path, bytes.data(), bytes.size(), dst);
+			};
+			loadOne("dev_rom/2d/ui_back.png", customBackTex);
+			loadOne("dev_rom/2d/ui_pause.png", customPauseTex);
+			loadOne("dev_rom/2d/ui_mod_closed.png", modClosedTex);
+			loadOne("dev_rom/2d/ui_mod_opened_panel.png", modOpenedPanelTex);
+			loadOne("dev_rom/2d/ui_mod_btn_autoplay_on.png", modAutoOnTex);
+			loadOne("dev_rom/2d/ui_mod_btn_autoplay_off.png", modAutoOffTex);
+			loadOne("dev_rom/2d/ui_mod_btn_nofail_on.png", modNoFailOnTex);
+			loadOne("dev_rom/2d/ui_mod_btn_nofail_off.png", modNoFailOffTex);
+			loadOne("dev_rom/2d/ui_diff_default.png", diffDefaultTex);
+			loadOne("dev_rom/2d/ui_diff_extra.png", diffExtraTex);
+			loadOne("dev_rom/2d/ui_cover_plate.png", coverPlateTex);
+			loadOne("dev_rom/2d/ui_credits.png", creditsTex);
+			if (!rodinFont.IsLoaded())
+				rodinFont.Load("dev_rom/2d/rodin_wanpaku.otf");
+
+			// Procedural minimalist anti-aliased dark circular pad texture for Classic Mode
+			constexpr i32 kSz = 128;
+			auto circleTex = std::make_unique<Graphics::Tex>();
+			circleTex->Name = "classic_pad_circle";
+			Graphics::TexMipMap mip {};
+			mip.Size = ivec2(kSz, kSz);
+			mip.Format = Graphics::TextureFormat::RGBA8;
+			mip.DataSize = static_cast<u32>(kSz * kSz * 4);
+			mip.Data = std::make_unique<u8[]>(mip.DataSize);
+			const f32 half = (kSz - 1) * 0.5f;
+			for (i32 y = 0; y < kSz; ++y)
+			{
+				for (i32 x = 0; x < kSz; ++x)
+				{
+					const f32 dx = (x - half) / half;
+					const f32 dy = (y - half) / half;
+					const f32 r = std::sqrt(dx * dx + dy * dy);
+					f32 alpha = 0.0f;
+					u8 cr = 12, cg = 14, cb = 20;
+					if (r < 0.98f)
+					{
+						const f32 edgeAA = Clamp((0.98f - r) / 0.035f, 0.0f, 1.0f);
+						if (r > 0.91f)
+						{
+							// Subtle clean thin rim
+							const f32 rimT = Clamp((r - 0.91f) / 0.04f, 0.0f, 1.0f);
+							cr = static_cast<u8>(12 + rimT * 198);
+							cg = static_cast<u8>(14 + rimT * 204);
+							cb = static_cast<u8>(20 + rimT * 212);
+							alpha = (0.72f + 0.16f * rimT) * edgeAA;
+						}
+						else
+						{
+							alpha = 0.78f * edgeAA;
+						}
+					}
+					const size_t idx = static_cast<size_t>((y * kSz + x) * 4);
+					mip.Data[idx + 0] = cr;
+					mip.Data[idx + 1] = cg;
+					mip.Data[idx + 2] = cb;
+					mip.Data[idx + 3] = static_cast<u8>(Clamp(alpha, 0.0f, 1.0f) * 255.0f);
+				}
+			}
+			circleTex->MipMapsArray.emplace_back().push_back(std::move(mip));
+			renderer.UploadToGPUFreeCPUMemory(*circleTex);
+			classicPadCircleTex = std::move(circleTex);
+		}
+
 		void EnsureFrontendExtras(Render::Renderer2D& renderer) const
 		{
+			EnsureCustomUiIcons(renderer);
 			if (frontendExtrasLoaded) return;
 			frontendExtrasLoaded = true;
 			frontendModule = IO::File::Load<SprSet>("dev_rom/2d/spr_sel_md000cmn.farc<spr_sel_md000cmn.bin>");
@@ -2337,9 +2778,19 @@ namespace Comfy::Studio::Editor
 			using Kind = PortableDsc::FrontendHitKind;
 			PortableDsc::FrontendHit result;
 			float closest = std::numeric_limits<float>::max();
-			auto consider = [&](const Aet::Util::Obj& obj, Kind kind, int index) {
+
+			// Integrated hexagon Back icon in bottom-left corner of adapted viewport (large & easy to tap/click).
+			if (data.showMobileNav && data.mode != PortableDsc::FrontendMode::Title && data.mode != PortableDsc::FrontendMode::Loading)
+			{
+				const f32 bx = data.viewportLeft + 18.0f;
+				const f32 by = data.viewportBottom - 108.0f;
+				if (point.x >= bx - 10.0f && point.x <= bx + 106.0f && point.y >= by - 10.0f && point.y <= by + 108.0f)
+					return { Kind::Back, 0, 1 };
+			}
+
+			auto consider = [&](const Aet::Util::Obj& obj, Kind kind, int index, vec2 offset = vec2(0.0f), int dir = 1) {
 				if (!obj.Video || !obj.IsVisible || obj.Transform.Opacity <= 0.01f) return;
-				auto local = point - obj.Transform.Position;
+				auto local = point - offset - obj.Transform.Position;
 				const float angle = glm::radians(-obj.Transform.Rotation);
 				local = vec2(local.x * std::cos(angle) - local.y * std::sin(angle),
 					local.x * std::sin(angle) + local.y * std::cos(angle));
@@ -2348,7 +2799,7 @@ namespace Comfy::Studio::Editor
 				const auto size = vec2(obj.Video->Size);
 				if (local.x < 0 || local.y < 0 || local.x > size.x || local.y > size.y) return;
 				const float distance = glm::length(local - size * 0.5f);
-				if (distance < closest) { closest = distance; result = { kind, index }; }
+				if (distance < closest) { closest = distance; result = { kind, index, dir }; }
 			};
 			auto visit = [&](const std::shared_ptr<Aet::Layer>& l, auto inspect) {
 				if (!l) return;
@@ -2356,12 +2807,35 @@ namespace Comfy::Studio::Editor
 				Aet::Util::GetAddObjectsAt(cache, *l, PortableDsc::FrontendAetFrame(*l, data.animElapsed));
 				for (const auto& obj : cache) inspect(obj);
 			};
+
 			if (data.mode == PortableDsc::FrontendMode::Options && frontendFtOptionAet) {
 				const char* rows[] = { "sound", "img", "exp", "timing_easy", "timing", "auto_save", "save" };
+				// Left arrow zone (<) => -1, Right arrow zone (>) => +1, Label/center => 0 (select only)
+				const int dir = (point.x >= 500.0f && point.x < 650.0f) ? -1
+					: (point.x >= 755.0f && point.x <= 935.0f) ? 1 : 0;
 				for (int i = 0; i < 7; ++i)
 					visit(frontendFtOptionAet->GetScenes().front()->FindLayer(std::string("main_base_") + rows[i]), [&](const auto& obj) {
-						if (obj.SourceLayer->GetName().find("ps4_option_main_base") == 0) consider(obj, Kind::Option, i);
+						if (obj.SourceLayer->GetName().find("ps4_option_main_base") == 0) consider(obj, Kind::Option, i, vec2(0.0f), dir);
 					});
+			} else if (data.mode == PortableDsc::FrontendMode::Customization && frontendFtOptionAet) {
+				const char* rows[] = { "sound", "img", "exp", "timing_easy", "timing", "save" };
+				const int dir = (point.x >= 500.0f && point.x < 650.0f) ? -1
+					: (point.x >= 755.0f && point.x <= 935.0f) ? 1 : 0;
+				for (int i = 0; i < 6; ++i)
+					visit(frontendFtOptionAet->GetScenes().front()->FindLayer(std::string("main_base_") + rows[i]), [&](const auto& obj) {
+						if (obj.SourceLayer->GetName().find("ps4_option_main_base") == 0) consider(obj, Kind::CustomOption, i, vec2(0.0f), dir);
+					});
+				// Right-column Controller Trigger Mapping rows (6=L1, 7=R1, 8=L2, 9=R2)
+				if (point.x >= 1060.0f && point.x <= 1810.0f) {
+					for (int k = 0; k < 4; ++k) {
+						const f32 ry = 566.0f + k * 90.0f;
+						if (point.y >= ry && point.y <= ry + 74.0f) {
+							const int tdir = (point.x >= 1405.0f && point.x < 1510.0f) ? -1
+								: (point.x >= 1700.0f && point.x <= 1810.0f) ? 1 : 0;
+							return { Kind::CustomOption, 6 + k, tdir };
+						}
+					}
+				}
 			} else if (data.mode == PortableDsc::FrontendMode::MainMenu && aetMenu) {
 				if (const auto l = layers.MenuListIn) {
 					Aet::Util::ObjCache cache;
@@ -2370,21 +2844,81 @@ namespace Comfy::Studio::Editor
 					Aet::Util::GetAddObjectsAt(cache, *l, f);
 					for (const auto& obj : cache) {
 						int i = -1;
+						// All 6 Future Tone tabs (0 = Rhythm Game, 5 = Settings active; 1..4 stubs)
 						if (std::sscanf(obj.SourceLayer->GetName().c_str(), "p_menu_list%d_c", &i) == 1 && i >= 1 && i <= 6)
 							consider(obj, Kind::Menu, i - 1);
 					}
 				}
 			} else if (data.mode == PortableDsc::FrontendMode::SongSelect) {
-				// Explicit start plate; list rows select a song but never launch it.
-				if (!data.alternateSongLabel.empty() && point.x >= 1370.0f && point.x <= 1780.0f &&
-					point.y >= 752.0f && point.y <= 848.0f)
-					return { Kind::AlternateSong, 0 };
-				if (!data.songs.empty() && point.x >= 940.0f && point.x <= 1310.0f &&
-					point.y >= 817.0f && point.y <= 923.0f)
-					return { Kind::Start, 0 };
-				if (aetMenu && !aetMenu->GetScenes().empty())
-					visit(aetMenu->GetScenes().front()->FindLayer("sort_set_name"), [&](const auto& obj) {
-						if (obj.SourceLayer->GetName().find("sort_name") != std::string::npos)
+				if (data.showAlphabetTabs && data.sortMode == 0 && aetMenu && !aetMenu->GetScenes().empty()) {
+					for (int i = 0; i < 12; ++i) {
+						const auto& tabLayer = layers.SortNames[i];
+						if (!tabLayer) continue;
+						const int group = (i < 10) ? (i + 1) : (i == 10 ? 0 : 11);
+						Aet::Util::ObjCache cache;
+						Aet::Util::GetAddObjectsAt(cache, *tabLayer, 95.0f);
+						for (const auto& obj : cache)
+							consider(obj, Kind::Category, group);
+					}
+				}
+				// When Modifiers drawer is open, capture clicks cleanly on Autoplay / No fail / Close
+				if (data.modifiersOpen) {
+					constexpr f32 sc = 0.68f;
+					const vec2 panelTL(960.0f - 1641.0f * sc * 0.5f, 540.0f - 786.0f * sc * 0.5f);
+					if (point.x >= panelTL.x + 580.0f * sc && point.x <= panelTL.x + 1450.0f * sc &&
+						point.y >= panelTL.y + 240.0f * sc && point.y <= panelTL.y + 455.0f * sc)
+						return { Kind::ModifierAutoplay, 0, 1 };
+					if (point.x >= panelTL.x + 580.0f * sc && point.x <= panelTL.x + 1450.0f * sc &&
+						point.y >= panelTL.y + 462.0f * sc && point.y <= panelTL.y + 675.0f * sc)
+						return { Kind::ModifierNoFail, 0, 1 };
+					// Header tab ("Modifires") or outside modal closes it cleanly
+					const bool onHeaderTab = (point.x >= panelTL.x + 880.0f * sc && point.x <= panelTL.x + 1641.0f * sc &&
+						point.y >= panelTL.y && point.y <= panelTL.y + 185.0f * sc);
+					const bool insideBody = (point.x >= panelTL.x && point.x <= panelTL.x + 1641.0f * sc &&
+						point.y >= panelTL.y + 150.0f * sc && point.y <= panelTL.y + 786.0f * sc);
+					if (onHeaderTab || !insideBody)
+						return { Kind::ModifiersToggle, 0, 1 };
+					return { Kind::None, -1, 0 };
+				}
+				// Closed Modifiers plate (replaces Miku plate)
+				if (point.x >= 1215.0f && point.x <= 1545.0f && point.y >= 790.0f && point.y <= 965.0f)
+					return { Kind::ModifiersToggle, 0, 1 };
+				// Default / Extra difficulty switcher pill right under the difficulty bar (diff.psd)
+				if (point.x >= 1269.0f && point.x <= 1621.0f && point.y >= 156.0f && point.y <= 252.0f) {
+					const int curDiff = InBounds(data.songCursor, data.songs) ? data.songs[data.songCursor].difficulty : Clamp(data.selectedDifficulty, 0, 4);
+					if (point.x >= 1458.0f) {
+						if (curDiff != 4) return { Kind::Difficulty, 4 };
+						return { Kind::None, -1, 0 };
+					} else {
+						if (curDiff == 4) return { Kind::Difficulty, 3 };
+						return { Kind::None, -1, 0 };
+					}
+				}
+				// Clean non-overlapping Favorite toggle on top-right corner of selected jacket
+				if (!data.songs.empty() && point.x >= 1766.0f && point.x <= 1848.0f &&
+					point.y >= 224.0f && point.y <= 306.0f)
+					return { Kind::Favorite, 0 };
+				// Baked Cover / Alternate Vocal Switch plate (MAIN_MENU_PLATE_SEL01_FT.psd, 598x196 @ 0.78x -> 895,326)
+				if (!data.alternateSongLabel.empty()) {
+					if (point.x >= 1186.0f && point.x <= 1265.0f && point.y >= 404.0f && point.y <= 479.0f)
+						return { Kind::AlternateSong, 0, -1 };
+					if (point.x >= 1265.0f && point.x <= 1348.0f && point.y >= 404.0f && point.y <= 479.0f)
+						return { Kind::AlternateSong, 0, 1 };
+					if (point.x >= 895.0f && point.x <= 1361.0f && point.y >= 326.0f && point.y <= 448.0f)
+						return { Kind::AlternateSong, 0, 1 };
+				}
+				// Larger Start Rhythm Game button
+				if (!data.songs.empty() && point.x >= 875.0f && point.x <= 1245.0f &&
+					point.y >= 816.0f && point.y <= 940.0f)
+					return { Kind::Start, 0, 1 };
+				if (layers.SortBase)
+					visit(layers.SortBase, [&](const auto& obj) {
+						if (obj.SourceLayer->GetName().find("belt_sort_base") != std::string::npos)
+							consider(obj, Kind::Sort, 0);
+					});
+				if (layers.SortSetName)
+					visit(layers.SortSetName, [&](const auto& obj) {
+						if (obj.SourceLayer->GetName().find("sort_") != std::string::npos)
 							consider(obj, Kind::Sort, 0);
 					});
 				visit(layers.SongListLoop, [&](const auto& obj) {
@@ -2396,9 +2930,14 @@ namespace Comfy::Studio::Editor
 					}
 				});
 				const int selected = InBounds(data.songCursor, data.songs) ? data.songs[data.songCursor].difficulty : Clamp(data.selectedDifficulty, 0, 4);
-				for (int d = 0; d < 5; ++d) {
-					if ((d == 4 && selected != 4) || (d == 3 && selected == 4)) continue;
-					visit(layers.LevelTabs[d], [&](const auto& obj) { consider(obj, Kind::Difficulty, d); });
+				if (selected == 4) {
+					visit(layers.LevelTabs[4], [&](const auto& obj) { consider(obj, Kind::Difficulty, 4); });
+					// Clicking left half of EXTRA belt steps back to EXTREME
+					if (point.x >= 960.0f && point.x <= 1620.0f && point.y >= 82.0f && point.y <= 200.0f)
+						return { Kind::Difficulty, 3 };
+				} else {
+					for (int d = 0; d < 4; ++d)
+						visit(layers.LevelTabs[d], [&](const auto& obj) { consider(obj, Kind::Difficulty, d); });
 				}
 			}
 			return result;
@@ -2417,6 +2956,61 @@ namespace Comfy::Studio::Editor
 			auto draw = [&](const std::shared_ptr<Aet::Layer>& l, bool selection = false) {
 				if (l) DrawNativeGraph(renderer, l, PortableDsc::FrontendAetFrame(*l,
 					data.exiting ? data.exitElapsed : selection ? data.selectionElapsed : data.animElapsed, data.exiting));
+			};
+			// Full-bleed viewport scale so Future Tone backgrounds cover ultrawide & 4:3 screens without black bars.
+			const f32 vpW = std::max(1920.0f, data.viewportRight - data.viewportLeft);
+			const f32 vpH = std::max(1080.0f, data.viewportBottom - data.viewportTop);
+			const f32 bgScale = std::max(vpW / 1920.0f, vpH / 1080.0f) * ((vpW > 1920.5f || vpH > 1080.5f) ? 1.015f : 1.0f);
+			const Transform2D bgCoverTf(vec2(960.0f, 540.0f),
+				vec2((data.viewportLeft + data.viewportRight) * 0.5f, (data.viewportTop + data.viewportBottom) * 0.5f),
+				0.0f, vec2(bgScale), 1.0f);
+
+			// Top 54px Future Tone header side extensions + clean empty semi-transparent black bottom bar across ALL menus.
+			const Transform2D headerShift(vec2(0.0f, data.viewportTop));
+			auto drawHeaderAndEmptyFooter = [&]()
+			{
+				constexpr f32 barH = 54.0f;
+				const auto hdrTile = FrontendSprite(sprMenu.get(), "PS4_MENU_HEADER_C");
+				const vec4 fallbackHdr(0.105f, 0.105f, 0.115f, 0.96f);
+				auto drawHdrSlice = [&](f32 x, f32 w) {
+					if (hdrTile) {
+						const vec2 sz = hdrTile.Spr->GetSize();
+						renderer.Draw(Render::RenderCommand2D(hdrTile.Tex, vec2(0.0f), vec2(x, data.viewportTop), 0.0f,
+							vec2(w / std::max(1.0f, sz.x), barH / std::max(1.0f, sz.y)), hdrTile.Spr->PixelRegion, Graphics::AetBlendMode::Normal, 1.0f));
+					} else {
+						renderer.Draw(Render::RenderCommand2D(vec2(x, data.viewportTop), vec2(w, barH), fallbackHdr));
+					}
+				};
+				if (data.viewportLeft < -0.5f)
+					drawHdrSlice(data.viewportLeft, -data.viewportLeft + 2.0f);
+				if (data.viewportRight > 1920.5f)
+					drawHdrSlice(1918.0f, data.viewportRight - 1920.0f + 2.0f);
+				// Clean empty semi-transparent black footer bar spanning the full adapted screen width
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(data.viewportLeft, data.viewportBottom - barH),
+					vec2(data.viewportRight - data.viewportLeft, barH),
+					vec4(0.0f, 0.0f, 0.0f, 0.62f)));
+			};
+
+			auto drawMobileBackButton = [&]()
+			{
+				if (!data.showMobileNav) return;
+				const f32 bx = data.viewportLeft + 18.0f;
+				const f32 by = data.viewportBottom - 108.0f;
+				const f32 bw = 96.0f;
+				const f32 bh = 100.0f;
+				if (customBackTex && !customBackTex->MipMapsArray.empty() && !customBackTex->MipMapsArray.front().empty())
+				{
+					const vec2 native = vec2(customBackTex->MipMapsArray.front().front().Size);
+					renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(customBackTex.get()), vec2(0.0f),
+						vec2(bx, by), 0.0f, vec2(bw / std::max(1.0f, native.x), bh / std::max(1.0f, native.y)),
+						vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, 0.96f));
+				}
+				else if (font)
+				{
+					renderer.Draw(Render::RenderCommand2D(vec2(bx, by + 24.0f), vec2(140.0f, 52.0f), vec4(0.06f, 0.14f, 0.24f, 0.90f)));
+					renderer.Font().DrawBorder(*font, "< BACK", ScaledTextTransform(vec2(bx + 16.0f, by + 34.0f), 0.68f), vec3(0.95f, 0.98f, 1.0f));
+				}
 			};
 			auto textAt = [&](const std::string& text, Transform2D tf, vec2 box, bool centered) {
 				if (!font || text.empty()) return;
@@ -2439,9 +3033,12 @@ namespace Comfy::Studio::Editor
 				tf.Scale *= native / glm::max(actual, vec2(1));
 				DrawFrontendSprite(renderer, view, tf);
 			};
+
+			// ---- 1. FUTURE TONE LOADING SCREEN (aet_ps4_cmn.bin) ----
 			if (data.mode == PortableDsc::FrontendMode::Loading) {
 				if (aetCmn && !aetCmn->GetScenes().empty()) {
-					draw(layer(aetCmn.get(), std::string("bg_") + suffix));
+					if (const auto bg = layer(aetCmn.get(), std::string("bg_") + suffix))
+						DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
 					draw(layer(aetCmn.get(), "rights_bg01"));
 					draw(layer(aetCmn.get(), "rights_bg02"));
 					SelectFrontendSong(renderer, data.loadingPvId, data.loadingArtworkRoot);
@@ -2477,29 +3074,63 @@ namespace Comfy::Studio::Editor
 				}
 				return;
 			}
+
+			// ---- 2. FUTURE TONE TITLE SCREEN (aet_ps4_adv.bin) ----
 			if (data.mode == PortableDsc::FrontendMode::Title) {
-				draw(layer(aetAdv.get(), std::string("adv_bg_") + suffix + "__f"));
+				if (const auto bg = layer(aetAdv.get(), std::string("adv_bg_") + suffix + "__f"))
+					DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
 				draw(layer(aetAdv.get(), std::string("adv_txt_press_") + suffix));
 				return;
 			}
+
+			// ---- 3. FUTURE TONE OPTIONS & CUSTOMIZATION SCREENS (aet_ps4_option.bin) ----
 			if (data.mode == PortableDsc::FrontendMode::Options) {
-				DrawNativeOptions(renderer, data, suffix, textAt);
+				DrawNativeOptions(renderer, data, suffix, textAt, bgCoverTf);
+				drawMobileBackButton();
 				return;
 			}
-			if (!aetMenu || !sprMenu) return; // Never mix in a different game's UI.
+			if (data.mode == PortableDsc::FrontendMode::Customization) {
+				DrawNativeCustomization(renderer, data, suffix, textAt, bgCoverTf);
+				drawMobileBackButton();
+				return;
+			}
+
+			if (!aetMenu || !sprMenu) { drawMobileBackButton(); return; }
+
+			// ---- 4. FUTURE TONE MAIN MENU (aet_ps4_menu.bin) - All 6 tabs (Rhythm Game & Settings active, 1..4 stubs) ----
 			if (data.mode == PortableDsc::FrontendMode::MainMenu) {
 				const int selected = Clamp(data.mainMenuCursor, 0, 5);
-				draw(PickTheme(layers.MenuBgFT, layers.MenuBgF, layers.MenuBgT));
-				draw(PickTheme(layers.MenuDecoFT, layers.MenuDecoF, layers.MenuDecoT));
-				draw(layers.MenuChara[selected], true);
+				if (const auto bg = PickTheme(layers.MenuBgFT, layers.MenuBgF, layers.MenuBgT))
+					DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
+				if (const auto deco = PickTheme(layers.MenuDecoFT, layers.MenuDecoF, layers.MenuDecoT))
+					DrawNativeGraph(renderer, deco, PortableDsc::FrontendAetFrame(*deco, data.animElapsed), bgCoverTf);
+
+				// Character sprite: slide in smoothly from st_in..ed_in and hold steadily at ed_in.
+				// Scale proportionally to screen height and anchor to bottom-right so characters NEVER clip on 4:3 or ultrawide!
+				if (const auto& chara = layers.MenuChara[selected]) {
+					const frame_t stIn = chara->FindMarkerFrame("st_in").value_or(0.0f);
+					const frame_t edIn = chara->FindMarkerFrame("ed_in").value_or(20.0f);
+					const frame_t stOut = chara->FindMarkerFrame("st_out").value_or(51.0f);
+					const frame_t edOut = chara->FindMarkerFrame("ed_out").value_or(60.0f);
+					const frame_t charaFrame = data.exiting
+						? std::min<frame_t>(edOut, stOut + static_cast<frame_t>(data.exitElapsed * 60.0))
+						: std::min<frame_t>(edIn, stIn + static_cast<frame_t>(data.selectionElapsed * 60.0));
+					const f32 charaScale = std::max(1.0f, vpH / 1080.0f);
+					const Transform2D charaTf(vec2(1920.0f, 1080.0f),
+						vec2(data.viewportRight, data.viewportBottom), 0.0f, vec2(charaScale), 1.0f);
+					DrawNativeGraph(renderer, chara, charaFrame, charaTf);
+				}
+
 				renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
 					int index = -1;
 					if (std::sscanf(obj.SourceLayer->GetName().c_str(), "p_menu_list%d_c", &index) != 1) return false;
 					if (index < 1 || index > 6) return true;
 					auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
-					tf.Origin = vec2(0); // inserted layer already has its native origin
-					const auto plate = index - 1 == selected ? PickTheme(layers.MenuPlateSelFT[index - 1],
-						layers.MenuPlateSelF[index - 1], layers.MenuPlateSelT[index - 1]) : layers.MenuPlate[index - 1];
+					tf.Origin = vec2(0);
+					const int tabIdx = index - 1;
+					const auto plate = tabIdx == selected
+						? PickTheme(layers.MenuPlateSelFT[tabIdx], layers.MenuPlateSelF[tabIdx], layers.MenuPlateSelT[tabIdx])
+						: layers.MenuPlate[tabIdx];
 					if (plate) DrawNativeGraph(renderer, plate, PortableDsc::FrontendAetFrame(*plate, data.selectionElapsed), tf);
 					return true;
 				});
@@ -2512,16 +3143,34 @@ namespace Comfy::Studio::Editor
 				}
 				renderer.Aet().SetObjCallback({});
 				draw(layers.MenuTxt[selected], true);
-				draw(PickTheme(layers.MenuHeaderFT, layers.MenuHeaderF, layers.MenuHeaderT));
-				draw(layers.MenuFooter);
+				drawHeaderAndEmptyFooter();
+				if (const auto hdr = PickTheme(layers.MenuHeaderFT, layers.MenuHeaderF, layers.MenuHeaderT))
+					DrawNativeGraph(renderer, hdr, PortableDsc::FrontendAetFrame(*hdr, data.animElapsed), headerShift);
+				// Authentic Future Tone Main Menu BGM name plate (compact 1.0x right above footer, matching Future Tone layout)
+				{
+					auto bgmPlate = FrontendSprite(sprMenu.get(), "PS4_MENU_BGM_C_LIGHT_FIRST");
+					if (!bgmPlate) bgmPlate = FrontendSprite(sprMenu.get(), "PS4_MENU_BGM_C_LIGHT_FT");
+					if (bgmPlate)
+					{
+						const vec2 sz = bgmPlate.Spr->GetSize();
+						const f32 sc = 1.0f;
+						const vec2 pos(data.viewportLeft + 132.0f + sz.x * sc * 0.5f,
+							data.viewportBottom - 54.0f - sz.y * sc * 0.5f - 6.0f);
+						Transform2D plateTf(sz * 0.5f, pos, 0.0f, vec2(sc), 0.96f);
+						DrawFrontendSprite(renderer, bgmPlate, plateTf);
+					}
+				}
+				drawMobileBackButton();
 				return;
 			}
 
+			// ---- 5. FUTURE TONE SONG SELECTOR (aet_ps4_menu.bin + native hexagon sort strip) ----
 			const PortableDsc::SongSelectorEntry* selected = InBounds(data.songCursor, data.songs) ? &data.songs[data.songCursor] : nullptr;
 			SelectFrontendSong(renderer, selected ? selected->pvId : -1, selected ? selected->artworkRoot : std::string());
 			const int difficulty = selected ? Clamp(selected->difficulty, 0, 4) : Clamp(data.selectedDifficulty, 0, 4);
-			draw(layer(aetMenu.get(), std::string("cmn_bg01_") + suffix + "__f"));
-			// Native BG/jacket/logo transform curves and their complete hierarchy.
+			if (const auto bg = layer(aetMenu.get(), std::string("cmn_bg01_") + suffix + "__f"))
+				DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
+
 			renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
 				const auto& name = obj.SourceLayer->GetName();
 				const char* prefix = name.find("song_bg_dummy") != name.npos ? "SONG_BG"
@@ -2533,21 +3182,33 @@ namespace Comfy::Studio::Editor
 				spriteAt(FrontendSprite(frontendSong.get(), sprite), obj, extra);
 				return true;
 			});
-			if (frontendSong) for (const char* name : { "song_bg", "song_jk", "song_logo" }) draw(layer(aetMenu.get(), name), true);
-			renderer.Aet().SetObjCallback({});
-			draw(layers.SongBelt);
-			draw(layers.SortBase);
-			if (data.sortMode != 0)
-			{
-				renderer.Aet().SetObjMaskCallback([&](const Aet::Util::Obj&, const Aet::Util::Obj& obj, const Transform2D& extra) {
-					if (obj.SourceLayer->GetName().find("sort_name") == std::string::npos) return false;
-					textAt(data.sortMode == 1 ? "LEVEL" : "PV ID",
-						Aet::Util::CombineTransformsCopy(obj.Transform, extra), vec2(obj.Video->Size), true);
-					return true;
-				});
+			if (frontendSong) {
+				if (const auto sbg = layer(aetMenu.get(), "song_bg"))
+					DrawNativeGraph(renderer, sbg, PortableDsc::FrontendAetFrame(*sbg, data.selectionElapsed), bgCoverTf);
+				draw(layer(aetMenu.get(), "song_jk"), true);
+				draw(layer(aetMenu.get(), "song_logo"), true);
 			}
-			draw(layer(aetMenu.get(), "sort_set_name"));
-			if (data.sortMode != 0) renderer.Aet().SetObjMaskCallback({});
+			renderer.Aet().SetObjCallback({});
+
+			// Seamless right-edge extension for the top-right Future Tone difficulty belt on ultrawide displays
+			const bool isExtraExtreme = (difficulty == 4);
+			if (data.viewportRight > 1920.5f)
+			{
+				const f32 extraR = data.viewportRight - 1920.0f;
+				const vec4 beltFill = isExtraExtreme ? vec4(0.16f, 0.14f, 0.28f, 0.96f) : vec4(0.95f, 0.96f, 0.98f, 0.90f);
+				const vec4 beltEdge = isExtraExtreme ? vec4(0.86f, 0.88f, 0.96f, 0.95f) : vec4(0.24f, 0.28f, 0.36f, 0.90f);
+				renderer.Draw(Render::RenderCommand2D(vec2(1916.0f, 82.0f), vec2(extraR + 6.0f, 118.0f), beltFill));
+				renderer.Draw(Render::RenderCommand2D(vec2(1916.0f, 82.0f), vec2(extraR + 6.0f, 5.0f), beltEdge));
+				renderer.Draw(Render::RenderCommand2D(vec2(1916.0f, 195.0f), vec2(extraR + 6.0f, 5.0f), beltEdge));
+			}
+			draw((isExtraExtreme && layers.SongBeltExtra) ? layers.SongBeltExtra : layers.SongBelt);
+			draw(layers.SortBase);
+			{
+				const auto& sortSetLayer = (data.sortMode == 1 && layers.SortSetLevel) ? layers.SortSetLevel
+					: (data.sortMode == 2 && layers.SortSetClear) ? layers.SortSetClear
+					: layers.SortSetName;
+				draw(sortSetLayer, true);
+			}
 
 			auto ratingLayer = [&](float rating) {
 				if (rating < 1 || rating > 10) return layer(aetMenu.get(), "level_star_none");
@@ -2566,7 +3227,9 @@ namespace Comfy::Studio::Editor
 				return true;
 			});
 			for (tab = 0; tab < 5; ++tab) {
-				if ((tab == 4 && difficulty != 4) || (tab == 3 && difficulty == 4)) continue;
+				// On EXTRA EXTREME, show ONLY the EXTRA EXTREME tab on belt_extra (hide EASY/NORMAL/HARD like Future Tone!)
+				if (isExtraExtreme && tab != 4) continue;
+				if (!isExtraExtreme && tab == 4) continue;
 				const auto& l = layers.LevelTabs[tab];
 				if (!l) continue;
 				if (selected && std::any_of(selected->availableDifficulties.begin(), selected->availableDifficulties.end(), [](bool a) { return a; }) &&
@@ -2580,13 +3243,14 @@ namespace Comfy::Studio::Editor
 			}
 			renderer.Aet().SetObjCallback({});
 
+			// Song list with fully synchronized plate + title text + difficulty star scaling during scroll!
 			constexpr double kSongScrollDuration = 0.14;
 			const bool listEntering = (data.animElapsed * 60.0 < 30.0);
 			const bool listScrolling = !data.exiting && !listEntering && data.selectionDirection != 0 && data.selectionElapsed < kSongScrollDuration;
 			const int listBaseCursor = listScrolling ? (data.songCursor - data.selectionDirection) : data.songCursor;
+			const f32 scrollU = listScrolling ? Clamp(static_cast<f32>(data.selectionElapsed / kSongScrollDuration), 0.0f, 1.0f) : 1.0f;
+			const f32 scrollEased = 1.0f - (1.0f - scrollU) * (1.0f - scrollU) * (1.0f - scrollU);
 
-			// Populate the original list graph's data slots. All slot transforms,
-			// inherited opacity/scale/rotation and scrolling come from the AET.
 			renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
 				const auto& name = obj.SourceLayer->GetName();
 				int slot = -1, digit = -1;
@@ -2601,41 +3265,89 @@ namespace Comfy::Studio::Editor
 				const int row = ((listBaseCursor + slot - 5) % count + count) % count;
 				const auto& song = data.songs[row];
 				auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
+				// Exact lockstep interpolation weight [0=unselected .. 1=selected] shared by plate, title text, and star badge.
+				const f32 selWeight = listScrolling
+					? ((slot == 5 + data.selectionDirection) ? scrollEased : (slot == 5 ? (1.0f - scrollEased) : 0.0f))
+					: (slot == 5 ? 1.0f : 0.0f);
+
 				if (kind == Title) {
+					if (listScrolling && selWeight > 0.0f) {
+						// In song_list_up/down, p_song_name*_lt sits at scale 0.83333 & (+50, +6) relative to song_list_loop slot 5.
+						const f32 s = glm::mix(0.833333f, 1.0f, selWeight);
+						tf.Scale = vec2(s, s);
+						tf.Position += vec2(-50.0f, -6.0f) * selWeight;
+					}
 					textAt(song.displayTitle, tf, vec2(obj.Video->Size), false);
 				} else if (kind == Percent) {
 					char digits[16] = "-----";
-					if (song.hasRecord) std::snprintf(digits, sizeof(digits), "%05d", Clamp(static_cast<int>(song.bestPercent * 100), 0, 99999));
+					if (song.hasRecord) std::snprintf(digits, sizeof(digits), "%05d", Clamp(static_cast<int>(std::round(song.bestPercent * 100.0)), 0, 99999));
 					if (digit < 1 || digit > 5) return true;
 					char sprite[64];
 					const auto ch = digits[5 - digit];
 					if (ch == '-') std::snprintf(sprite, sizeof(sprite), "PS4_MENU_ACHIEVE_NUM_HYP");
 					else std::snprintf(sprite, sizeof(sprite), "PS4_MENU_ACHIEVE_NUM_%02d", ch - '0');
 					spriteAt(FrontendSprite(sprMenu.get(), sprite), obj, extra);
+				} else if (kind == Rating) {
+					tf.Origin = vec2(0);
+					if (listScrolling && selWeight > 0.0f) {
+						// In song_list_up/down, p_song_level*_c sits at scale 0.80 & (+59, 0) relative to song_list_loop slot 5.
+						const f32 s = glm::mix(0.80f, 1.0f, selWeight);
+						tf.Scale = vec2(s, s);
+						tf.Position += vec2(-59.0f, 0.0f) * selWeight;
+					}
+					if (const auto star = ratingLayer(song.ratings[Clamp(song.difficulty, 0, 4)]))
+						DrawNativeGraph(renderer, star, PortableDsc::FrontendAetFrame(*star, data.selectionElapsed), tf);
 				} else {
 					tf.Origin = vec2(0);
-					const bool drawSelectedStyle = listScrolling ? (slot == (5 + data.selectionDirection)) : (slot == 5);
-					const auto inserted = kind == Rating ? ratingLayer(song.ratings[Clamp(song.difficulty, 0, 4)])
-						: drawSelectedStyle ? layers.SongListBaseSel[Clamp(song.difficulty, 0, 4)] : layers.SongListBase[Clamp(song.difficulty, 0, 4)];
-					if (inserted) DrawNativeGraph(renderer, inserted, PortableDsc::FrontendAetFrame(*inserted, data.selectionElapsed), tf);
+					const int dIdx = Clamp(song.difficulty, 0, 4);
+					const auto& baseL = layers.SongListBase[dIdx];
+					const auto& selL = layers.SongListBaseSel[dIdx];
+					if (listScrolling && selWeight > 0.001f && selWeight < 0.999f && baseL && selL) {
+						Transform2D tfBase = tf;
+						tfBase.Scale *= glm::mix(1.0f, 1.16f, selWeight);
+						tfBase.Opacity *= (1.0f - selWeight);
+						DrawNativeGraph(renderer, baseL, PortableDsc::FrontendAetFrame(*baseL, data.selectionElapsed), tfBase);
+						Transform2D tfSel = tf;
+						tfSel.Scale *= glm::mix(0.86f, 1.0f, selWeight);
+						tfSel.Opacity *= selWeight;
+						DrawNativeGraph(renderer, selL, PortableDsc::FrontendAetFrame(*selL, data.selectionElapsed), tfSel);
+					} else {
+						const auto& inserted = (selWeight >= 0.5f) ? selL : baseL;
+						if (inserted) DrawNativeGraph(renderer, inserted, PortableDsc::FrontendAetFrame(*inserted, data.selectionElapsed), tf);
+					}
 				}
 				return true;
 			});
 			auto list = layer(aetMenu.get(), data.exiting ? "song_list_start" : (listEntering ? "song_list_in" : "song_list_loop"));
 			frame_t listFrame = list ? PortableDsc::FrontendAetFrame(*list, data.exiting ? data.exitElapsed : data.animElapsed, data.exiting) : 0.0f;
 			if (listScrolling) {
-				// song_list_up moves slot 6 -> slot 5 (when pressing Down: selectionDirection > 0);
-				// song_list_down moves slot 4 -> slot 5 (when pressing Up: selectionDirection < 0).
 				list = layer(aetMenu.get(), data.selectionDirection > 0 ? "song_list_up" : "song_list_down");
-				const f32 u = Clamp(static_cast<f32>(data.selectionElapsed / kSongScrollDuration), 0.0f, 1.0f);
-				const f32 eased = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
-				listFrame = eased * 5.0f;
+				listFrame = scrollEased * 5.0f;
 			}
 			if (list) DrawNativeGraph(renderer, list, listFrame);
 			renderer.Aet().SetObjCallback({});
+
+			// Authentic Future Tone hexagon alphabet/category tabs drawn ON TOP of song_list_loop (100% crisp & opaque!)
+			if (data.showAlphabetTabs && data.sortMode == 0)
+			{
+				const int activeTab = (data.alphabetGroup == 0) ? 10
+					: (data.alphabetGroup == 11 ? 11 : Clamp(data.alphabetGroup - 1, 0, 9));
+				for (int i = 0; i < 12; ++i)
+				{
+					if (i == activeTab || !layers.SortNames[i]) continue;
+					DrawNativeGraph(renderer, layers.SortNames[i], 95.0f);
+				}
+				if (const auto& activeLayer = layers.SortNames[activeTab])
+				{
+					const frame_t stLp = activeLayer->FindMarkerFrame("st_lp").value_or(10.0f);
+					const frame_t edLp = activeLayer->FindMarkerFrame("ed_lp").value_or(90.0f);
+					DrawNativeGraph(renderer, activeLayer, PortableDsc::FrontendAetRangeFrame(stLp, stLp, stLp, edLp, data.selectionElapsed));
+				}
+			}
+
 			char best[16] = "-----", score[16] = "-------", current[16], total[16];
 			if (selected && selected->hasRecord) {
-				std::snprintf(best, sizeof(best), "%05d", Clamp(static_cast<int>(selected->bestPercent * 100), 0, 99999));
+				std::snprintf(best, sizeof(best), "%05d", Clamp(static_cast<int>(std::round(selected->bestPercent * 100.0)), 0, 99999));
 				std::snprintf(score, sizeof(score), "%07lld", static_cast<long long>(Clamp<i64>(selected->bestScore, 0, 9999999)));
 			}
 			auto counter = layer(aetMenu.get(), "song_list_num");
@@ -2664,18 +3376,177 @@ namespace Comfy::Studio::Editor
 				return true;
 			});
 			draw(layers.UserInfo);
-			draw(layers.SettingBase01);
 			draw(counter);
 			renderer.Aet().SetObjCallback({});
-			draw(PickTheme(layers.GameHeaderFT, layers.GameHeaderF, layers.GameHeaderT));
-			draw(layers.GameFooter);
+
+			// Baked Modifiers plate (closed state from sadasd.psd, replacing Miku plate)
+			{
+				const f32 openT = Clamp(data.modifiersOpenAnim, 0.0f, 1.0f);
+				const f32 closedAlpha = Clamp(1.0f - openT * 1.4f, 0.0f, 1.0f);
+				if (closedAlpha > 0.01f && modClosedTex && !modClosedTex->MipMapsArray.empty() && !modClosedTex->MipMapsArray.front().empty())
+				{
+					const vec2 native = vec2(modClosedTex->MipMapsArray.front().front().Size);
+					const f32 sc = 0.315f * (1.0f - 0.06f * openT);
+					renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(modClosedTex.get()),
+						native * 0.5f, vec2(1382.0f, 878.0f), 0.0f, vec2(sc, sc),
+						vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, closedAlpha));
+
+					// Active modifiers preview tag tucked under bottom-right of closed Modifires plate
+					if (data.modifiers.noFail || data.autoplay)
+					{
+						std::string modPreview;
+						if (data.modifiers.noFail) modPreview += "- No fail";
+						if (data.autoplay) {
+							if (!modPreview.empty()) modPreview += " ";
+							modPreview += "- Autoplay";
+						}
+						const vec2 tagPos(1332.0f, 910.0f);
+						const vec2 tagSize(212.0f, 34.0f);
+						const f32 b = 1.5f;
+						renderer.Draw(Render::RenderCommand2D(tagPos - vec2(b), tagSize + vec2(b * 2.0f), vec4(0.24f, 0.30f, 0.34f, 0.88f * closedAlpha)));
+						renderer.Draw(Render::RenderCommand2D(tagPos, tagSize, vec4(1.0f, 1.0f, 1.0f, 0.98f * closedAlpha)));
+						const vec3 kTeal(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f);
+						if (rodinFont.IsLoaded()) {
+							rodinFont.Draw(renderer, modPreview, tagPos + tagSize * 0.5f, 21.0f, kTeal, closedAlpha, true, tagSize.x - 14.0f);
+						} else if (font) {
+							const vec2 sz = renderer.Font().Measure(*font, modPreview);
+							const f32 ts = std::min(0.54f, (tagSize.x - 14.0f) / std::max(1.0f, sz.x));
+							renderer.Font().Draw(*font, modPreview, ScaledTextTransform(tagPos + vec2((tagSize.x - sz.x * ts) * 0.5f, (tagSize.y - sz.y * ts) * 0.5f), ts), kTeal);
+						}
+					}
+				}
+			}
+
+			// Baked Default / Extra difficulty switcher pill (diff.psd) right below difficulty bar (always clickable even on empty filter!)
+			{
+				const auto& diffTex = (difficulty == 4) ? diffExtraTex : diffDefaultTex;
+				if (diffTex && !diffTex->MipMapsArray.empty() && !diffTex->MipMapsArray.front().empty())
+				{
+					const vec2 native = vec2(diffTex->MipMapsArray.front().front().Size);
+					constexpr f32 sc = 0.39f;
+					renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(diffTex.get()),
+						native * 0.5f, vec2(1445.0f, 204.0f), 0.0f, vec2(sc, sc),
+						vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, 1.0f));
+				}
+			}
+
+			// Clean Future Tone Favorite heart badge on top-right of selected jacket (no overlap with EXTREME tab!)
+			if (selected)
+			{
+				if (const auto favSpr = FrontendSprite(sprMenu.get(), "PS4_MENU_SORT_FAV"))
+				{
+					Transform2D favTf(favSpr.Spr->GetSize() * 0.5f, vec2(1808.0f, 265.0f), 0.0f,
+						vec2(data.selectedFavorite ? 1.05f : 0.86f), data.selectedFavorite ? 1.0f : 0.35f);
+					DrawFrontendSprite(renderer, favSpr, favTf);
+				}
+
+				// Baked Cover / Alternate Vocal Switch plate (MAIN_MENU_PLATE_SEL01_FT.psd) with RodinWanpakuPro font
+				if (!data.alternateSongLabel.empty())
+				{
+					constexpr f32 sc = 0.78f;
+					const vec2 plateTL(895.0f, 326.0f);
+					if (coverPlateTex && !coverPlateTex->MipMapsArray.empty() && !coverPlateTex->MipMapsArray.front().empty())
+					{
+						const vec2 native = vec2(coverPlateTex->MipMapsArray.front().front().Size);
+						renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(coverPlateTex.get()),
+							vec2(0.0f), plateTL, 0.0f, vec2(sc, sc),
+							vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, 1.0f));
+					}
+					else
+					{
+						DrawFtPlateButton(renderer, vec2(1135.0f, 392.0f), vec2(0.96f, 0.84f), "", true, static_cast<f32>(data.animElapsed * 3.5));
+					}
+					if (rodinFont.IsLoaded())
+					{
+						// Real proportional OpenType RodinWanpakuPro for Cover vocal name
+						// Exact Layer 4 slot ("BSWEEDY" in MAIN_MENU_PLATE_SEL01_FT.psd): x=280..512, centerY=78.5
+						const f32 drawX = plateTL.x + 280.0f * sc;
+						const f32 centerY = plateTL.y + 78.5f * sc;
+						rodinFont.Draw(renderer, data.alternateSongLabel,
+							vec2(drawX, centerY - 14.0f), 28.0f, vec3(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f), 1.0f, false, 180.0f);
+					}
+					else if (font)
+					{
+						const vec2 lblSz = renderer.Font().Measure(*font, data.alternateSongLabel);
+						const f32 lblSc = std::min(0.84f, 178.0f / std::max(1.0f, lblSz.x));
+						const f32 drawX = plateTL.x + 280.0f * sc;
+						const f32 drawY = plateTL.y + 78.5f * sc - (lblSz.y * lblSc * 0.5f);
+						renderer.Font().Draw(*font, data.alternateSongLabel,
+							ScaledTextTransform(vec2(drawX, drawY), lblSc), vec3(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f));
+					}
+				}
+				// Authentic Future Tone animated "Start Rhythm Game" button (larger, easier to tap!)
+				if (layers.ConfStartBtnGame)
+				{
+					const auto& btn = *layers.ConfStartBtnGame;
+					const frame_t stIn = btn.FindMarkerFrame("st_in").value_or(0.0f);
+					const frame_t edIn = btn.FindMarkerFrame("ed_in").value_or(9.0f);
+					const frame_t stLp = btn.FindMarkerFrame("st_lp").value_or(10.0f);
+					const frame_t edLp = btn.FindMarkerFrame("ed_lp").value_or(69.0f);
+					const frame_t stSp = btn.FindMarkerFrame("st_sp").value_or(70.0f);
+					const frame_t edSp = btn.FindMarkerFrame("ed_sp").value_or(84.0f);
+					const frame_t btnFrame = data.exiting
+						? std::min<frame_t>(edSp, stSp + static_cast<frame_t>(data.exitElapsed * 60.0))
+						: PortableDsc::FrontendAetRangeFrame(stIn, edIn, stLp, edLp, data.animElapsed);
+					const Transform2D startBtnTf(vec2(0.0f), vec2(1060.0f, 878.0f), 0.0f, vec2(0.86f), 1.0f);
+					DrawNativeGraph(renderer, layers.ConfStartBtnGame, btnFrame, startBtnTf);
+				}
+			}
+
+			drawHeaderAndEmptyFooter();
+			if (const auto hdr = PickTheme(layers.GameHeaderFT, layers.GameHeaderF, layers.GameHeaderT))
+				DrawNativeGraph(renderer, hdr, PortableDsc::FrontendAetFrame(*hdr, data.animElapsed), headerShift);
+			drawMobileBackButton();
+
+			// Expanded baked Modifiers drawer (sadasd.psd Opened state with smooth ease-in-out animation!)
+			if (data.modifiersOpenAnim > 0.005f && modOpenedPanelTex &&
+				!modOpenedPanelTex->MipMapsArray.empty() && !modOpenedPanelTex->MipMapsArray.front().empty())
+			{
+				const f32 rawT = Clamp(data.modifiersOpenAnim, 0.0f, 1.0f);
+				const f32 ease = rawT * rawT * (3.0f - 2.0f * rawT);
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(data.viewportLeft, data.viewportTop),
+					vec2(data.viewportRight - data.viewportLeft, data.viewportBottom - data.viewportTop),
+					vec4(0.0f, 0.0f, 0.0f, 0.54f * ease)));
+				const vec2 panelNative = vec2(modOpenedPanelTex->MipMapsArray.front().front().Size);
+				const vec2 panelCenter = vec2(1382.0f, 878.0f) + (vec2(960.0f, 540.0f) - vec2(1382.0f, 878.0f)) * ease;
+				const f32 sc = 0.24f + (0.68f - 0.24f) * ease;
+				renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(modOpenedPanelTex.get()),
+					panelNative * 0.5f, panelCenter, 0.0f, vec2(sc, sc),
+					vec4(0.0f, 0.0f, panelNative.x, panelNative.y), Graphics::AetBlendMode::Normal, ease));
+
+				const vec2 panelTL = panelCenter - panelNative * (sc * 0.5f);
+				auto drawBakedBtn = [&](const std::unique_ptr<Graphics::Tex>& tex, vec2 relOffset)
+				{
+					if (!tex || tex->MipMapsArray.empty() || tex->MipMapsArray.front().empty()) return;
+					const vec2 sz = vec2(tex->MipMapsArray.front().front().Size);
+					renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(tex.get()),
+						vec2(0.0f), panelTL + relOffset * sc, 0.0f, vec2(sc, sc),
+						vec4(0.0f, 0.0f, sz.x, sz.y), Graphics::AetBlendMode::Normal, ease));
+				};
+				drawBakedBtn(data.autoplay ? modAutoOnTex : modAutoOffTex, vec2(565.0f, 226.0f));
+				drawBakedBtn(data.modifiers.noFail ? modNoFailOnTex : modNoFailOffTex, vec2(565.0f, 446.0f));
+			}
 		}
 
 		template<typename TextDraw>
 		void DrawNativeOptions(Render::Renderer2D& renderer, const PortableDsc::RenderFrontendData& data,
-			const char* suffix, TextDraw textAt) const
+			const char* suffix, TextDraw textAt, const Transform2D& bgCoverTf) const
 		{
 			if (!frontendFtOptionAet || frontendFtOptionAet->GetScenes().empty()) return;
+			static constexpr vec3 kRodinTeal(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f); // #0A737F
+			auto rodinAt = [&](const std::string& text, const Transform2D& tf, vec2 box, bool centered,
+				vec3 col = vec3(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f)) {
+				if (text.empty()) return;
+				if (!rodinFont.IsLoaded()) { textAt(text, tf, box, centered); return; }
+				const f32 sx = std::max(0.1f, std::abs(tf.Scale.x));
+				const f32 sy = std::max(0.1f, std::abs(tf.Scale.y));
+				const f32 targetPx = Clamp(box.y * sy * 0.92f, 18.0f, 38.0f);
+				const f32 maxW = std::max(10.0f, box.x * sx);
+				vec2 pos = tf.Position;
+				if (!centered) pos -= tf.Origin * tf.Scale;
+				rodinFont.Draw(renderer, text, pos, targetPx, col, Clamp(tf.Opacity, 0.0f, 1.0f), centered, maxW);
+			};
 			const auto scene = frontendFtOptionAet->GetScenes().front();
 			auto draw = [&](const std::string& name, bool selection = false) {
 				const auto l = scene->FindLayer(name);
@@ -2685,21 +3556,20 @@ namespace Comfy::Studio::Editor
 			if (aetMenu && !aetMenu->GetScenes().empty()) {
 				for (const auto& name : { std::string("cmn_bg01_") + suffix + "__f", std::string("cmn_bg02_") + suffix }) {
 					const auto background = aetMenu->GetScenes().front()->FindLayer(name);
-					if (background) DrawNativeGraph(renderer, background, PortableDsc::FrontendAetFrame(*background, data.animElapsed));
+					if (background) DrawNativeGraph(renderer, background, PortableDsc::FrontendAetFrame(*background, data.animElapsed), bgCoverTf);
 				}
 			}
-			draw(std::string("bg_") + suffix);
+			if (const auto bg = scene->FindLayer(std::string("bg_") + suffix))
+				DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
 			const char* names[] = { "sound", "img", "exp", "timing_easy", "timing", "auto_save", "save" };
-			const char* labels[] = { "LANGUAGE", "CONTROL MODE", "VISUAL THEME", "BGM VOLUME", "BUTTON SFX", "SYSTEM SFX", "TIMING OFFSET" };
+			const char* labels[] = { "Language", "Control mode", "Visual theme", "Bgm volume", "Button sfx", "System sfx", "Timing offset" };
 			const std::string values[] = {
-				data.language == PortableDsc::UiLanguage::English ? "ENGLISH" : "JAPANESE",
-				data.settings.tapMode ? "TAP MODE" : "STANDARD",
-				gameTheme == GameTheme::PS4FutureTone ? "FUTURE TONE" : gameTheme == GameTheme::PS4FutureSound ? "FUTURE SOUND" : "COLORFUL TONE",
+				data.language == PortableDsc::UiLanguage::Russian ? "Russian" : (data.language == PortableDsc::UiLanguage::Japanese ? "Japanese" : "English"),
+				!data.settings.tapMode ? "Standard" : (data.settings.classicControls ? "Classic" : "Tap mode"),
+				gameTheme == GameTheme::PS4FutureTone ? "Future tone" : gameTheme == GameTheme::PS4FutureSound ? "Future sound" : "Colorful tone",
 				std::to_string(data.settings.bgmVolume), std::to_string(data.settings.buttonVolume),
 				std::to_string(data.settings.seVolume), std::to_string(data.settings.timingCommonMs) + " ms"
 			};
-			// The native timing value slot defines the value column. Its offset
-			// relative to its label is reused, without inventing screen coordinates.
 			const auto timing = scene->FindLayer("main_base_timing");
 			const auto comp = timing ? timing->GetCompItem() : nullptr;
 			const auto valueSlot = comp ? comp->FindLayer("p_opt_txt_timing_c") : nullptr;
@@ -2710,21 +3580,244 @@ namespace Comfy::Studio::Editor
 			for (int row = 0; row < 7; ++row) {
 				renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
 					const auto& name = obj.SourceLayer->GetName();
+					// Unify plate look across all 7 rows (replace dark-brown base02 with clean uniform base01)
+					if (name.find("ps4_option_main_base02") == 0 && frontendFtOption) {
+						const bool isSelPlate = (name.find("_sel") != std::string::npos);
+						const auto base01 = FrontendSprite(frontendFtOption.get(), isSelPlate ? "PS4_OPTION_MAIN_BASE01_SEL_2" : "PS4_OPTION_MAIN_BASE01");
+						if (base01) {
+							auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
+							tf.Origin = base01.Spr->GetSize() * 0.5f;
+							DrawFrontendSprite(renderer, base01, tf);
+							return true;
+						}
+					}
 					if (name.find("ps4_option_main_txt_") != 0) return false;
 					auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
-					textAt(labels[row], tf, vec2(obj.Video->Size), true);
+					rodinAt(labels[row], tf, vec2(obj.Video->Size), true);
 					Transform2D offset(vec2(delta.x, 0));
 					auto parent = tf;
 					parent.Origin = vec2(0);
 					Aet::Util::CombineTransforms(parent, offset);
-					textAt(values[row], offset, valueSlot && valueSlot->GetVideoItem() ? vec2(valueSlot->GetVideoItem()->Size) : vec2(obj.Video->Size), true);
+					rodinAt(values[row], offset, valueSlot && valueSlot->GetVideoItem() ? vec2(valueSlot->GetVideoItem()->Size) : vec2(obj.Video->Size), true);
+					if (row == data.optionCursor && data.showMobileNav) {
+						auto leftArrowTf = offset; leftArrowTf.Position.x -= 158.0f;
+						auto rightArrowTf = offset; rightArrowTf.Position.x += 158.0f;
+						rodinAt("<", leftArrowTf, vec2(36.0f, 36.0f), true);
+						rodinAt(">", rightArrowTf, vec2(36.0f, 36.0f), true);
+					}
 					return true;
 				});
 				draw(std::string("main_base_") + names[row] + (row == data.optionCursor ? "_sel" : ""), row == data.optionCursor);
 			}
 			renderer.Aet().SetObjCallback({});
-			draw(std::string("main_header_") + suffix);
-			draw("main_footer");
+			const vec4 hdrCol(0.105f, 0.105f, 0.115f, 0.96f);
+			if (data.viewportLeft < -0.5f)
+				renderer.Draw(Render::RenderCommand2D(vec2(data.viewportLeft, data.viewportTop), vec2(-data.viewportLeft + 2.0f, 54.0f), hdrCol));
+			if (data.viewportRight > 1920.5f)
+				renderer.Draw(Render::RenderCommand2D(vec2(1918.0f, data.viewportTop), vec2(data.viewportRight - 1920.0f + 2.0f, 54.0f), hdrCol));
+			if (const auto hdr = scene->FindLayer(std::string("main_header_") + suffix))
+				DrawNativeGraph(renderer, hdr, PortableDsc::FrontendAetFrame(*hdr, data.animElapsed), Transform2D(vec2(0.0f, data.viewportTop)));
+			if (data.language != PortableDsc::UiLanguage::Japanese) {
+				// Localize top-left JP header title cleanly on the Future Tone header bar
+				renderer.Draw(Render::RenderCommand2D(vec2(78.0f, data.viewportTop + 4.0f), vec2(468.0f, 46.0f), hdrCol));
+				const char* optTitle = (data.language == PortableDsc::UiLanguage::Russian) ? "Настройки" : "Options";
+				rodinAt(optTitle, Transform2D(vec2(96.0f, data.viewportTop + 10.0f)), vec2(380.0f, 34.0f), false, vec3(1.0f));
+			}
+			// Credits card cleanly placed below Future Tone logo on bottom-right (matching user layout)
+			if (creditsTex && !creditsTex->MipMapsArray.empty() && !creditsTex->MipMapsArray.front().empty()) {
+				const vec2 native = vec2(creditsTex->MipMapsArray.front().front().Size);
+				constexpr f32 sc = 0.88f;
+				renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(creditsTex.get()),
+					native * 0.5f, vec2(1382.0f, 795.0f), 0.0f, vec2(sc, sc),
+					vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, 1.0f));
+			}
+			// Clean empty semi-transparent black bottom bar across full adapted viewport
+			renderer.Draw(Render::RenderCommand2D(
+				vec2(data.viewportLeft, data.viewportBottom - 54.0f),
+				vec2(data.viewportRight - data.viewportLeft, 54.0f),
+				vec4(0.0f, 0.0f, 0.0f, 0.62f)));
+		}
+
+		template<typename TextDraw>
+		void DrawNativeCustomization(Render::Renderer2D& renderer, const PortableDsc::RenderFrontendData& data,
+			const char* suffix, TextDraw textAt, const Transform2D& bgCoverTf) const
+		{
+			if (!frontendFtOptionAet || frontendFtOptionAet->GetScenes().empty()) return;
+			static constexpr vec3 kRodinTeal(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f); // #0A737F
+			auto toSentenceCase = [](std::string s) -> std::string {
+				bool seenAlpha = false;
+				for (char& ch : s) {
+					const unsigned char uc = static_cast<unsigned char>(ch);
+					if (uc >= 'A' && uc <= 'Z') {
+						if (!seenAlpha) { seenAlpha = true; }
+						else ch = static_cast<char>(uc + ('a' - 'A'));
+					} else if (uc >= 'a' && uc <= 'z') {
+						if (!seenAlpha) { ch = static_cast<char>(uc - ('a' - 'A')); seenAlpha = true; }
+					}
+				}
+				return s;
+			};
+			auto rodinAt = [&](const std::string& text, const Transform2D& tf, vec2 box, bool centered,
+				vec3 col = vec3(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f)) {
+				if (text.empty()) return;
+				if (!rodinFont.IsLoaded()) { textAt(text, tf, box, centered); return; }
+				const f32 sx = std::max(0.1f, std::abs(tf.Scale.x));
+				const f32 sy = std::max(0.1f, std::abs(tf.Scale.y));
+				const f32 targetPx = Clamp(box.y * sy * 0.92f, 18.0f, 38.0f);
+				const f32 maxW = std::max(10.0f, box.x * sx);
+				vec2 pos = tf.Position;
+				if (!centered) pos -= tf.Origin * tf.Scale;
+				rodinFont.Draw(renderer, text, pos, targetPx, col, Clamp(tf.Opacity, 0.0f, 1.0f), centered, maxW);
+			};
+			const auto scene = frontendFtOptionAet->GetScenes().front();
+			auto draw = [&](const std::string& name, bool selection = false) {
+				const auto l = scene->FindLayer(name);
+				if (l) DrawNativeGraph(renderer, l, PortableDsc::FrontendAetFrame(*l,
+					data.exiting ? data.exitElapsed : selection ? data.selectionElapsed : data.animElapsed, data.exiting));
+			};
+			if (aetMenu && !aetMenu->GetScenes().empty()) {
+				for (const auto& name : { std::string("cmn_bg01_") + suffix + "__f", std::string("cmn_bg02_") + suffix }) {
+					const auto background = aetMenu->GetScenes().front()->FindLayer(name);
+					if (background) DrawNativeGraph(renderer, background, PortableDsc::FrontendAetFrame(*background, data.animElapsed), bgCoverTf);
+				}
+			}
+			if (const auto bg = scene->FindLayer(std::string("bg_") + suffix))
+				DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
+
+			static constexpr const char* kIconStyleNames[4] = {
+				"Ps4 (△ □ × ○)", "Switch (x y b a)", "Arrows 1", "Arrows 2"
+			};
+			const size_t iconIdx = std::min<size_t>(static_cast<size_t>(data.settings.noteIconStyle), 3);
+			const char* rowSlots[6] = { "sound", "img", "exp", "timing_easy", "timing", "save" };
+			const char* labels[6] = {
+				"Note & tap icons", "Button sound", "Slide sound", "Chain sound", "Tap pad opacity", "Back"
+			};
+			const std::string values[6] = {
+				kIconStyleNames[iconIdx],
+				data.hitSoundLabel.empty() ? "Default" : toSentenceCase(data.hitSoundLabel),
+				data.slideSoundLabel.empty() ? "Default" : toSentenceCase(data.slideSoundLabel),
+				data.chainSlideSoundLabel.empty() ? "Default" : toSentenceCase(data.chainSlideSoundLabel),
+				std::to_string(Clamp(data.settings.tapPadOpacity, 0, 100)) + "%",
+				"Enter"
+			};
+			const auto timing = scene->FindLayer("main_base_timing");
+			const auto comp = timing ? timing->GetCompItem() : nullptr;
+			const auto valueSlot = comp ? comp->FindLayer("p_opt_txt_timing_c") : nullptr;
+			const auto labelSlot = comp ? comp->FindLayer("ps4_option_main_txt_timing.pic") : nullptr;
+			const auto valueTf = TryGetTransform(valueSlot, data.animElapsed * 60);
+			const auto labelTf = TryGetTransform(labelSlot, data.animElapsed * 60);
+			const vec2 delta = valueTf.Position - labelTf.Position;
+			for (int row = 0; row < 6; ++row) {
+				renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
+					const auto& name = obj.SourceLayer->GetName();
+					if (name.find("ps4_option_main_base02") == 0 && frontendFtOption) {
+						const bool isSelPlate = (name.find("_sel") != std::string::npos);
+						const auto base01 = FrontendSprite(frontendFtOption.get(), isSelPlate ? "PS4_OPTION_MAIN_BASE01_SEL_2" : "PS4_OPTION_MAIN_BASE01");
+						if (base01) {
+							auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
+							tf.Origin = base01.Spr->GetSize() * 0.5f;
+							DrawFrontendSprite(renderer, base01, tf);
+							return true;
+						}
+					}
+					if (name.find("ps4_option_main_txt_") != 0) return false;
+					auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
+					rodinAt(labels[row], tf, vec2(obj.Video->Size), true);
+					Transform2D offset(vec2(delta.x, 0));
+					auto parent = tf;
+					parent.Origin = vec2(0);
+					Aet::Util::CombineTransforms(parent, offset);
+					rodinAt(values[row], offset, valueSlot && valueSlot->GetVideoItem() ? vec2(valueSlot->GetVideoItem()->Size) : vec2(obj.Video->Size), true);
+					if (row == data.customCursor && row < 5 && data.showMobileNav) {
+						auto leftArrowTf = offset; leftArrowTf.Position.x -= 158.0f;
+						auto rightArrowTf = offset; rightArrowTf.Position.x += 158.0f;
+						rodinAt("<", leftArrowTf, vec2(36.0f, 36.0f), true);
+						rodinAt(">", rightArrowTf, vec2(36.0f, 36.0f), true);
+					}
+					return true;
+				});
+				draw(std::string("main_base_") + rowSlots[row] + (row == data.customCursor ? "_sel" : ""), row == data.customCursor);
+			}
+			renderer.Aet().SetObjCallback({});
+
+			// Right Top: Compact Live Preview Panel for Note Icons & Tap Mode Pads
+			ApplyIconStyle(data.settings.noteIconStyle);
+			SetAetSprGetter(renderer);
+			renderer.Draw(Render::RenderCommand2D(vec2(1040.0f, 96.0f), vec2(790.0f, 376.0f), vec4(0.04f, 0.08f, 0.16f, 0.78f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(1040.0f, 96.0f), vec2(790.0f, 4.0f), vec4(0.24f, 0.88f, 0.98f, 0.90f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(1040.0f, 468.0f), vec2(790.0f, 4.0f), vec4(0.24f, 0.88f, 0.98f, 0.90f)));
+			rodinAt("Note icons preview", Transform2D(vec2(1435.0f, 132.0f)), vec2(520.0f, 30.0f), true, vec3(0.95f, 0.99f, 1.0f));
+			rodinAt("Tap mode pads preview", Transform2D(vec2(1435.0f, 304.0f)), vec2(520.0f, 30.0f), true, vec3(0.95f, 0.99f, 1.0f));
+
+			static constexpr std::array<ButtonType, 4> kPrevButtons = {
+				ButtonType::Triangle, ButtonType::Square, ButtonType::Cross, ButtonType::Circle
+			};
+			const auto& padSprites = mixCommon.sprLoaded ? mixCommon.sprites : sprites;
+			const SprSet* padSprSet = mixCommon.sprLoaded ? mixCommon.spr.get() : sprGameCommon.get();
+			for (int i = 0; i < 4; ++i)
+			{
+				const f32 cx = 1170.0f + i * 176.0f;
+				if (const auto& btnL = layers.Buttons[static_cast<size_t>(kPrevButtons[i])])
+					DrawNativeGraph(renderer, btnL, 0.0f, Transform2D(vec2(0.0f), vec2(cx, 224.0f), 0.0f, vec2(0.92f), 1.0f));
+				Spr* padSpr = padSprites.TapPadOff[iconIdx][i] ? padSprites.TapPadOff[iconIdx][i] : padSprites.TapPadOff[0][i];
+				if (padSpr && padSprSet && InBounds(padSpr->TextureIndex, padSprSet->TexSet.Textures))
+				{
+					const auto* tex = padSprSet->TexSet.Textures[padSpr->TextureIndex].get();
+					const vec2 sprSz(padSpr->PixelRegion.z, padSpr->PixelRegion.w);
+					const f32 sc = Clamp(108.0f / std::max(1.0f, std::max(sprSz.x, sprSz.y)), 0.42f, 1.05f);
+					renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(tex), sprSz * 0.5f,
+						vec2(cx, 394.0f), 0.0f, vec2(sc, sc), padSpr->PixelRegion, Graphics::AetBlendMode::Normal,
+						Clamp(static_cast<f32>(data.settings.tapPadOpacity) * 0.01f, 0.0f, 1.0f)));
+				}
+			}
+
+			// Right Bottom: Controller Trigger Mapping (L1 / R1 / L2 / R2, rows 6..9)
+			renderer.Draw(Render::RenderCommand2D(vec2(1040.0f, 494.0f), vec2(790.0f, 464.0f), vec4(0.04f, 0.08f, 0.16f, 0.78f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(1040.0f, 494.0f), vec2(790.0f, 4.0f), vec4(0.24f, 0.88f, 0.98f, 0.90f)));
+			renderer.Draw(Render::RenderCommand2D(vec2(1040.0f, 954.0f), vec2(790.0f, 4.0f), vec4(0.24f, 0.88f, 0.98f, 0.90f)));
+			rodinAt("Controller triggers", Transform2D(vec2(1435.0f, 530.0f)), vec2(520.0f, 32.0f), true, vec3(0.95f, 0.99f, 1.0f));
+
+			const char* trigLabels[4] = { "L1 trigger", "R1 trigger", "L2 trigger", "R2 trigger" };
+			const PortableDsc::TriggerBind trigBinds[4] = {
+				data.settings.bindL1, data.settings.bindR1, data.settings.bindL2, data.settings.bindR2
+			};
+			for (int k = 0; k < 4; ++k)
+			{
+				const bool sel = (data.customCursor == 6 + k);
+				const f32 rx = 1066.0f;
+				const f32 ry = 566.0f + k * 90.0f;
+				const f32 rw = 738.0f;
+				const f32 rh = 74.0f;
+				const vec4 borderCol = sel ? vec4(1.0f, 0.84f, 0.20f, 0.98f) : vec4(0.18f, 0.62f, 0.68f, 0.90f);
+				const vec4 leftFill  = sel ? vec4(1.0f, 0.96f, 0.76f, 0.97f) : vec4(0.97f, 0.98f, 0.99f, 0.95f);
+				const vec4 rightFill = sel ? vec4(0.99f, 0.80f, 0.14f, 0.98f) : vec4(0.95f, 0.74f, 0.10f, 0.95f);
+				renderer.Draw(Render::RenderCommand2D(vec2(rx - 3.0f, ry - 3.0f), vec2(rw + 6.0f, rh + 6.0f), borderCol));
+				renderer.Draw(Render::RenderCommand2D(vec2(rx, ry), vec2(342.0f, rh), leftFill));
+				renderer.Draw(Render::RenderCommand2D(vec2(rx + 342.0f, ry), vec2(rw - 342.0f, rh), rightFill));
+				rodinAt(trigLabels[k], Transform2D(vec2(rx + 171.0f, ry + rh * 0.5f)), vec2(310.0f, 32.0f), true, kRodinTeal);
+				rodinAt(PortableDsc::TriggerBindLabel(trigBinds[k]), Transform2D(vec2(rx + 540.0f, ry + rh * 0.5f)), vec2(250.0f, 30.0f), true, kRodinTeal);
+				if (sel)
+				{
+					rodinAt("<", Transform2D(vec2(rx + 382.0f, ry + rh * 0.5f)), vec2(30.0f, 32.0f), true, kRodinTeal);
+					rodinAt(">", Transform2D(vec2(rx + 698.0f, ry + rh * 0.5f)), vec2(30.0f, 32.0f), true, kRodinTeal);
+				}
+			}
+
+			const vec4 hdrCol(0.105f, 0.105f, 0.115f, 0.96f);
+			if (data.viewportLeft < -0.5f)
+				renderer.Draw(Render::RenderCommand2D(vec2(data.viewportLeft, data.viewportTop), vec2(-data.viewportLeft + 2.0f, 54.0f), hdrCol));
+			if (data.viewportRight > 1920.5f)
+				renderer.Draw(Render::RenderCommand2D(vec2(1918.0f, data.viewportTop), vec2(data.viewportRight - 1920.0f + 2.0f, 54.0f), hdrCol));
+			if (const auto hdr = scene->FindLayer(std::string("main_header_") + suffix))
+				DrawNativeGraph(renderer, hdr, PortableDsc::FrontendAetFrame(*hdr, data.animElapsed), Transform2D(vec2(0.0f, data.viewportTop)));
+			renderer.Draw(Render::RenderCommand2D(vec2(78.0f, data.viewportTop + 4.0f), vec2(468.0f, 46.0f), hdrCol));
+			rodinAt(data.language == PortableDsc::UiLanguage::Russian ? "Кастомизация" : "Customization",
+				Transform2D(vec2(96.0f, data.viewportTop + 10.0f)), vec2(400.0f, 34.0f), false, vec3(1.0f));
+			// Clean empty semi-transparent black bottom bar across full adapted viewport
+			renderer.Draw(Render::RenderCommand2D(
+				vec2(data.viewportLeft, data.viewportBottom - 54.0f),
+				vec2(data.viewportRight - data.viewportLeft, 54.0f),
+				vec4(0.0f, 0.0f, 0.0f, 0.62f)));
 		}
 
 		// Retained only as a reference for the former approximate implementation.
@@ -2852,8 +3945,8 @@ namespace Comfy::Studio::Editor
 							"GALLERY / PV", "OPEN .DSC FILE", "OPTIONS"
 						};
 						char hint[128] = {};
-						std::snprintf(hint, sizeof(hint), "%s   |   [TAB] TAP: %s   [L] LANG: %s",
-							kMenuEnTags[sel], data.modifiers.tapMode ? "ON" : "OFF", langLabel);
+						std::snprintf(hint, sizeof(hint), "%s   |   [TAB] CLASSIC: %s   [L] LANG: %s",
+							kMenuEnTags[sel], data.settings.classicControls ? "ON" : "OFF", langLabel);
 						renderer.Font().DrawBorder(*font, hint, ScaledTextTransform(vec2(380.0f, 12.0f), 0.58f), vec3(0.45f, 0.94f, 1.0f));
 					}
 				}
@@ -2878,15 +3971,15 @@ namespace Comfy::Studio::Editor
 				drawFrontendBg();
 
 				struct OptEntry { std::string_view title; std::string val; };
-				const OptEntry entries[8] = {
+				const OptEntry entries[9] = {
 					{ UiText(data.language, "language"), (data.language == PortableDsc::UiLanguage::Russian) ? "РУССКИЙ" : "ENGLISH" },
-					{ UiText(data.language, "controls"), std::string(UiText(data.language, !data.settings.tapMode ? "standard" :
-						(data.settings.classicControls ? "classic" : "arcade"))) },
+					{ UiText(data.language, "controls"), std::string(UiText(data.language, data.settings.classicControls ? "classic" : "standard")) },
 					{ UiText(data.language, "visual_theme"), themeName },
 					{ UiText(data.language, "bgm_volume"), std::to_string(data.settings.bgmVolume) + "%" },
 					{ UiText(data.language, "button_volume"), std::to_string(data.settings.buttonVolume) + "%" },
 					{ UiText(data.language, "system_volume"), std::to_string(data.settings.seVolume) + "%" },
 					{ UiText(data.language, "timing_offset"), (data.settings.timingCommonMs >= 0 ? "+" : "") + std::to_string(data.settings.timingCommonMs) + " ms" },
+					{ UiText(data.language, "hit_sound"), data.hitSoundLabel },
 					{ UiText(data.language, "back"), "ENTER" }
 				};
 
@@ -2930,9 +4023,9 @@ namespace Comfy::Studio::Editor
 						tf.Scale = vec2(0.95f);
 						DrawFrontendSprite(renderer, view, tf);
 					}
-					for (int i = 0; i < 8; ++i)
+					for (int i = 0; i < 9; ++i)
 					{
-						const f32 y = 185.0f + i * 105.0f;
+						const f32 y = 145.0f + i * 100.0f;
 						const bool isSel = (i == cur);
 						if (isSel)
 						{
@@ -2970,15 +4063,15 @@ namespace Comfy::Studio::Editor
 				else
 				{
 					DrawThemeFrames(renderer, playbackFrame, false);
-					for (int i = 0; i < 8; ++i)
+					for (int i = 0; i < 9; ++i)
 					{
 						std::string row = std::string(entries[i].title) + " :  " + entries[i].val;
-						DrawFtPlateButton(renderer, vec2(960.0f, 190.0f + i * 100.0f), vec2(1.15f, 0.72f), row, i == cur, pulse);
+						DrawFtPlateButton(renderer, vec2(960.0f, 145.0f + i * 100.0f), vec2(1.15f, 0.72f), row, i == cur, pulse);
 					}
 				}
 				if (font != nullptr && data.showDebugOverlay)
 				{
-					renderer.Font().DrawBorder(*font, "OPTIONS   |   [L] LANG   [TAB] TAP MODE", ScaledTextTransform(vec2(380.0f, 12.0f), 0.58f), vec3(0.55f, 0.96f, 1.0f));
+					renderer.Font().DrawBorder(*font, "OPTIONS   |   [L] LANG   [TAB] CLASSIC", ScaledTextTransform(vec2(380.0f, 12.0f), 0.58f), vec3(0.55f, 0.96f, 1.0f));
 					renderer.Font().DrawBorder(*font, "UP/DOWN: Select   LEFT/RIGHT: Change Value   ESC: Back", ScaledTextTransform(vec2(95.0f, 1030.0f), 0.62f), vec3(0.88f, 0.94f, 1.0f));
 				}
 				return;
@@ -3122,8 +4215,8 @@ namespace Comfy::Studio::Editor
 				char infoBuf[160] = {};
 				sprintf_s(infoBuf, "NOTES: %d   |   TIME: %d:%02d   |   %s", sel.noteCount, durMin, durSec, sel.hasMp4 ? "MP4 PV" : "GRID STAGE");
 				renderer.Font().DrawBorder(*font, infoBuf, ScaledTextTransform(vec2(970.0f, 425.0f), 0.68f), vec3(0.85f, 0.94f, 1.0f));
-				sprintf_s(infoBuf, "[TAB] TAP MODE: %s   [B] AUTOPLAY: %s   [H/N/U] MODS: %s%s%s",
-					data.modifiers.tapMode ? "ON" : "OFF",
+				sprintf_s(infoBuf, "[TAB] CLASSIC: %s   [B] AUTOPLAY: %s   [H/N/U] MODS: %s%s%s",
+					data.settings.classicControls ? "ON" : "OFF",
 					data.autoplay ? "ON" : "OFF",
 					data.modifiers.hiSpeed ? "HI-SPD " : "",
 					data.modifiers.hidden ? "HID " : "",
@@ -3827,12 +4920,16 @@ namespace Comfy::Studio::Editor
 		std::future<std::unique_ptr<SprSet>> sprMixGameCommonFuture = LoadOptionalAsync<SprSet>("dev_rom/2d_mix/spr_gam_cmn.farc<spr_gam_cmn.bin>");
 		std::future<std::unique_ptr<AetSet>> aetGameFuture = IO::File::LoadAsync<AetSet>("dev_rom/2d/aet_ps4_game.bin");
 		std::future<std::unique_ptr<SprSet>> sprGameFuture = IO::File::LoadAsync<SprSet>("dev_rom/2d/spr_ps4_game.farc<spr_ps4_game.bin>");
+		std::future<std::unique_ptr<AetSet>> aetNswGameFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_nswgam_game.bin");
+		std::future<std::unique_ptr<SprSet>> sprNswGameFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_nswgam_game.farc<spr_nswgam_game.bin>");
 		std::future<std::unique_ptr<SprSet>> sprFont36Future = IO::File::LoadAsync<SprSet>("dev_rom/2d/spr_fnt_36.farc<spr_fnt_36.bin>");
 		std::future<std::unique_ptr<FontMap>> fontMapFuture = IO::File::LoadAsync<FontMap>("dev_rom/fontmap.farc<fontmap.bin>");
 		std::future<std::unique_ptr<AetSet>> aetAdvFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_ps4_adv.bin");
 		std::future<std::unique_ptr<SprSet>> sprAdvFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_ps4_adv.farc<spr_ps4_adv.bin>");
 		std::future<std::unique_ptr<AetSet>> aetMenuFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_ps4_menu.bin");
 		std::future<std::unique_ptr<SprSet>> sprMenuFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_ps4_menu.farc<spr_ps4_menu.bin>");
+		std::future<std::unique_ptr<AetSet>> aetSongSortFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_nswgam_songselector.bin");
+		std::future<std::unique_ptr<SprSet>> sprSongSortFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_nswgam_songselector.farc<spr_nswgam_songselector.bin>");
 		std::future<std::unique_ptr<AetSet>> aetCmnBgFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_nswgam_cmnbg.bin");
 		std::future<std::unique_ptr<SprSet>> sprCmnBgFuture = LoadOptionalAsync<SprSet>("dev_rom/2d/spr_nswgam_cmnbg.farc<spr_nswgam_cmnbg.bin>");
 		std::future<std::unique_ptr<AetSet>> aetOptFuture = LoadOptionalAsync<AetSet>("dev_rom/2d/aet_nswgam_option.bin");
@@ -3849,8 +4946,16 @@ namespace Comfy::Studio::Editor
 		mutable bool hasAppliedCommon = false;
 		std::unique_ptr<AetSet> aetGame = nullptr;
 		std::unique_ptr<SprSet> sprGame = nullptr;
+		std::unique_ptr<AetSet> aetNswGame = nullptr;
+		std::unique_ptr<SprSet> sprNswGame = nullptr;
 		std::unique_ptr<SprSet> sprFont36 = nullptr;
 		mutable bool frontendExtrasLoaded = false;
+		mutable bool customIconsLoaded = false;
+		mutable std::unique_ptr<Graphics::Tex> customBackTex, customPauseTex, classicPadCircleTex;
+		mutable std::unique_ptr<Graphics::Tex> modClosedTex, modOpenedPanelTex;
+		mutable std::unique_ptr<Graphics::Tex> modAutoOnTex, modAutoOffTex, modNoFailOnTex, modNoFailOffTex;
+		mutable std::unique_ptr<Graphics::Tex> diffDefaultTex, diffExtraTex, coverPlateTex, creditsTex;
+		mutable PortableDsc::PortableTrueTypeFont rodinFont;
 		mutable i32 frontendSongId = -2;
 		mutable std::string frontendSongRoot;
 		mutable std::unique_ptr<SprSet> frontendSong, frontendModule, frontendFtOption;
@@ -3863,6 +4968,8 @@ namespace Comfy::Studio::Editor
 		std::unique_ptr<SprSet> sprAdv = nullptr;
 		std::unique_ptr<AetSet> aetMenu = nullptr;
 		std::unique_ptr<SprSet> sprMenu = nullptr;
+		std::unique_ptr<AetSet> aetSongSort = nullptr;
+		std::unique_ptr<SprSet> sprSongSort = nullptr;
 		std::unique_ptr<AetSet> aetCmnBg = nullptr;
 		std::unique_ptr<SprSet> sprCmnBg = nullptr;
 		std::unique_ptr<AetSet> aetOpt = nullptr;
@@ -3921,7 +5028,16 @@ namespace Comfy::Studio::Editor
 				ButtonShadowsBlack, ButtonShadowsBlackFrag, ButtonShadowsWhite, ButtonShadowsWhiteFrag;
 			std::array<std::shared_ptr<Aet::Layer>, 4> TouchPads;
 			std::shared_ptr<Aet::Layer> TapEffect;
+			struct IconStyleLayers
+			{
+				std::array<std::shared_ptr<Aet::Layer>, 4>
+					Targets, TargetsSync, TargetsHold, TargetsSyncHold,
+					TargetsChance, TargetsChanceHold, TargetsChanceSync, TargetsChanceSyncHold,
+					Buttons, ButtonsSync, ButtonShadowsBlack, ButtonShadowsWhite, TouchPads;
+			};
+			std::array<IconStyleLayers, 4> IconSets;
 		};
+		mutable PortableDsc::NoteIconStyle activeIconStyle = PortableDsc::NoteIconStyle::PlayStation;
 
 		struct LayerCache : GameCommonLayerCache
 		{
@@ -3957,8 +5073,9 @@ namespace Comfy::Studio::Editor
 				MenuBgFT, MenuBgF, MenuBgT, MenuDecoFT, MenuDecoF, MenuDecoT,
 				MenuHeaderFT, MenuHeaderF, MenuHeaderT, MenuFooter, MenuListIn,
 				GameHeaderFT, GameHeaderF, GameHeaderT, GameFooter,
-				SongBelt, SortBase, SortName, SongListLoop, UserInfo, SettingBase01,
+				SongBelt, SongBeltExtra, SortBase, SortName, SortSetName, SortSetLevel, SortSetClear, SongListLoop, UserInfo, SettingBase01, ConfStartBtnGame,
 				OptTopMenuLoopFT, OptTopMenuLoopF, OptTopMenuLoopT, OptFooterFT, OptFooterF, OptFooterT;
+			std::array<std::shared_ptr<Aet::Layer>, 12> SortNames;
 			std::array<std::shared_ptr<Aet::Layer>, 6>
 				MenuChara, MenuPlate, MenuPlateSelFT, MenuPlateSelF, MenuPlateSelT, MenuTxt, OptTopButtons;
 			std::array<std::shared_ptr<Aet::Layer>, 8> OptSubmenuRows;
@@ -3995,6 +5112,8 @@ namespace Comfy::Studio::Editor
 		{
 			Spr* ButtonTrail;
 			Spr* ButtonSyncLine;
+			std::array<std::array<Spr*, 4>, 4> TapPadOff {};
+			std::array<std::array<Spr*, 4>, 4> TapPadOn {};
 			Spr* GaugeEdgeNormal;
 			Spr* GaugeMidNormal;
 			Spr* GaugeEdgeBlue;
@@ -4064,7 +5183,11 @@ namespace Comfy::Studio::Editor
 		std::unordered_map<const TargetRenderHelper*, std::function<bool(Render::Renderer2D&)>> g_waiters;
 		std::unordered_map<const TargetRenderHelper*, std::function<bool(Render::Renderer2D&)>> g_reloaders;
 		std::unordered_map<const TargetRenderHelper*, std::function<void(Render::Renderer2D&, bool)>> g_mixModeSetters;
+		std::unordered_map<const TargetRenderHelper*, std::function<void(PortableDsc::NoteIconStyle)>> g_iconStyleSetters;
+		std::unordered_map<const TargetRenderHelper*, std::function<void(Render::Renderer2D&, f32)>> g_chanceSuccessDrawers;
 		std::unordered_map<const TargetRenderHelper*, std::function<void(Render::Renderer2D&, const PortableDsc::ArcadeHUDData&)>> g_arcadeHudDrawers;
+		std::unordered_map<const TargetRenderHelper*, std::function<void(Render::Renderer2D&, const PortableDsc::ArcadeHUDData&)>> g_touchControlsDrawers;
+		std::unordered_map<const TargetRenderHelper*, std::function<void(Render::Renderer2D&, const PortableDsc::AdaptiveViewport&, const std::array<bool, 4>&)>> g_tapModeDrawers;
 		std::unordered_map<const TargetRenderHelper*, std::function<void(Render::Renderer2D&, const PortableDsc::RenderPauseMenu&)>> g_pauseMenuDrawers;
 		std::unordered_map<const TargetRenderHelper*, std::function<void(Render::Renderer2D&, const PortableDsc::RenderResultMenu&)>> g_resultMenuDrawers;
 		std::unordered_map<const TargetRenderHelper*, std::function<void(Render::Renderer2D&, const PortableDsc::RenderFrontendData&)>> g_frontendDrawers;
@@ -4075,6 +5198,8 @@ namespace Comfy::Studio::Editor
 	TargetRenderHelper::TargetRenderHelper() : impl(std::make_unique<Impl>())
 	{
 		g_arcadeHudDrawers[this] = [raw = impl.get()](Render::Renderer2D& r, const PortableDsc::ArcadeHUDData& h) { raw->DrawArcadeHUD(r, h); };
+		g_touchControlsDrawers[this] = [raw = impl.get()](Render::Renderer2D& r, const PortableDsc::ArcadeHUDData& h) { raw->DrawGameplayTouchControls(r, h); };
+		g_tapModeDrawers[this] = [raw = impl.get()](Render::Renderer2D& r, const PortableDsc::AdaptiveViewport& vp, const std::array<bool, 4>& p) { raw->DrawTapModeOverlay(r, vp, p); };
 		g_pauseMenuDrawers[this] = [raw = impl.get()](Render::Renderer2D& r, const PortableDsc::RenderPauseMenu& m) { raw->DrawPauseMenu(r, m); };
 		g_resultMenuDrawers[this] = [raw = impl.get()](Render::Renderer2D& r, const PortableDsc::RenderResultMenu& m) { raw->DrawResultMenu(r, m); };
 		g_frontendDrawers[this] = [raw = impl.get()](Render::Renderer2D& r, const PortableDsc::RenderFrontendData& d) { raw->DrawFrontendUI(r, d); };
@@ -4083,13 +5208,19 @@ namespace Comfy::Studio::Editor
 		g_waiters[this] = [raw = impl.get()](Render::Renderer2D& r) { return raw->WaitUntilLoaded(r); };
 		g_reloaders[this] = [raw = impl.get()](Render::Renderer2D& r) { return raw->ReloadAssets(r); };
 		g_mixModeSetters[this] = [raw = impl.get()](Render::Renderer2D& r, bool enabled) { raw->ApplyGameCommonMode(enabled, &r); };
+		g_iconStyleSetters[this] = [raw = impl.get()](PortableDsc::NoteIconStyle style) { raw->ApplyIconStyle(style); };
+		g_chanceSuccessDrawers[this] = [raw = impl.get()](Render::Renderer2D& r, f32 elapsed) { raw->DrawChanceSuccessBanner(r, elapsed); };
 	}
 	TargetRenderHelper::~TargetRenderHelper()
 	{
 		g_waiters.erase(this);
 		g_reloaders.erase(this);
 		g_mixModeSetters.erase(this);
+		g_iconStyleSetters.erase(this);
+		g_chanceSuccessDrawers.erase(this);
 		g_arcadeHudDrawers.erase(this);
+		g_touchControlsDrawers.erase(this);
+		g_tapModeDrawers.erase(this);
 		g_pauseMenuDrawers.erase(this);
 		g_resultMenuDrawers.erase(this);
 		g_frontendDrawers.erase(this);
@@ -4125,6 +5256,25 @@ namespace Comfy::Studio::Editor
 
 namespace Comfy::PortableDsc
 {
+	void DrawTapModeOverlay(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		const AdaptiveViewport& vp,
+		const std::array<bool, 4>& lanePressed)
+	{
+		if (auto it = Studio::Editor::g_tapModeDrawers.find(&renderHelper); it != Studio::Editor::g_tapModeDrawers.end())
+			it->second(renderer, vp, lanePressed);
+	}
+
+	void DrawGameplayTouchControls(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		const ArcadeHUDData& hud)
+	{
+		if (auto it = Studio::Editor::g_touchControlsDrawers.find(&renderHelper); it != Studio::Editor::g_touchControlsDrawers.end())
+			it->second(renderer, hud);
+	}
+
 	void DrawArcadeHUD(
 		Render::Renderer2D& renderer,
 		const Studio::Editor::TargetRenderHelper& renderHelper,
@@ -4177,6 +5327,23 @@ namespace Comfy::PortableDsc
 	{
 		if (auto it = Studio::Editor::g_mixModeSetters.find(&renderHelper); it != Studio::Editor::g_mixModeSetters.end())
 			it->second(renderer, enabled);
+	}
+
+	void SetTargetRenderHelperIconStyle(
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		NoteIconStyle style)
+	{
+		if (auto it = Studio::Editor::g_iconStyleSetters.find(&renderHelper); it != Studio::Editor::g_iconStyleSetters.end())
+			it->second(style);
+	}
+
+	void DrawChanceSuccessBanner(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		f32 elapsedSeconds)
+	{
+		if (auto it = Studio::Editor::g_chanceSuccessDrawers.find(&renderHelper); it != Studio::Editor::g_chanceSuccessDrawers.end())
+			it->second(renderer, elapsedSeconds);
 	}
 
 	double GetFrontendExitDuration(const Studio::Editor::TargetRenderHelper& helper, const RenderFrontendData& data)

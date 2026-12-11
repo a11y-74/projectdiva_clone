@@ -117,7 +117,6 @@ int main(int argc, char** argv)
 	hud.ExcellentBorderPercent = 95.0;
 	hud.EvaluatedPercent = 85.0;
 	hud.OnClearPace = true;
-	hud.Modifiers.tapMode = true;
 	hud.CurrentLyric = "Test lyric line in standard PS4 HUD";
 
 	ChromeState gameplay;

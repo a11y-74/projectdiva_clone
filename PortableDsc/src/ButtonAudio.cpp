@@ -63,7 +63,17 @@ namespace Comfy::PortableDsc
     void ButtonAudio::Start(Voice& voice, const std::string& name, float volume, double position, bool loop)
     {
         voice = {};
-        const auto found = sounds.find(name);
+        auto found = sounds.find(name);
+        if (found == sounds.end() && name == "se_ft_game_chance_success_01")
+        {
+            for (const char* fb : {
+                "se_ft_game_chance_success", "se_ft_chance_success_01", "se_ft_chance_success",
+                "se_ft_result_rankgage_up_01" })
+            {
+                found = sounds.find(fb);
+                if (found != sounds.end()) break;
+            }
+        }
         if (found == sounds.end() || found->second->Duration() <= 0.0) return;
         voice.source = found->second;
         voice.position = position;

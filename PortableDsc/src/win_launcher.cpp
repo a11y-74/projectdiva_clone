@@ -1,4 +1,4 @@
-#include "ChartImport.h"
+﻿#include "ChartImport.h"
 #include "PlayPairs.h"
 #include "PlaySession.h"
 #include "ButtonAudio.h"
@@ -6,6 +6,8 @@
 #include "PortableSfxEngine.h"
 #include "PortableRenderer2D.h"
 #include "PortableRenderSession.h"
+#include "RecordStore.h"
+#include "SettingsStore.h"
 #include "ModSongPack.h"
 #include "PortablePath.h"
 #include "Database/Game/GmPvListDB.h"
@@ -29,6 +31,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -234,7 +237,7 @@ namespace
 		WinAudioEngine audioEngine;
 		MfVideoDecoder videoDecoder;
 		WinGamepad gamepad;
-		std::array<bool, 12> padSlotHeld {};
+		std::array<bool, 16> padSlotHeld {};
 		int padActiveSlideDir = 0; // -1 left, 0 none, +1 right
 
 		std::shared_ptr<DesktopGlRender2DBackend> glBackend;
@@ -259,8 +262,14 @@ namespace
 		int mouseSlideId = -1;
 		bool mouseTouchSwipeActive = false;
 		float touchDragLastX = 0.0f;
+		double lastPauseTapWall = -10.0;
+		bool songDragActive = false;
+		bool songDragMoved = false;
+		float songDragLastY = 0.0f;
+		float songDragAccumY = 0.0f;
+		vec2 songDragDownWorld {};
 
-		enum class AppScreen : u8 { Title, MainMenu, SongSelect, Options, Loading, Playing };
+		enum class AppScreen : u8 { Title, MainMenu, SongSelect, Options, Loading, Playing, Customization };
 		struct CatalogSong
 		{
 			struct Variant {
@@ -275,6 +284,10 @@ namespace
 			std::array<Variant, 5> variants;
 			std::map<int, std::string> lyrics, lyricsEnglish;
 			std::string titleJapanese, titleEnglish;
+			std::string defaultVocalName, defaultVocalNameEnglish;
+			std::vector<ModSong::AlternateSong> alternateSongs;
+			double previewStart = -1.0;
+			double previewDuration = 25.0;
 		};
 		AppScreen appScreen = AppScreen::Title;
 		AppScreen optionsReturnScreen = AppScreen::MainMenu;
@@ -285,6 +298,7 @@ namespace
 		i32 mainMenuCursor = 0;
 		i32 songCursor = 0;
 		i32 optionCursor = 0;
+		i32 customCursor = 0;
 		double frontendAnimElapsed = 0.0;
 		double frontendSelectionElapsed = 0.0;
 		i32 frontendSelectionDirection = 0;
@@ -299,12 +313,92 @@ namespace
 		bool loadingChartLoaded = false;
 		bool loadingHasCatalogEntry = false;
 		CatalogSong loadingSong {};
+		bool modifiersOpen = false;
+		f32 modifiersOpenAnim = 0.0f;
 		GameModifiers modifiers {};
 		std::vector<CatalogSong> allCatalog;
 		std::vector<CatalogSong> catalog;
+		std::shared_ptr<SongAudioBuffer> menuBgmBuffer;
+		std::shared_ptr<SongAudioBuffer> resultBgmBuffer;
+		std::shared_ptr<SongAudioBuffer> resultFailBgmBuffer;
+		std::shared_ptr<SongAudioBuffer> currentSongBuffer;
+		bool menuBgmActive = false;
+		bool resultBgmActive = false;
+		std::string activePreviewPath;
+		std::string pendingPreviewPath;
+		double pendingPreviewStart = -1.0;
+		double pendingPreviewDuration = 25.0;
+		std::future<std::shared_ptr<SongAudioBuffer>> previewLoadFuture;
+		std::string previewLoadingPath;
+		std::vector<std::pair<std::string, std::shared_ptr<SongAudioBuffer>>> previewCache;
 		std::vector<std::string> modRoots;
 		i32 selectedDifficulty = 3;
 		i32 sortMode = 0; // Name, selected difficulty level, PV ID.
+		i32 alphabetGroup = 0; // 0=ALL, 1..10=A-B..1-9, 11=FAV
+		i32 alternateIndex = 0;
+		i32 alternatePvId = -1;
+		std::string alternateRoot;
+		RecordStore recordStore { "records.tsv" };
+		FavoriteStore favoriteStore { "favorites.txt" };
+		SettingsStore settingsStore { "settings.cfg" };
+		double lastFrameWall = 0.0;
+		bool resultRecorded = false;
+
+		void SaveSettings() const
+		{
+			PersistedSettings ps {};
+			ps.language = uiLanguage;
+			ps.theme = gameTheme;
+			ps.pause = globalSettings;
+			ps.pause.language = uiLanguage;
+			ps.autoplay = autoplay;
+			ps.noFail = modifiers.noFail;
+			settingsStore.Save(ps);
+		}
+
+		void LoadSavedSettings()
+		{
+			PersistedSettings ps {};
+			ps.language = uiLanguage;
+			ps.theme = gameTheme;
+			ps.pause = globalSettings;
+			ps.autoplay = autoplay;
+			ps.noFail = modifiers.noFail;
+			if (!settingsStore.Load(ps))
+				return;
+			globalSettings = ps.pause;
+			modifiers.tapMode = globalSettings.tapMode;
+			modifiers.noFail = ps.noFail;
+			autoplay = ps.autoplay;
+			gameTheme = ps.theme;
+			if (renderHelper)
+				renderHelper->SetGameTheme(gameTheme);
+			if (ps.language != uiLanguage)
+				SetUiLanguage(ps.language);
+			SyncGlobalVolumes();
+			ApplyCustomization();
+		}
+
+		// Sub-frame Click Between Frames (CBF) timestamp: reads live QPC-interpolated
+		// audio clock minus Windows message arrival age so inputs between frames are
+		// judged at their true arrival time rather than quantized to 60Hz video frames.
+		double LiveInputChartTime(DWORD msgTime = 0) const
+		{
+			if (!transportPlaying) return chartTime;
+			double ageSec = 0.0;
+			if (msgTime != 0)
+			{
+				const DWORD nowMs = GetTickCount();
+				const DWORD diffMs = nowMs - msgTime;
+				if (diffMs < 50u)
+					ageSec = std::clamp(static_cast<double>(diffMs) * 0.001, 0.0, 0.025);
+			}
+			const double timingSec = EffectiveTimingOffsetSeconds();
+			if (hasSongAudio && songStarted)
+				return audioEngine.GetSongSeconds() - songOffset + timingSec - ageSec;
+			const double dtSinceFrame = (lastFrameWall > 0.0) ? std::clamp(WallSeconds() - lastFrameWall, 0.0, 0.05) : 0.0;
+			return chartTime + dtSinceFrame - ageSec;
+		}
 
 		void RebuildFilteredCatalog(bool keepCurrentPv = true)
 		{
@@ -313,8 +407,24 @@ namespace
 			catalog.clear();
 			for (const auto& row : allCatalog)
 			{
-				if (row.ui.availableDifficulties[selectedDifficulty])
-					catalog.push_back(row);
+				if (!row.ui.availableDifficulties[selectedDifficulty])
+					continue;
+				const bool isFav = favoriteStore.Contains(row.ui.pvId, row.ui.artworkRoot);
+				if (sortMode == 0 && alphabetGroup == 11 && !isFav)
+					continue;
+				if (sortMode == 0 && alphabetGroup >= 1 && alphabetGroup <= 10 &&
+					AlphabetGroupForTitle(row.ui.displayTitle) != alphabetGroup)
+					continue;
+				CatalogSong copy = row;
+				copy.ui.isFavorite = isFav;
+				if (const auto* rec = recordStore.Find(copy.ui.pvId, selectedDifficulty))
+				{
+					copy.ui.hasRecord = true;
+					copy.ui.bestScore = rec->bestScore;
+					copy.ui.bestPercent = rec->bestPercent;
+					copy.ui.clearRank = rec->clearRank;
+				}
+				catalog.push_back(std::move(copy));
 			}
 			ApplyCatalogDifficulty();
 			SortCatalog();
@@ -512,6 +622,14 @@ namespace
 					item.ui.artworkRoot = root;
 					item.titleJapanese = song.title;
 					item.titleEnglish = song.titleEnglish;
+					item.defaultVocalName = song.defaultVocalName;
+					item.defaultVocalNameEnglish = song.defaultVocalNameEnglish;
+					for (const auto& alt : song.alternateSongs) {
+						if (!alt.audio.empty() && fs::is_regular_file(PathFromUtf8(alt.audio), ec))
+							item.alternateSongs.push_back(alt);
+					}
+					item.previewStart = song.previewStart;
+					item.previewDuration = song.previewDuration;
 					item.ui.displayTitle = uiLanguage == UiLanguage::English && !song.titleEnglish.empty() ? song.titleEnglish : song.title;
 					item.lyrics = song.lyrics;
 					item.lyricsEnglish = song.lyricsEnglish;
@@ -582,6 +700,65 @@ namespace
 			TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
 		}
 
+		const CatalogSong* CurrentSong() const
+		{
+			if (songCursor < 0 || songCursor >= static_cast<i32>(catalog.size())) return nullptr;
+			return &catalog[songCursor];
+		}
+
+		void SyncAlternateForCurrentSong()
+		{
+			const auto* cur = CurrentSong();
+			if (!cur) { alternateIndex = 0; alternatePvId = -1; alternateRoot.clear(); return; }
+			if (alternatePvId != cur->ui.pvId || alternateRoot != cur->ui.artworkRoot)
+			{
+				alternatePvId = cur->ui.pvId;
+				alternateRoot = cur->ui.artworkRoot;
+				alternateIndex = 0;
+			}
+			const int total = static_cast<int>(cur->alternateSongs.size()) + 1;
+			alternateIndex = ((alternateIndex % total) + total) % total;
+		}
+
+		void CycleAlternateSong(int dir)
+		{
+			SyncAlternateForCurrentSong();
+			const auto* cur = CurrentSong();
+			if (!cur || cur->alternateSongs.empty()) return;
+			const int total = static_cast<int>(cur->alternateSongs.size()) + 1;
+			alternateIndex = ((alternateIndex + (dir < 0 ? -1 : 1)) % total + total) % total;
+			TriggerUiSfx("se_ft_music_selector_select_01");
+		}
+
+		std::string ActiveSongAudioPath(const CatalogSong& row) const
+		{
+			if (alternatePvId == row.ui.pvId && alternateRoot == row.ui.artworkRoot &&
+				alternateIndex > 0 && alternateIndex <= static_cast<i32>(row.alternateSongs.size()))
+				return row.alternateSongs[alternateIndex - 1].audio;
+			return row.songPath;
+		}
+
+		std::string ActiveAlternateLabel() const
+		{
+			const auto* cur = CurrentSong();
+			if (!cur || cur->alternateSongs.empty()) return {};
+			const int idx = (alternatePvId == cur->ui.pvId && alternateRoot == cur->ui.artworkRoot)
+				? std::clamp<int>(alternateIndex, 0, static_cast<int>(cur->alternateSongs.size()))
+				: 0;
+			const bool useEn = (uiLanguage != UiLanguage::Japanese);
+			if (idx == 0)
+			{
+				const std::string& v = useEn && !cur->defaultVocalNameEnglish.empty()
+					? cur->defaultVocalNameEnglish : cur->defaultVocalName;
+				return v.empty() ? "Original" : v;
+			}
+			const auto& alt = cur->alternateSongs[idx - 1];
+			const std::string& v = useEn && !alt.vocalNameEnglish.empty() ? alt.vocalNameEnglish : alt.vocalName;
+			if (!v.empty()) return v;
+			const std::string& n = useEn && !alt.nameEnglish.empty() ? alt.nameEnglish : alt.name;
+			return n.empty() ? ("Cover " + std::to_string(idx)) : n;
+		}
+
 		RenderFrontendData FrontendData() const
 		{
 			RenderFrontendData data;
@@ -589,6 +766,7 @@ namespace
 			case AppScreen::MainMenu: data.mode = FrontendMode::MainMenu; break;
 			case AppScreen::SongSelect: data.mode = FrontendMode::SongSelect; break;
 			case AppScreen::Options: data.mode = FrontendMode::Options; break;
+			case AppScreen::Customization: data.mode = FrontendMode::Customization; break;
 			case AppScreen::Loading: data.mode = FrontendMode::Loading; break;
 			default: data.mode = FrontendMode::Title; break;
 			}
@@ -598,7 +776,24 @@ namespace
 			data.songCursor = songCursor;
 			data.selectedDifficulty = selectedDifficulty;
 			data.sortMode = sortMode;
+			data.alphabetGroup = alphabetGroup;
+			data.showAlphabetTabs = true;
+			data.selectedFavorite = (songCursor >= 0 && songCursor < static_cast<i32>(catalog.size())) && catalog[songCursor].ui.isFavorite;
+			data.alternateSongLabel = ActiveAlternateLabel();
 			data.optionCursor = optionCursor;
+			data.customCursor = customCursor;
+			if (!devRomSfx.buttonNames.empty()) {
+				const size_t bi = std::clamp<size_t>(static_cast<size_t>(globalSettings.hitSoundIndex), 0, devRomSfx.buttonNames.size() - 1);
+				data.hitSoundLabel = devRomSfx.buttonNames[bi];
+			}
+			if (!devRomSfx.slideNames.empty()) {
+				const size_t si = std::clamp<size_t>(static_cast<size_t>(globalSettings.slideSoundIndex), 0, devRomSfx.slideNames.size() - 1);
+				data.slideSoundLabel = devRomSfx.slideNames[si];
+			}
+			if (!devRomSfx.chainSlideNames.empty()) {
+				const size_t ci = std::clamp<size_t>(static_cast<size_t>(globalSettings.chainSlideSoundIndex), 0, devRomSfx.chainSlideNames.size() - 1);
+				data.chainSlideSoundLabel = devRomSfx.chainSlideNames[ci][0];
+			}
 			data.loadingPvId = loadingSong.ui.pvId;
 			data.loadingArtworkRoot = loadingSong.ui.artworkRoot;
 			data.loadingSongTitle = loadingSong.ui.displayTitle;
@@ -615,6 +810,19 @@ namespace
 			data.selectionDirection = frontendSelectionDirection;
 			data.exiting = frontendExiting;
 			data.exitElapsed = frontendExitElapsed;
+			data.showMobileNav = true;
+			data.modifiersOpen = modifiersOpen;
+			data.modifiersOpenAnim = modifiersOpenAnim;
+			if (hwnd)
+			{
+				RECT rc {};
+				GetClientRect(hwnd, &rc);
+				const auto vp = AdaptiveViewport::FromFramebuffer(std::max<i32>(1, rc.right - rc.left), std::max<i32>(1, rc.bottom - rc.top));
+				data.viewportLeft = vp.left;
+				data.viewportRight = vp.right;
+				data.viewportTop = vp.top;
+				data.viewportBottom = vp.bottom;
+			}
 			for (const auto& row : catalog) data.songs.push_back(row.ui);
 			return data;
 		}
@@ -661,6 +869,11 @@ namespace
 			return result;
 		}
 
+		static bool ShouldPlayMenuBgm(AppScreen s)
+		{
+			return s == AppScreen::MainMenu || s == AppScreen::Options || s == AppScreen::Customization;
+		}
+
 		void CommitEnterScreen(AppScreen target)
 		{
 			if (appScreen == AppScreen::Playing && session)
@@ -669,13 +882,21 @@ namespace
 				modifiers = session->Modifiers();
 				uiLanguage = globalSettings.language;
 			}
-			audioEngine.SetSongPlaying(false);
-			audioEngine.SetSong(nullptr);
+			const bool keepMenuBgm = ShouldPlayMenuBgm(appScreen) && ShouldPlayMenuBgm(target) && menuBgmActive;
+			if (!keepMenuBgm)
+			{
+				audioEngine.SetSongPlaying(false);
+				audioEngine.SetSong(nullptr);
+				menuBgmActive = false;
+			}
+			resultBgmActive = false;
+			currentSongBuffer.reset();
 			videoDecoder.Close();
 			transportPlaying = false;
 			mousePressId = -1;
 			mouseSlideId = -1;
 			mouseTouchSwipeActive = false;
+			lastPauseTapWall = -10.0;
 			padSlotHeld.fill(false);
 			appScreen = target;
 			frontendAnimElapsed = 0.0;
@@ -708,6 +929,9 @@ namespace
 		{
 			audioEngine.SetSongPlaying(false);
 			audioEngine.SetSong(nullptr);
+			menuBgmActive = false;
+			resultBgmActive = false;
+			currentSongBuffer.reset();
 			videoDecoder.Close();
 			transportPlaying = false;
 			if (catalogEntry)
@@ -750,13 +974,15 @@ namespace
 				}
 			}
 			songCursor = std::clamp(songCursor, 0, static_cast<i32>(catalog.size()) - 1);
+			SyncAlternateForCurrentSong();
 			const auto& sel = catalog[songCursor];
+			const std::string chosenAudio = ActiveSongAudioPath(sel);
 			if (!bypassLoadingScreen)
 			{
-				BeginLoadingScreen(&sel, sel.chartPath, sel.songPath, sel.videoPath);
+				BeginLoadingScreen(&sel, sel.chartPath, chosenAudio, sel.videoPath);
 				return true;
 			}
-			if (!LoadChartBundle(sel.chartPath, sel.songPath, sel.videoPath, &sel, true))
+			if (!LoadChartBundle(sel.chartPath, chosenAudio, sel.videoPath, &sel, true))
 				return false;
 			appScreen = AppScreen::Playing;
 			return true;
@@ -809,12 +1035,20 @@ namespace
 
 			audioEngine.SetSongPlaying(false);
 			audioEngine.SetSong(nullptr);
+			resultBgmActive = false;
+			currentSongBuffer.reset();
+			menuBgmActive = false;
+			activePreviewPath.clear();
+			pendingPreviewPath.clear();
 			hasSongAudio = false;
+			double songAudioDurationSec = 0.0;
 			if (!currentSongPath.empty())
 			{
 				auto songBuf = std::make_shared<SongAudioBuffer>();
 				if (songBuf->LoadOggFile(currentSongPath))
 				{
+					songAudioDurationSec = songBuf->DurationSeconds();
+					currentSongBuffer = songBuf;
 					audioEngine.SetSong(songBuf);
 					hasSongAudio = true;
 				}
@@ -836,11 +1070,13 @@ namespace
 
 			session = std::make_unique<PlaySession>(
 				std::move(pairs), displayTitle, catalogEntry ? catalogEntry->ui.difficulty : static_cast<i32>(nameInfo.difficulty), duration);
+			if (hasSongAudio && songAudioDurationSec > 0.0)
+				session->SetSongAudioDuration(std::max(0.0, songAudioDurationSec - songOffset));
 			if (catalogEntry)
 				session->SetArtworkInfo(catalogEntry->ui.pvId, catalogEntry->ui.artworkRoot);
 			session->SetAutoplay(autoplay);
-			globalSettings.tapMode = modifiers.tapMode;
 			globalSettings.language = uiLanguage;
+			globalSettings.tapMode = modifiers.tapMode;
 			session->SetSettings(globalSettings);
 			session->SetModifiers(modifiers);
 			session->SetLyrics(LoadSidecarLyrics(chartPath, imported.lyrics));
@@ -854,6 +1090,7 @@ namespace
 			}
 			renderHelperEx = Studio::Editor::TargetRenderHelperEx{};
 			chartTime = 0.0;
+			resultRecorded = false;
 			transportPlaying = enterPlaying;
 			songStarted = false;
 			vocalActive = true;
@@ -861,18 +1098,29 @@ namespace
 			if (videoDecoder.IsOpen())
 				videoDecoder.SetTargetTime(movieOffset);
 			if (enterPlaying)
-				appScreen = AppScreen::Playing;
-
-			for (size_t i = 0; i < catalog.size(); ++i)
 			{
-				if (ToLowerAscii(catalog[i].chartPath) == ToLowerAscii(chartPath))
-				{
-					songCursor = static_cast<i32>(i);
-					break;
-				}
+				appScreen = AppScreen::Playing;
+				ApplyCommands();
 			}
-
-			ApplyCommands();
+			else
+			{
+				// Still on Loading screen: seek to start position, keep audio strictly paused
+				// until Loading finishes (do NOT execute PlaySession's initial SetSongPlaying(true)).
+				session->ClearCommands();
+				transportPlaying = false;
+				const double startPos = chartTime + songOffset - EffectiveTimingOffsetSeconds();
+				if (hasSongAudio && startPos >= 0.0)
+				{
+					audioEngine.SeekSongSeconds(startPos);
+					songStarted = true;
+				}
+				else
+				{
+					audioEngine.SeekSongSeconds(0.0);
+					songStarted = false;
+				}
+				audioEngine.SetSongPlaying(false);
+			}
 			SyncAudioVolumes();
 			FlushSounds();
 			UpdateWindowTitle();
@@ -945,6 +1193,179 @@ namespace
 				audioEngine.TriggerSound(ev, now);
 		}
 
+		void LoadMenuBgm()
+		{
+			std::error_code ec;
+			const fs::path devRomPath = PathFromUtf8(devRomDir);
+			auto loadFirst = [&](const std::vector<fs::path>& paths) -> std::shared_ptr<SongAudioBuffer>
+			{
+				for (const auto& c : paths)
+				{
+					if (fs::is_regular_file(c, ec))
+					{
+						auto buf = std::make_shared<SongAudioBuffer>();
+						if (buf->LoadMediaFile(PathToUtf8(c)))
+							return buf;
+					}
+				}
+				return nullptr;
+			};
+			menuBgmBuffer = loadFirst({
+				devRomPath.parent_path() / L"menu_vox.mp3",
+				devRomPath / L"sound" / L"bgm" / L"menu_vox.mp3",
+				ExeDir() / L"menu_vox.mp3",
+				ExeDir().parent_path() / L"menu_vox.mp3",
+			});
+			resultBgmBuffer = loadFirst({
+				devRomPath.parent_path() / L"result_bgm.mp3",
+				devRomPath / L"sound" / L"bgm" / L"result_bgm.mp3",
+				ExeDir() / L"result_bgm.mp3",
+				ExeDir().parent_path() / L"result_bgm.mp3",
+			});
+			resultFailBgmBuffer = loadFirst({
+				devRomPath.parent_path() / L"result_fail_bgm.mp3",
+				devRomPath / L"sound" / L"bgm" / L"result_fail_bgm.mp3",
+				ExeDir() / L"result_fail_bgm.mp3",
+				ExeDir().parent_path() / L"result_fail_bgm.mp3",
+			});
+		}
+
+		void LoadCustomSfxOverrides()
+		{
+			std::error_code ec;
+			const fs::path devRomPath = PathFromUtf8(devRomDir);
+			const std::vector<fs::path> chanceCandidates = {
+				devRomPath.parent_path() / L"menu_sfx" / L"se_ft_game_chance_success_01.wav",
+				devRomPath.parent_path() / L"chance_success.wav",
+				devRomPath / L"sound" / L"se_ft_game_chance_success_01.wav",
+				ExeDir() / L"chance_success.wav",
+			};
+			for (const auto& c : chanceCandidates)
+			{
+				if (!fs::is_regular_file(c, ec)) continue;
+				std::ifstream in(c, std::ios::binary);
+				if (!in) continue;
+				std::vector<u8> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				if (!bytes.empty() && buttonAudio.LoadWav("se_ft_game_chance_success_01", bytes.data(), bytes.size(), 1.0f))
+					break;
+			}
+		}
+
+		void PlayPreviewBufferNow(const std::string& path, const std::shared_ptr<SongAudioBuffer>& buf)
+		{
+			if (!buf || buf->totalFrames == 0) return;
+			audioEngine.SetSongPlaying(false);
+			audioEngine.SetSong(buf);
+			audioEngine.SetLoopRange(true, 0.0, buf->DurationSeconds());
+			audioEngine.SeekSongSeconds(0.0);
+			audioEngine.SetSongPlaying(true);
+			activePreviewPath = path;
+		}
+
+		void UpdateFrontendAudio(double)
+		{
+			if (appScreen == AppScreen::Loading || appScreen == AppScreen::Title)
+			{
+				if (menuBgmActive || !activePreviewPath.empty())
+				{
+					audioEngine.SetSongPlaying(false);
+					menuBgmActive = false;
+					activePreviewPath.clear();
+				}
+				pendingPreviewPath.clear();
+				return;
+			}
+
+			// MainMenu / Options / Customization -> play Future Tone Menu BGM (VOX by shu-t) seamlessly looping
+			if (ShouldPlayMenuBgm(appScreen))
+			{
+				pendingPreviewPath.clear();
+				activePreviewPath.clear();
+				if (menuBgmBuffer && (!menuBgmActive || !audioEngine.IsSongPlaying()))
+				{
+					audioEngine.SetSongPlaying(false);
+					audioEngine.SetSong(menuBgmBuffer);
+					audioEngine.SetLoopRange(true, 0.0, 0.0);
+					audioEngine.SeekSongSeconds(0.0);
+					audioEngine.SetSongPlaying(true);
+					menuBgmActive = true;
+				}
+				return;
+			}
+
+			// SongSelect -> INSTANT preview cutoff & immediate start of the newly selected song's preview
+			if (appScreen == AppScreen::SongSelect)
+			{
+				if (menuBgmActive)
+				{
+					audioEngine.SetSongPlaying(false);
+					menuBgmActive = false;
+				}
+				std::string wantPath;
+				double wantStart = -1.0;
+				double wantDur = 25.0;
+				if (songCursor >= 0 && songCursor < static_cast<i32>(catalog.size()))
+				{
+					SyncAlternateForCurrentSong();
+					const auto& row = catalog[songCursor];
+					wantPath = ActiveSongAudioPath(row);
+					wantStart = row.previewStart;
+					wantDur = row.previewDuration;
+				}
+				if (wantPath != pendingPreviewPath)
+				{
+					// Immediately cut the previous song's preview with zero tail!
+					audioEngine.SetSongPlaying(false);
+					activePreviewPath.clear();
+					pendingPreviewPath = wantPath;
+					pendingPreviewStart = wantStart;
+					pendingPreviewDuration = wantDur;
+					if (!wantPath.empty())
+					{
+						for (const auto& kv : previewCache)
+						{
+							if (kv.first == wantPath && kv.second)
+							{
+								PlayPreviewBufferNow(wantPath, kv.second);
+								return;
+							}
+						}
+					}
+				}
+
+				if (previewLoadFuture.valid() && previewLoadFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+				{
+					auto buf = previewLoadFuture.get();
+					const std::string loadedPath = previewLoadingPath;
+					previewLoadingPath.clear();
+					if (buf)
+					{
+						previewCache.erase(std::remove_if(previewCache.begin(), previewCache.end(),
+							[&](const auto& kv) { return kv.first == loadedPath; }), previewCache.end());
+						previewCache.push_back({ loadedPath, buf });
+						if (previewCache.size() > 16)
+							previewCache.erase(previewCache.begin());
+						if (loadedPath == pendingPreviewPath && appScreen == AppScreen::SongSelect)
+							PlayPreviewBufferNow(loadedPath, buf);
+					}
+				}
+
+				if (!pendingPreviewPath.empty() && pendingPreviewPath != activePreviewPath && pendingPreviewPath != previewLoadingPath &&
+					(!previewLoadFuture.valid() || previewLoadFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+				{
+					previewLoadingPath = pendingPreviewPath;
+					const std::string pathCopy = previewLoadingPath;
+					const double startCopy = pendingPreviewStart;
+					const double durCopy = std::max(12.0, pendingPreviewDuration);
+					previewLoadFuture = std::async(std::launch::async, [pathCopy, startCopy, durCopy]() -> std::shared_ptr<SongAudioBuffer> {
+						auto buf = std::make_shared<SongAudioBuffer>();
+						if (buf->LoadOggPreview(pathCopy, startCopy, durCopy)) return buf;
+						return nullptr;
+					});
+				}
+			}
+		}
+
 		void StepAndRender(double dt)
 		{
 			if (frontendExiting) {
@@ -978,13 +1399,22 @@ namespace
 						videoDecoder.WaitForFirstFrame(150);
 					transportPlaying = true;
 					appScreen = AppScreen::Playing;
+					if (hasSongAudio && songStarted)
+						audioEngine.SetSongPlaying(true);
 					UpdateWindowTitle();
 				}
 			}
 			if (appScreen != AppScreen::Playing)
 			{
+				UpdateFrontendAudio(dt);
 				frontendAnimElapsed += dt;
 				frontendSelectionElapsed += dt;
+				{
+					const f32 targetOpen = (appScreen == AppScreen::SongSelect && modifiersOpen) ? 1.0f : 0.0f;
+					const f32 step = static_cast<f32>(std::clamp(dt, 0.0, 0.1)) * 5.5f;
+					if (modifiersOpenAnim < targetOpen) modifiersOpenAnim = std::min(targetOpen, modifiersOpenAnim + step);
+					else if (modifiersOpenAnim > targetOpen) modifiersOpenAnim = std::max(targetOpen, modifiersOpenAnim - step);
+				}
 				RECT rc {};
 				GetClientRect(hwnd, &rc);
 				const i32 winW = std::max<i32>(1, rc.right - rc.left);
@@ -998,7 +1428,12 @@ namespace
 				renderTarget->Param.Clear = true;
 				renderTarget->Param.ClearColor = vec4(0.04f, 0.06f, 0.10f, 1.0f);
 
-				const auto fe = FrontendData();
+				const auto vp = AdaptiveViewport::FromFramebuffer(winW, winH);
+				auto fe = FrontendData();
+				fe.viewportLeft = vp.left;
+				fe.viewportRight = vp.right;
+				fe.viewportTop = vp.top;
+				fe.viewportBottom = vp.bottom;
 
 				renderer->Begin(camera, *renderTarget);
 				if (renderHelper)
@@ -1011,12 +1446,20 @@ namespace
 
 			if (session)
 			{
+				lastFrameWall = WallSeconds();
 				const double timingSec = EffectiveTimingOffsetSeconds();
 				if (transportPlaying)
 				{
 					if (hasSongAudio && songStarted)
 					{
-						chartTime = audioEngine.GetSongSeconds() - songOffset + timingSec;
+						const double audioSec = audioEngine.GetSongSeconds();
+						const double audioTime = audioSec - songOffset + timingSec;
+						const double audioDur = currentSongBuffer ? currentSongBuffer->DurationSeconds() : 0.0;
+						// Once audio reaches EOF, keep chartTime advancing smoothly on wall dt so Results ALWAYS trigger.
+						if (audioDur > 0.0 && audioSec >= audioDur - 0.03)
+							chartTime = std::max(audioTime, chartTime + dt);
+						else
+							chartTime = audioTime;
 					}
 					else
 					{
@@ -1030,11 +1473,50 @@ namespace
 					}
 				}
 
-				videoDecoder.SetTargetTime(chartTime + movieOffset);
+				// Hard-lock video to the audio-master media clock (independent of user hit-timing offset).
+				videoDecoder.SetTargetTime(chartTime - timingSec + movieOffset);
 				session->Update(chartTime, dt);
 				SyncAudioVolumes();
+				// Process PlaySession commands FIRST (so song-end/fail SetSongPlaying(false)
+				// runs BEFORE we start Result Clear / Result Fail BGM!).
+				ApplyCommands();
 				{
 					const auto& frame = session->Frame();
+					if (frame.resultMenu.active)
+					{
+						const bool lost = (frame.resultMenu.failed || !frame.resultMenu.cleared);
+						const auto& targetResultBgm = (lost && resultFailBgmBuffer) ? resultFailBgmBuffer : resultBgmBuffer;
+						if (targetResultBgm && (!resultBgmActive || !audioEngine.IsSongPlaying()))
+						{
+							audioEngine.SetSongPlaying(false);
+							audioEngine.SetSong(targetResultBgm);
+							audioEngine.SetLoopRange(true, 0.0, 0.0);
+							audioEngine.SeekSongSeconds(0.0);
+							audioEngine.SetSongPlaying(true);
+							resultBgmActive = true;
+						}
+						if (!resultRecorded && !frame.autoplay)
+						{
+							resultRecorded = true;
+							if (recordStore.Find(-999, 0) == nullptr) {} // ensure loaded
+							recordStore.RecordResult(frame.resultMenu.pvId, frame.resultMenu.difficulty,
+								frame.resultMenu.score, frame.resultMenu.cleared);
+							RebuildFilteredCatalog(true);
+						}
+					}
+					else
+					{
+						if (resultBgmActive)
+						{
+							// Leaving Result via Retry -> restore the song's audio buffer cleanly!
+							resultBgmActive = false;
+							audioEngine.SetSongPlaying(false);
+							audioEngine.SetSong(currentSongBuffer);
+							audioEngine.SetLoopRange(false, 0.0, 0.0);
+							songStarted = false;
+						}
+						resultRecorded = false;
+					}
 					if (frame.autoplay)
 					{
 						vocalActive = true;
@@ -1050,7 +1532,6 @@ namespace
 					}
 					audioEngine.SetVocalTargetGain(vocalActive ? 1.0f : 0.0f);
 				}
-				ApplyCommands();
 				FlushSounds();
 				const auto exitReq = session->TakeExitRequest();
 				if (exitReq == PlayExitRequest::ReturnPrePlayTest)
@@ -1068,10 +1549,11 @@ namespace
 			camera.CenterAndZoomToFit(vec2(1920.0f, 1080.0f));
 			camera.UpdateMatrices();
 
+			const bool inResultScreen = (session && session->Frame().resultMenu.active);
 			bool videoDrawn = false;
 			bool freshVideoFrame = false;
 			bool nv12Bt709 = true, nv12FullRange = false;
-			if (showVideo && videoDecoder.IsOpen())
+			if (!inResultScreen && showVideo && videoDecoder.IsOpen())
 			{
 				if (videoDecoder.CopyLatestNv12Frame(videoNv12, videoW, videoH, nv12Bt709, nv12FullRange, &freshVideoFrame))
 				{
@@ -1094,8 +1576,31 @@ namespace
 
 			renderer->Begin(camera, *renderTarget);
 			if (session && renderHelper)
+			{
+				const auto vp = AdaptiveViewport::FromFramebuffer(winW, winH);
+				auto hud = MakeArcadeHudData(*session, vp.bottom - 1080.0f);
+				hud.ScreenLeft = vp.left;
+				hud.ScreenRight = vp.right;
+				hud.TopOffset = vp.top;
+				hud.ShowTouchPauseButton = !session->Frame().pauseMenu.active;
+				hud.PauseDoubleTapArmed = (WallSeconds() - lastPauseTapWall <= 0.45);
+				// Pass 1: Background -> Tap/Classic Touch Controls (STRICTLY UNDERNEATH chart notes!) -> Chart Notes/Trails/Buttons
 				RenderPlaySessionFrame(*session, *renderer, *renderHelper, renderHelperEx,
-					!videoDrawn && (!showVideo || !videoDecoder.IsOpen()));
+					!videoDrawn && (!showVideo || !videoDecoder.IsOpen()),
+					[&](Render::Renderer2D& target) {
+						if (!session->Frame().resultMenu.active)
+							DrawGameplayTouchControls(target, *renderHelper, hud);
+					},
+					1920.0f, vp.bottom - 1080.0f, /*drawHud=*/false, /*drawPadsForAllControls=*/true);
+				// Pass 2: Top Arcade HUD & Pause notch (without re-drawing touch controls)
+				if (!session->Frame().resultMenu.active)
+				{
+					hud.DrawTouchControls = false;
+					DrawArcadeHUD(*renderer, *renderHelper, hud);
+				}
+				// Pass 3: Pause fade & Pause Menu strictly ON TOP of everything
+				RenderPlaySessionPauseOverlay(*session, *renderer, *renderHelper, vp);
+			}
 			renderer->End();
 
 			SwapBuffers(hdc);
@@ -1130,11 +1635,16 @@ namespace
 				SetUiLanguage(uiLanguage == UiLanguage::English ? UiLanguage::Japanese : UiLanguage::English);
 				TriggerUiSfx("se_ft_sys_vp_change_01");
 				break;
-			case 1: // Control Mode Standard <-> Tap Mode
-				globalSettings.tapMode = !globalSettings.tapMode;
+			case 1: // Control Mode: Standard (PS4 FT) -> Tap Mode -> Classic Pads
+			{
+				int mode = !globalSettings.tapMode ? 0 : (globalSettings.classicControls ? 2 : 1);
+				mode = (mode + (dir < 0 ? 2 : 1)) % 3;
+				globalSettings.tapMode = (mode != 0);
+				globalSettings.classicControls = (mode == 2);
 				modifiers.tapMode = globalSettings.tapMode;
 				TriggerUiSfx("se_ft_sys_select_01");
 				break;
+			}
 			case 2: // Visual Theme
 				CycleTheme(dir);
 				break;
@@ -1160,35 +1670,123 @@ namespace
 			default:
 				break;
 			}
+			SaveSettings();
+		}
+
+		void ApplyCustomization()
+		{
+			if (renderHelper)
+				SetTargetRenderHelperIconStyle(*renderHelper, globalSettings.noteIconStyle);
+			ButtonSfxIDs ids {};
+			if (!devRomSfx.buttonNames.empty())
+				ids.buttonID = static_cast<u32>(std::clamp<i32>(globalSettings.hitSoundIndex, 0, static_cast<i32>(devRomSfx.buttonNames.size()) - 1));
+			if (!devRomSfx.slideNames.empty())
+				ids.slideID = static_cast<u32>(std::clamp<i32>(globalSettings.slideSoundIndex, 0, static_cast<i32>(devRomSfx.slideNames.size()) - 1));
+			if (!devRomSfx.chainSlideNames.empty())
+				ids.chainSlideID = static_cast<u32>(std::clamp<i32>(globalSettings.chainSlideSoundIndex, 0, static_cast<i32>(devRomSfx.chainSlideNames.size()) - 1));
+			devRomSfx.ApplyIDs(buttonAudio, ids);
+			if (session)
+				session->SetSettings(globalSettings);
+		}
+
+		void AdjustCustomOption(i32 row, i32 delta)
+		{
+			auto stepValid = [&](i32& idx, size_t count, auto isValid)
+			{
+				if (count == 0) return;
+				for (size_t attempt = 0; attempt < count; ++attempt)
+				{
+					idx = (idx + delta + static_cast<i32>(count)) % static_cast<i32>(count);
+					if (isValid(static_cast<size_t>(idx))) break;
+				}
+			};
+			switch (row)
+			{
+			case 0:
+			{
+				const int next = (static_cast<int>(globalSettings.noteIconStyle) + delta + 4) % 4;
+				globalSettings.noteIconStyle = static_cast<NoteIconStyle>(next);
+				ApplyCustomization();
+				TriggerUiSfx("se_ft_sys_select_01");
+				break;
+			}
+			case 1:
+				stepValid(globalSettings.hitSoundIndex, devRomSfx.buttonNames.size(),
+					[&](size_t i) { return !devRomSfx.buttonNames[i].empty(); });
+				ApplyCustomization();
+				if (!devRomSfx.buttonNames.empty())
+					TriggerUiSfx(devRomSfx.buttonNames[globalSettings.hitSoundIndex].c_str());
+				break;
+			case 2:
+				stepValid(globalSettings.slideSoundIndex, devRomSfx.slideNames.size(),
+					[&](size_t i) { return !devRomSfx.slideNames[i].empty(); });
+				ApplyCustomization();
+				if (!devRomSfx.slideNames.empty())
+					TriggerUiSfx(devRomSfx.slideNames[globalSettings.slideSoundIndex].c_str());
+				break;
+			case 3:
+				stepValid(globalSettings.chainSlideSoundIndex, devRomSfx.chainSlideNames.size(),
+					[&](size_t i) { return !devRomSfx.chainSlideNames[i][0].empty(); });
+				ApplyCustomization();
+				if (!devRomSfx.chainSlideNames.empty())
+					TriggerUiSfx(devRomSfx.chainSlideNames[globalSettings.chainSlideSoundIndex][0].c_str());
+				break;
+			case 4:
+				globalSettings.tapPadOpacity = std::clamp(globalSettings.tapPadOpacity + delta * 10, 0, 100);
+				ApplyCustomization();
+				TriggerUiSfx("se_ft_sys_select_01");
+				break;
+			case 5:
+				TriggerUiSfx("se_ft_sys_cansel_01");
+				EnterMainMenu();
+				break;
+			case 6:
+			case 7:
+			case 8:
+			case 9:
+			{
+				TriggerBind* slot = (row == 6) ? &globalSettings.bindL1
+					: (row == 7) ? &globalSettings.bindR1
+					: (row == 8) ? &globalSettings.bindL2
+					: &globalSettings.bindR2;
+				const int cnt = static_cast<int>(TriggerBind::Count);
+				*slot = static_cast<TriggerBind>((static_cast<int>(*slot) + delta + cnt) % cnt);
+				TriggerUiSfx("se_ft_sys_select_01");
+				break;
+			}
+			default:
+				break;
+			}
+			SaveSettings();
 		}
 
 		void ActivateMainMenu(i32 idx)
 		{
-			mainMenuCursor = std::clamp(idx, 0, 5);
-			switch (mainMenuCursor)
+			const i32 target = std::clamp(idx, 0, 5);
+			const bool changed = (mainMenuCursor != target);
+			mainMenuCursor = target;
+			if (changed)
+				frontendSelectionElapsed = 0.0;
+			if (mainMenuCursor == 0)
 			{
-			case 0: // Rhythm Game
-			case 2: // Custom Playlists
 				TriggerUiSfx("se_ft_main_enter_01");
 				EnterSongSelect();
-				break;
-			case 1: // Customization
+			}
+			else if (mainMenuCursor == 1)
+			{
+				TriggerUiSfx("se_ft_sys_enter_01");
+				customCursor = 0;
+				EnterScreen(AppScreen::Customization);
+			}
+			else if (mainMenuCursor == 5)
+			{
 				TriggerUiSfx("se_ft_sys_enter_01");
 				EnterOptions(AppScreen::MainMenu);
-				break;
-			case 3: // Gallery / Quick Play
-				TriggerUiSfx("se_ft_main_enter_01");
-				if (!StartSelectedCatalogSong())
-					EnterSongSelect();
-				break;
-			case 4: // PlayStation Store / Open .dsc
-				TriggerUiSfx("se_ft_sys_enter_01");
-				OpenChartDialog();
-				break;
-			case 5: // Options
-				TriggerUiSfx("se_ft_sys_enter_01");
-				EnterOptions(AppScreen::MainMenu);
-				break;
+			}
+			else
+			{
+				// Tabs 2..4 are visible Future Tone stubs (PV / Gallery / Store).
+				TriggerUiSfx(changed ? "se_ft_sys_select_01" : "se_ft_sys_cansel_01");
 			}
 		}
 
@@ -1208,6 +1806,7 @@ namespace
 			if (vk == VK_TAB)
 			{
 				globalSettings.tapMode = !globalSettings.tapMode;
+				if (!globalSettings.tapMode) globalSettings.classicControls = false;
 				modifiers.tapMode = globalSettings.tapMode;
 				TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
 				return;
@@ -1284,6 +1883,35 @@ namespace
 				return;
 			}
 
+			if (appScreen == AppScreen::Customization)
+			{
+				switch (vk)
+				{
+				case VK_UP: case 'W':
+					customCursor = (customCursor + 9) % 10;
+					frontendSelectionElapsed = 0.0;
+					TriggerUiSfx("se_ft_sys_select_01");
+					break;
+				case VK_DOWN: case 'S':
+					customCursor = (customCursor + 1) % 10;
+					frontendSelectionElapsed = 0.0;
+					TriggerUiSfx("se_ft_sys_select_01");
+					break;
+				case VK_LEFT: case 'A':
+					AdjustCustomOption(customCursor, -1);
+					break;
+				case VK_RIGHT: case 'D':
+				case VK_RETURN: case VK_SPACE: case 'K':
+					AdjustCustomOption(customCursor, 1);
+					break;
+				case VK_ESCAPE: case 'J':
+					TriggerUiSfx("se_ft_sys_cansel_01");
+					EnterMainMenu();
+					break;
+				}
+				return;
+			}
+
 			// SongSelect
 			switch (vk)
 			{
@@ -1315,9 +1943,41 @@ namespace
 				TriggerUiSfx("se_ft_sys_enter_01");
 				EnterOptions(AppScreen::SongSelect);
 				break;
+			case 'Q':
+				if (sortMode == 0) {
+					alphabetGroup = (alphabetGroup + 11) % 12;
+					RebuildFilteredCatalog(true);
+					frontendAnimElapsed = 0.0;
+					frontendSelectionElapsed = 0.0;
+					frontendSelectionDirection = 0;
+					TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
+				}
+				break;
+			case 'E':
+				if (sortMode == 0) {
+					alphabetGroup = (alphabetGroup + 1) % 12;
+					RebuildFilteredCatalog(true);
+					frontendAnimElapsed = 0.0;
+					frontendSelectionElapsed = 0.0;
+					frontendSelectionDirection = 0;
+					TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
+				}
+				break;
+			case 'F':
+				if (songCursor >= 0 && songCursor < static_cast<i32>(catalog.size())) {
+					const auto& s = catalog[songCursor].ui;
+					favoriteStore.Toggle(s.pvId, s.artworkRoot);
+					RebuildFilteredCatalog(true);
+					TriggerUiSfx("se_ft_music_selector_select_01");
+				}
+				break;
+			case 'C':
+				CycleAlternateSong(1);
+				break;
 			case 'T':
 				sortMode = (sortMode + 1) % 3;
 				SortCatalog();
+				frontendAnimElapsed = 0.0;
 				frontendSelectionElapsed = 0.0;
 				frontendSelectionDirection = 0;
 				TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
@@ -1351,6 +2011,11 @@ namespace
 				}
 				break;
 			case VK_ESCAPE: case 'J':
+				if (modifiersOpen) {
+					modifiersOpen = false;
+					TriggerUiSfx("se_ft_sys_cansel_01");
+					break;
+				}
 				TriggerUiSfx("se_ft_sys_cansel_01");
 				EnterMainMenu();
 				break;
@@ -1367,16 +2032,42 @@ namespace
 			}
 			const auto hit = HitTestFrontendUI(*renderHelper, FrontendData(), vec2(worldX, worldY));
 			switch (hit.kind) {
+			case FrontendHitKind::Back:
+				HandleFrontendKey(VK_ESCAPE);
+				break;
 			case FrontendHitKind::Sort:
 				HandleFrontendKey('T');
 				break;
 			case FrontendHitKind::Menu:
-				ActivateMainMenu(hit.index);
+				// 1st click selects the tab; 2nd click on the already-selected tab enters it.
+				if (hit.index != mainMenuCursor) {
+					mainMenuCursor = std::clamp(hit.index, 0, 5);
+					frontendSelectionElapsed = 0.0;
+					TriggerUiSfx("se_ft_sys_select_01");
+				} else {
+					ActivateMainMenu(hit.index);
+				}
 				break;
 			case FrontendHitKind::Option:
-				optionCursor = hit.index;
-				frontendSelectionElapsed = 0.0;
-				AdjustFrontendOption(optionCursor, 1);
+				// 1st click selects the row; arrows (< / >) on the selected row change its value.
+				if (hit.index != optionCursor) {
+					optionCursor = hit.index;
+					frontendSelectionElapsed = 0.0;
+					TriggerUiSfx("se_ft_sys_select_01");
+				} else if (hit.direction != 0) {
+					AdjustFrontendOption(optionCursor, hit.direction);
+				}
+				break;
+			case FrontendHitKind::CustomOption:
+				if (hit.index != customCursor) {
+					customCursor = hit.index;
+					frontendSelectionElapsed = 0.0;
+					TriggerUiSfx("se_ft_sys_select_01");
+				} else if (hit.index == 5) {
+					AdjustCustomOption(5, 1);
+				} else if (hit.direction != 0) {
+					AdjustCustomOption(customCursor, hit.direction);
+				}
 				break;
 			case FrontendHitKind::Difficulty:
 				if (!allCatalog.empty()) {
@@ -1395,7 +2086,48 @@ namespace
 					songCursor = hit.index;
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_music_selector_select_01");
+				} else if (!catalog.empty()) {
+					TriggerUiSfx("se_ft_music_selector_enter_01");
+					StartSelectedCatalogSong();
 				}
+				break;
+			case FrontendHitKind::Favorite:
+				if (songCursor >= 0 && songCursor < static_cast<i32>(catalog.size()))
+				{
+					const auto& s = catalog[songCursor].ui;
+					favoriteStore.Toggle(s.pvId, s.artworkRoot);
+					RebuildFilteredCatalog(true);
+					TriggerUiSfx("se_ft_music_selector_select_01");
+				}
+				break;
+			case FrontendHitKind::Category:
+				if (hit.index >= 0 && hit.index <= 11 && alphabetGroup != hit.index)
+				{
+					alphabetGroup = hit.index;
+					RebuildFilteredCatalog(true);
+					frontendAnimElapsed = 0.0;
+					frontendSelectionElapsed = 0.0;
+					frontendSelectionDirection = 0;
+					TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
+				}
+				break;
+			case FrontendHitKind::ModifiersToggle:
+				modifiersOpen = !modifiersOpen;
+				TriggerUiSfx(modifiersOpen ? "se_ft_sys_dialog_open" : "se_ft_sys_dialog_close");
+				break;
+			case FrontendHitKind::ModifierAutoplay:
+				autoplay = !autoplay;
+				TriggerUiSfx("se_ft_sys_select_01");
+				SaveSettings();
+				UpdateWindowTitle();
+				break;
+			case FrontendHitKind::ModifierNoFail:
+				modifiers.noFail = !modifiers.noFail;
+				TriggerUiSfx("se_ft_sys_select_01");
+				SaveSettings();
+				break;
+			case FrontendHitKind::AlternateSong:
+				CycleAlternateSong(hit.direction < 0 ? -1 : 1);
 				break;
 			case FrontendHitKind::Start:
 				HandleFrontendKey(VK_RETURN);
@@ -1436,12 +2168,30 @@ namespace
 				if (gamepad.NavRight()) HandleFrontendKey(VK_RIGHT);
 				if (gamepad.LbPressed())
 				{
-					if (appScreen == AppScreen::SongSelect) ChangeDifficulty(-1);
+					if (appScreen == AppScreen::SongSelect)
+					{
+						sortMode = 0;
+						alphabetGroup = (alphabetGroup + 11) % 12;
+						RebuildFilteredCatalog(true);
+						frontendAnimElapsed = 0.0;
+						frontendSelectionElapsed = 0.0;
+						frontendSelectionDirection = 0;
+						TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
+					}
 					else HandleFrontendKey(VK_LEFT);
 				}
 				if (gamepad.RbPressed())
 				{
-					if (appScreen == AppScreen::SongSelect) ChangeDifficulty(1);
+					if (appScreen == AppScreen::SongSelect)
+					{
+						sortMode = 0;
+						alphabetGroup = (alphabetGroup + 1) % 12;
+						RebuildFilteredCatalog(true);
+						frontendAnimElapsed = 0.0;
+						frontendSelectionElapsed = 0.0;
+						frontendSelectionDirection = 0;
+						TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
+					}
 					else HandleFrontendKey(VK_RIGHT);
 				}
 				if (gamepad.SouthPressed() || gamepad.StartPressed()) HandleFrontendKey(VK_RETURN);
@@ -1486,35 +2236,49 @@ namespace
 			}
 
 			const auto& gp = gamepad.Current();
-			struct PadBind { bool down; u8 flag; SlidePosition slide; };
-			const std::array<PadBind, 12> binds = {{
-				{ gp.north,     static_cast<u8>(1 << 0), SlidePosition::None },  // 800 Triangle/Y
-				{ gp.west,      static_cast<u8>(1 << 1), SlidePosition::None },  // 801 Square/X
-				{ gp.south,     static_cast<u8>(1 << 2), SlidePosition::None },  // 802 Cross/A
-				{ gp.east,      static_cast<u8>(1 << 3), SlidePosition::None },  // 803 Circle/B
-				{ gp.dpadUp,    static_cast<u8>(1 << 0), SlidePosition::None },  // 804 D-Pad Up
-				{ gp.dpadLeft,  static_cast<u8>(1 << 1), SlidePosition::None },  // 805 D-Pad Left
-				{ gp.dpadDown,  static_cast<u8>(1 << 2), SlidePosition::None },  // 806 D-Pad Down
-				{ gp.dpadRight, static_cast<u8>(1 << 3), SlidePosition::None },  // 807 D-Pad Right
-				{ gp.lb || gp.lt || gp.lx < -0.38f, static_cast<u8>(1 << 4), SlidePosition::Left },  // 808 L Slide
-				{ gp.rb || gp.rt || gp.lx >  0.38f, static_cast<u8>(1 << 5), SlidePosition::Right }, // 809 R Slide
-				{ gp.rx < -0.38f,                   static_cast<u8>(1 << 4), SlidePosition::Left },  // 810 RS Left
-				{ gp.rx >  0.38f,                   static_cast<u8>(1 << 5), SlidePosition::Right }, // 811 RS Right
+			struct PadBind { bool down; u8 flag; SlidePosition slide; u16 classicMask; };
+			auto makeTriggerBind = [](bool pressed, TriggerBind bind, bool rightSide) -> PadBind {
+				ButtonFlags f = 0;
+				SlidePosition s = SlidePosition::None;
+				u16 cm = 0;
+				if (!pressed || !ResolveTriggerBind(bind, f, s, cm, rightSide))
+					return { false, 0, SlidePosition::None, 0 };
+				return { true, f, s, cm };
+			};
+			const auto& curSet = session->Settings();
+			const std::array<PadBind, 16> binds = {{
+				{ gp.north,     static_cast<u8>(1 << 0), SlidePosition::None, static_cast<u16>(1u << 4) },  // 800 Triangle/Y
+				{ gp.west,      static_cast<u8>(1 << 1), SlidePosition::None, static_cast<u16>(1u << 5) },  // 801 Square/X
+				{ gp.south,     static_cast<u8>(1 << 2), SlidePosition::None, static_cast<u16>(1u << 6) },  // 802 Cross/A
+				{ gp.east,      static_cast<u8>(1 << 3), SlidePosition::None, static_cast<u16>(1u << 7) },  // 803 Circle/B
+				{ gp.dpadUp,    static_cast<u8>(1 << 0), SlidePosition::None, static_cast<u16>(1u << 0) },  // 804 D-Pad Up
+				{ gp.dpadLeft,  static_cast<u8>(1 << 1), SlidePosition::None, static_cast<u16>(1u << 1) },  // 805 D-Pad Left
+				{ gp.dpadDown,  static_cast<u8>(1 << 2), SlidePosition::None, static_cast<u16>(1u << 2) },  // 806 D-Pad Down
+				{ gp.dpadRight, static_cast<u8>(1 << 3), SlidePosition::None, static_cast<u16>(1u << 3) },  // 807 D-Pad Right
+				{ gp.lx < -0.38f, static_cast<u8>(1 << 4), SlidePosition::Left,  0 },  // 808 LS Left
+				{ gp.lx >  0.38f, static_cast<u8>(1 << 5), SlidePosition::Right, 0 },  // 809 LS Right
+				{ gp.rx < -0.38f, static_cast<u8>(1 << 4), SlidePosition::Left,  0 },  // 810 RS Left
+				{ gp.rx >  0.38f, static_cast<u8>(1 << 5), SlidePosition::Right, 0 },  // 811 RS Right
+				makeTriggerBind(gp.lb, curSet.bindL1, false),                          // 812 L1 Trigger
+				makeTriggerBind(gp.rb, curSet.bindR1, true),                           // 813 R1 Trigger
+				makeTriggerBind(gp.lt, curSet.bindL2, false),                          // 814 L2 Trigger
+				makeTriggerBind(gp.rt, curSet.bindR2, true),                           // 815 R2 Trigger
 			}};
 			bool pressedAny = false;
+			const double cbfTime = LiveInputChartTime();
 			for (size_t i = 0; i < binds.size(); ++i)
 			{
 				const int id = 800 + static_cast<int>(i);
 				if (binds[i].down && !padSlotHeld[i])
 				{
 					padSlotHeld[i] = true;
-					session->Press({ id, binds[i].flag, binds[i].slide }, chartTime);
+					session->Press({ id, binds[i].flag, binds[i].slide, binds[i].classicMask }, cbfTime);
 					pressedAny = true;
 				}
 				else if (!binds[i].down && padSlotHeld[i])
 				{
 					padSlotHeld[i] = false;
-					session->Release(id, chartTime);
+					session->Release(id, cbfTime);
 				}
 			}
 			if (pressedAny)
@@ -1604,6 +2368,9 @@ namespace
 				default: return 0;
 				}
 				app->SyncAudioVolumes();
+				app->globalSettings = app->session->Settings();
+				app->modifiers.tapMode = app->globalSettings.tapMode;
+				app->SaveSettings();
 				app->ApplyCommands();
 				app->FlushSounds();
 				return 0;
@@ -1612,7 +2379,7 @@ namespace
 			{
 				if (wParam == k.vk)
 				{
-					app->session->Press({ k.id, k.flag, k.slide }, app->chartTime);
+					app->session->Press({ k.id, k.flag, k.slide }, app->LiveInputChartTime(static_cast<DWORD>(GetMessageTime())));
 					app->FlushSounds();
 					return 0;
 				}
@@ -1661,7 +2428,7 @@ namespace
 				{
 					if (wParam == k.vk)
 					{
-						app->session->Release(k.id, app->chartTime);
+						app->session->Release(k.id, app->LiveInputChartTime(static_cast<DWORD>(GetMessageTime())));
 						return 0;
 					}
 				}
@@ -1683,6 +2450,19 @@ namespace
 				const vec2 world = app->camera.ScreenToWorldSpace(vec2(mx, my));
 				if (app->appScreen != LauncherApp::AppScreen::Playing)
 				{
+					// SongSelect list supports live finger/mouse drag scrolling (disabled while Modifiers drawer is open)
+					if (app->appScreen == LauncherApp::AppScreen::SongSelect && !app->modifiersOpen && !app->catalog.empty() &&
+						world.x < 920.0f && world.y >= 110.0f && world.y <= 980.0f &&
+						!(world.x <= 130.0f && world.y >= 955.0f))
+					{
+						app->songDragActive = true;
+						app->songDragMoved = false;
+						app->songDragLastY = world.y;
+						app->songDragAccumY = 0.0f;
+						app->songDragDownWorld = world;
+						SetCapture(hwnd);
+						return 0;
+					}
 					app->HandleFrontendClick(world.x, world.y);
 					return 0;
 				}
@@ -1696,30 +2476,65 @@ namespace
 				if (app->session->Frame().pauseMenu.active && app->session->ClickPauseMenu(world.x, world.y))
 				{
 					app->SyncAudioVolumes();
+					app->globalSettings = app->session->Settings();
+					app->modifiers.tapMode = app->globalSettings.tapMode;
+					app->SaveSettings();
 					app->ApplyCommands();
 					app->FlushSounds();
 					return 0;
 				}
-				if (world.y < 110.0f && world.x > 1620.0f)
+				// Integrated engine top-center semi-transparent Pause notch (double-tap within 0.45s to pause)
+				RECT rc {};
+				GetClientRect(app->hwnd, &rc);
+				const auto vp = AdaptiveViewport::FromFramebuffer(std::max<i32>(1, rc.right - rc.left), std::max<i32>(1, rc.bottom - rc.top));
+				if (HitTestTopCenterPauseButton(vp, world))
 				{
-					app->session->Restart(0.0);
-					app->ApplyCommands();
-					app->FlushSounds();
-					return 0;
-				}
-				// Tap Mode bottom touch pads (Triangle / Square / Cross / Circle + swipe anywhere to slide)
-				if (app->session->Modifiers().tapMode)
-				{
-					app->touchDragLastX = world.x;
-					app->mouseTouchSwipeActive = true;
-					if (world.y >= 800.0f)
+					const double now = WallSeconds();
+					if (now - app->lastPauseTapWall <= 0.45)
 					{
-						const int col = std::clamp(static_cast<int>(world.x / 480.0f), 0, 3);
-						app->mousePressId = 900 + col;
-						app->session->Press({ app->mousePressId, static_cast<u8>(1 << col), SlidePosition::None }, app->chartTime);
+						app->lastPauseTapWall = -10.0;
+						app->session->TogglePause();
+						app->ApplyCommands();
+						app->FlushSounds();
+					}
+					else
+					{
+						app->lastPauseTapWall = now;
+					}
+					return 0;
+				}
+				const double cbfTime = app->LiveInputChartTime(static_cast<DWORD>(GetMessageTime()));
+				// Classic Gamepad Mode: dual diamonds (independent left/right!) + 4 diagonal 2-note combo zones + corner QUAD + slide zone
+				if (app->session->Settings().classicControls)
+				{
+					const auto gp = ClassicGamepadLayout::FromViewport(vp);
+					app->touchDragLastX = world.x;
+					app->mouseTouchSwipeActive = gp.isSlideZone(world.x, world.y);
+					const auto hit = gp.hitTest(world.x, world.y);
+					if (hit.noteFlags != 0)
+					{
+						app->mousePressId = 900;
+						app->session->Press({ app->mousePressId, hit.noteFlags, SlidePosition::None, hit.classicMask }, cbfTime);
 						app->FlushSounds();
 						return 0;
 					}
+					return 0;
+				}
+				// Full-width proportional Tap Mode zones (40%..100% height across vp.left..vp.right + upper/overlap slide zone)
+				if (app->session->Modifiers().tapMode)
+				{
+					const auto tap = TapModeLayout::FromViewport(vp);
+					app->touchDragLastX = world.x;
+					app->mouseTouchSwipeActive = tap.isSlideZone(world.x, world.y) || world.y < tap.laneTopY;
+					const int col = tap.hitTestLane(world.x, world.y);
+					if (col >= 0)
+					{
+						app->mousePressId = 900 + col;
+						app->session->Press({ app->mousePressId, static_cast<u8>(1 << col), SlidePosition::None }, cbfTime);
+						app->FlushSounds();
+						return 0;
+					}
+					return 0;
 				}
 				float bestDistSq = 95.0f * 95.0f;
 				int bestType = -1;
@@ -1744,8 +2559,31 @@ namespace
 			}
 			return 0;
 		case WM_MOUSEMOVE:
+			if (app && app->appScreen == LauncherApp::AppScreen::SongSelect &&
+				app->songDragActive && (wParam & MK_LBUTTON) && !app->catalog.empty())
+			{
+				const float mx = static_cast<float>(static_cast<short>(LOWORD(lParam)));
+				const float my = static_cast<float>(static_cast<short>(HIWORD(lParam)));
+				const vec2 world = app->camera.ScreenToWorldSpace(vec2(mx, my));
+				app->songDragAccumY += (world.y - app->songDragLastY);
+				app->songDragLastY = world.y;
+				constexpr float kScrollStep = 74.0f;
+				while (std::abs(app->songDragAccumY) >= kScrollStep)
+				{
+					const int step = (app->songDragAccumY < 0.0f) ? 1 : -1;
+					const i32 count = static_cast<i32>(app->catalog.size());
+					app->songCursor = (app->songCursor + step + count) % count;
+					app->frontendSelectionElapsed = 0.0;
+					app->frontendSelectionDirection = step;
+					app->TriggerUiSfx("se_ft_music_selector_select_01");
+					app->songDragAccumY -= (app->songDragAccumY < 0.0f ? -kScrollStep : kScrollStep);
+					app->songDragMoved = true;
+				}
+				return 0;
+			}
 			if (app && app->session && app->appScreen == LauncherApp::AppScreen::Playing &&
-				app->session->Modifiers().tapMode && (wParam & MK_LBUTTON) && app->mouseTouchSwipeActive)
+				(app->session->Modifiers().tapMode || app->session->Settings().classicControls) &&
+				(wParam & MK_LBUTTON) && app->mouseTouchSwipeActive)
 			{
 				const float mx = static_cast<float>(static_cast<short>(LOWORD(lParam)));
 				const float my = static_cast<float>(static_cast<short>(HIWORD(lParam)));
@@ -1758,10 +2596,11 @@ namespace
 					const SlidePosition slidePos = (dx < 0.0f) ? SlidePosition::Left : SlidePosition::Right;
 					if (app->mouseSlideId != wantedSlideId)
 					{
+						const double cbfTime = app->LiveInputChartTime(static_cast<DWORD>(GetMessageTime()));
 						if (app->mouseSlideId >= 0)
-							app->session->Release(app->mouseSlideId, app->chartTime);
+							app->session->Release(app->mouseSlideId, cbfTime);
 						app->mouseSlideId = wantedSlideId;
-						app->session->Press({ app->mouseSlideId, static_cast<u8>(1 << slideBit), slidePos }, app->chartTime);
+						app->session->Press({ app->mouseSlideId, static_cast<u8>(1 << slideBit), slidePos }, cbfTime);
 						app->FlushSounds();
 					}
 					app->touchDragLastX = world.x;
@@ -1771,17 +2610,30 @@ namespace
 		case WM_LBUTTONUP:
 			if (app)
 			{
+				if (app->songDragActive)
+				{
+					ReleaseCapture();
+					const bool dragged = app->songDragMoved;
+					const vec2 downPt = app->songDragDownWorld;
+					app->songDragActive = false;
+					app->songDragMoved = false;
+					app->songDragAccumY = 0.0f;
+					if (!dragged && app->appScreen == LauncherApp::AppScreen::SongSelect)
+						app->HandleFrontendClick(downPt.x, downPt.y);
+					return 0;
+				}
 				app->mouseTouchSwipeActive = false;
 				if (app->session)
 				{
+					const double cbfTime = app->LiveInputChartTime(static_cast<DWORD>(GetMessageTime()));
 					if (app->mousePressId >= 0)
 					{
-						app->session->Release(app->mousePressId, app->chartTime);
+						app->session->Release(app->mousePressId, cbfTime);
 						app->mousePressId = -1;
 					}
 					if (app->mouseSlideId >= 0)
 					{
-						app->session->Release(app->mouseSlideId, app->chartTime);
+						app->session->Release(app->mouseSlideId, cbfTime);
 						app->mouseSlideId = -1;
 					}
 				}
@@ -1875,6 +2727,7 @@ int main(int argc, char**)
 			std::fprintf(stderr, "DevRomSfx load failed\n");
 		return 1;
 	}
+	app.LoadCustomSfxOverrides();
 
 	const std::string initialChart = FindDefaultChart(argChart);
 	if (initialChart.empty())
@@ -2032,6 +2885,17 @@ int main(int argc, char**)
 	}
 
 	app.audioEngine.Start(app.buttonAudio);
+	if (!smokeGuiOnly)
+	{
+		app.LoadMenuBgm();
+		app.LoadSavedSettings();
+		if (app.gamepad.Poll(0.0))
+		{
+			app.globalSettings.tapMode = false;
+			app.globalSettings.classicControls = false;
+			app.modifiers.tapMode = false;
+		}
+	}
 	app.renderHelper->SetGameTheme(app.gameTheme);
 	app.ScanCatalog(initialChart);
 	std::printf("Catalog: %zu songs; mounted mod roots=%zu\n", app.catalog.size(), app.modRoots.size());

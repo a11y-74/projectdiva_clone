@@ -28,6 +28,7 @@ namespace Comfy::PortableDsc
 	struct ChromeState
 	{
 		bool ShowBack = false;
+		bool BackAtBottom = false;
 		bool ShowStart = false;
 		bool ShowCover = false;
 		bool ShowPause = false;
@@ -66,6 +67,10 @@ namespace Comfy::PortableDsc
 			MenuPlate.reset();
 		}
 	};
+
+	// Decodes a PNG from raw memory bytes (bottom-up TXP layout) and uploads to GPU.
+	bool LoadPngTextureFromMemory(Render::Renderer2D& renderer, const std::string& name,
+		const u8* bytes, size_t size, std::unique_ptr<Graphics::Tex>& out);
 
 	// Decodes the PNGs shipped in <classicDirectory> and uploads them. The
 	// textures have to be released while the GL context is still current.

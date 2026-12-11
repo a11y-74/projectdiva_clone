@@ -28,21 +28,27 @@ namespace Comfy::PortableDsc
 		bool Autoplay = false;
 		bool ClassicControls = false;
 		GameModifiers Modifiers {};
-		// Extra vertical room below the 1080 stage on tablets. Bottom HUD
-		// elements (energy gauge, percentage digits, touch pads) are shifted
-		// down by this amount instead of being stretched.
-		f32 BottomOffset = 0.0f;
-		// Allow tablet hosts to paint touch pads beneath notes and popups,
-		// while keeping the rest of the HUD in a separate top-pinned pass.
-		bool PadsOnly = false;
-		bool DrawPads = true;
 		std::array<bool, 4> TouchPadHeld {};
 		std::array<f32, 4> TouchPadTapElapsed { -1.0f, -1.0f, -1.0f, -1.0f };
+		std::array<f32, 4> TouchPadGlow { 0.0f, 0.0f, 0.0f, 0.0f };
+		std::array<f32, 10> ClassicButtonGlow {};
+		f32 TapPadOpacity = 1.0f;
+		bool DrawTouchControls = true;
+		// Adaptive viewport metrics in stage-proportional units (stage is 1920x1080).
+		// ScreenLeft/ScreenRight extend symmetrically beyond [0..1920] on ultrawide
+		// phones; TopOffset/BottomOffset extend beyond [0..1080] on 4:3/tall tablets.
+		// HUD elements anchor to screen edges without distorting sprite proportions.
+		f32 ScreenLeft = 0.0f;
+		f32 ScreenRight = 1920.0f;
+		f32 TopOffset = 0.0f;
+		f32 BottomOffset = 0.0f;
+		bool ShowTouchPauseButton = false;
+		bool PauseDoubleTapArmed = false;
 		UiLanguage Language = UiLanguage::English;
 		std::string_view CurrentLyric;
 	};
 
-	enum class FrontendMode : u8 { Title, MainMenu, SongSelect, Options, Loading };
+	enum class FrontendMode : u8 { Title, MainMenu, SongSelect, Options, Loading, Customization };
 
 	struct SongSelectorEntry
 	{
@@ -60,6 +66,8 @@ namespace Comfy::PortableDsc
 		bool hasRecord = false;
 		i64 bestScore = 0;
 		double bestPercent = 0.0;
+		i32 clearRank = 0; // 0=none, 1=NotClear, 2=Standard, 3=Great, 4=Excellent, 5=Perfect
+		bool isFavorite = false;
 	};
 
 	struct RenderFrontendData
@@ -71,12 +79,20 @@ namespace Comfy::PortableDsc
 		i32 mainMenuCursor = 0;
 		i32 songCursor = 0;
 		i32 optionCursor = 0;
+		i32 customCursor = 0;
 		i32 sortMode = 0; // 0 = Name, 1 = Difficulty, 2 = Chart
 		i32 selectedDifficulty = 3;
 		bool autoplay = false;
 		bool showDebugOverlay = false;
 		GameModifiers modifiers {};
 		PauseSettings settings {};
+		std::string hitSoundLabel;
+		std::string slideSoundLabel;
+		std::string chainSlideSoundLabel;
+		char alphabetCategory = '#';
+		i32 alphabetGroup = 0; // 0=ALL, 1..10=A/B..1-9, 11=favorites
+		bool showAlphabetTabs = false;
+		bool selectedFavorite = false;
 		double animElapsed = 0.0;
 		double selectionElapsed = 0.0;
 		i32 selectionDirection = 0;
@@ -88,6 +104,14 @@ namespace Comfy::PortableDsc
         i32 loadingDifficulty = 3;
         std::string alternateSongLabel;
 		double loadingProgress = 0.0;
+		// Adaptive viewport bounds in stage-proportional coordinates (0..1920, 0..1080).
+		f32 viewportLeft = 0.0f;
+		f32 viewportRight = 1920.0f;
+		f32 viewportTop = 0.0f;
+		f32 viewportBottom = 1080.0f;
+		bool showMobileNav = false;
+		bool modifiersOpen = false;
+		f32 modifiersOpenAnim = 0.0f; // 0 = closed, 1 = opened (smoothly animated)
 		std::vector<SongSelectorEntry> songs;
 	};
 
@@ -98,11 +122,232 @@ namespace Comfy::PortableDsc
 		const Studio::Editor::TargetRenderHelper& renderHelper,
 		Render::Renderer2D& renderer,
 		bool enabled);
+	void SetTargetRenderHelperIconStyle(
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		NoteIconStyle style);
+	void DrawChanceSuccessBanner(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		f32 elapsedSeconds);
 	double GetFrontendExitDuration(const Studio::Editor::TargetRenderHelper& helper, const RenderFrontendData& data);
-	enum class FrontendHitKind { None, Menu, Song, Difficulty, Option, Sort, Start, AlternateSong };
-	struct FrontendHit { FrontendHitKind kind = FrontendHitKind::None; i32 index = -1; };
+	enum class FrontendHitKind { None, Menu, Song, Difficulty, Option, Sort, Start, AlternateSong, Category, Back, Favorite, CustomOption, ModifiersToggle, ModifierAutoplay, ModifierNoFail };
+	struct FrontendHit { FrontendHitKind kind = FrontendHitKind::None; i32 index = -1; i32 direction = 1; };
 	FrontendHit HitTestFrontendUI(const Studio::Editor::TargetRenderHelper& helper,
 		const RenderFrontendData& data, vec2 point);
+
+	// Computes full-bleed stage-proportional viewport bounds for any physical framebuffer.
+	// Keeps 1:1 sprite aspect ratio; stage [0..1920]x[0..1080] fits inside and extra
+	// horizontal (ultrawide phone) or vertical (4:3 tablet) space extends cleanly.
+	struct AdaptiveViewport
+	{
+		f32 left = 0.0f;
+		f32 right = 1920.0f;
+		f32 top = 0.0f;
+		f32 bottom = 1080.0f;
+		f32 width() const { return right - left; }
+		f32 height() const { return bottom - top; }
+		static AdaptiveViewport FromFramebuffer(i32 fbW, i32 fbH)
+		{
+			AdaptiveViewport v;
+			if (fbW <= 0 || fbH <= 0) return v;
+			const f32 aspect = static_cast<f32>(fbW) / static_cast<f32>(fbH);
+			constexpr f32 baseAspect = 1920.0f / 1080.0f;
+			if (aspect >= baseAspect)
+			{
+				const f32 w = 1080.0f * aspect;
+				const f32 extra = (w - 1920.0f) * 0.5f;
+				v.left = -extra;
+				v.right = 1920.0f + extra;
+				v.top = 0.0f;
+				v.bottom = 1080.0f;
+			}
+			else
+			{
+				const f32 h = 1920.0f / aspect;
+				const f32 extra = (h - 1080.0f) * 0.5f;
+				v.left = 0.0f;
+				v.right = 1920.0f;
+				v.top = -extra;
+				v.bottom = 1080.0f + extra;
+			}
+			return v;
+		}
+	};
+
+	inline bool HitTestTopCenterPauseButton(const AdaptiveViewport& vp, vec2 worldPt)
+	{
+		const f32 cx = (vp.left + vp.right) * 0.5f;
+		return worldPt.x >= (cx - 110.0f) && worldPt.x <= (cx + 110.0f) &&
+			worldPt.y >= vp.top && worldPt.y <= (vp.top + 78.0f);
+	}
+
+	inline i32 AlphabetGroupForTitle(std::string_view title)
+	{
+		for (unsigned char ch : title)
+		{
+			if (ch >= 'a' && ch <= 'z') ch = static_cast<unsigned char>(ch - 'a' + 'A');
+			if (ch >= 'A' && ch <= 'B') return 1;
+			if (ch >= 'C' && ch <= 'D') return 2;
+			if (ch >= 'E' && ch <= 'H') return 3;
+			if (ch >= 'I' && ch <= 'L') return 4;
+			if (ch >= 'M' && ch <= 'N') return 5;
+			if (ch >= 'O' && ch <= 'R') return 6;
+			if (ch == 'S') return 7;
+			if (ch == 'T') return 8;
+			if (ch >= 'U' && ch <= 'Z') return 9;
+			if (ch >= '0' && ch <= '9') return 10;
+		}
+		return 10;
+	}
+
+	// Shared Tap Mode geometry (4 gapless lanes spanning full screen width without
+	// stretching icons). Integrated directly into the engine for PC, Android, and iOS.
+	struct TapModeLayout
+	{
+		static constexpr i32 LaneCount = 4;
+		f32 left = 0.0f;
+		f32 right = 1920.0f;
+		f32 laneTopY = 432.0f;    // 40% down the 1080 stage (top of overlap + button lanes)
+		f32 overlapBottomY = 594.0f; // 55% down the 1080 stage (bottom of slide-overlap band)
+		f32 laneBottomY = 1080.0f;
+		f32 padCenterY = 930.0f;
+		f32 laneWidth() const { return (right - left) / static_cast<f32>(LaneCount); }
+		f32 laneCenterX(i32 lane) const { return left + laneWidth() * (static_cast<f32>(lane) + 0.5f); }
+		bool isSlideZone(f32 x, f32 y) const
+		{
+			return x >= left && x <= right && y < overlapBottomY;
+		}
+		i32 hitTestLane(f32 x, f32 y) const
+		{
+			if (y < laneTopY || y > laneBottomY || x < left || x > right) return -1;
+			const f32 lw = laneWidth();
+			if (lw <= 1.0f) return -1;
+			const i32 idx = static_cast<i32>((x - left) / lw);
+			return (idx >= 0 && idx < LaneCount) ? idx : -1;
+		}
+		static TapModeLayout FromViewport(const AdaptiveViewport& vp)
+		{
+			TapModeLayout t;
+			t.left = vp.left;
+			t.right = vp.right;
+			t.laneTopY = 432.0f;
+			t.overlapBottomY = 594.0f;
+			t.laneBottomY = vp.bottom;
+			t.padCenterY = vp.bottom - 140.0f;
+			return t;
+		}
+	};
+
+	// Shared Classic Gamepad layout (dual diamond clusters + 4 diagonal 2-note combo zones
+	// per side + 2 corner QUAD buttons + upper/center-dip slide zone). Proportional across
+	// ultrawide phones, 16:9 desktops, and 4:3 tablets.
+	struct ClassicGamepadLayout
+	{
+		struct PadButton { vec2 center; f32 radius; u8 flags; i32 iconIndex; }; // iconIndex: 0..3 single, 4=quad
+		struct ComboZone { vec2 center; f32 halfSize; u8 flags; u16 classicMask; };
+		struct HitResult { u8 noteFlags = 0; u16 classicMask = 0; };
+		std::array<PadButton, 10> buttons {}; // 0..3 left diamond, 4..7 right diamond, 8 left quad, 9 right quad
+		std::array<ComboZone, 8> combos {};   // 0..3 left diagonals, 4..7 right diagonals
+		f32 slideUpperBottomY = 432.0f;
+		f32 centerDipLeftX = 560.0f;
+		f32 centerDipRightX = 1360.0f;
+		f32 centerDipBottomY = 640.0f;
+
+		bool isSlideZone(f32 x, f32 y) const
+		{
+			if (y <= slideUpperBottomY) return true;
+			return (x >= centerDipLeftX && x <= centerDipRightX && y <= centerDipBottomY);
+		}
+
+		// Returns note bitmask (bits 0..3) AND physical button bitmask (bits 0..9) so left & right
+		// clusters highlight independently when pressed!
+		HitResult hitTest(f32 x, f32 y) const
+		{
+			// 1. Diagonal combo zones take priority where adjacent face buttons meet!
+			for (const auto& c : combos)
+			{
+				if (std::abs(x - c.center.x) <= c.halfSize && std::abs(y - c.center.y) <= c.halfSize)
+					return { c.flags, c.classicMask };
+			}
+			// 2. Main face buttons & corner QUAD buttons (pick closest within hit radius)
+			HitResult best {};
+			f32 bestD2 = 1e9f;
+			for (size_t i = 0; i < buttons.size(); ++i)
+			{
+				const auto& b = buttons[i];
+				const f32 dx = x - b.center.x;
+				const f32 dy = y - b.center.y;
+				const f32 d2 = dx * dx + dy * dy;
+				const f32 hitR = b.radius * 1.08f;
+				if (d2 <= hitR * hitR && d2 < bestD2)
+				{
+					bestD2 = d2;
+					best.noteFlags = b.flags;
+					best.classicMask = static_cast<u16>(1u << i);
+				}
+			}
+			return best;
+		}
+
+		u8 hitTestFlags(f32 x, f32 y) const
+		{
+			return hitTest(x, y).noteFlags;
+		}
+
+		static ClassicGamepadLayout FromViewport(const AdaptiveViewport& vp)
+		{
+			ClassicGamepadLayout g {};
+			const f32 s = std::clamp(std::min(vp.width() / 1920.0f, vp.height() / 1080.0f), 0.85f, 1.15f);
+			const f32 d = 152.0f * s;      // diamond offset from cluster center
+			const f32 btnR = 86.0f * s;    // face button visual/hit radius
+			const f32 quadR = 62.0f * s;   // corner QUAD button radius
+			const f32 comboOff = 88.0f * s;
+			const f32 comboHalf = 48.0f * s;
+			const vec2 leftC(vp.left + 325.0f * s, vp.bottom - 265.0f * s);
+			const vec2 rightC(vp.right - 325.0f * s, vp.bottom - 265.0f * s);
+
+			auto fillCluster = [&](vec2 c, size_t baseBtn, size_t baseCombo)
+			{
+				// 0=Triangle (top), 1=Square (left), 2=Cross (bottom), 3=Circle (right)
+				g.buttons[baseBtn + 0] = { vec2(c.x,     c.y - d), btnR, static_cast<u8>(1u << 0), 0 };
+				g.buttons[baseBtn + 1] = { vec2(c.x - d, c.y),     btnR, static_cast<u8>(1u << 1), 1 };
+				g.buttons[baseBtn + 2] = { vec2(c.x,     c.y + d), btnR, static_cast<u8>(1u << 2), 2 };
+				g.buttons[baseBtn + 3] = { vec2(c.x + d, c.y),     btnR, static_cast<u8>(1u << 3), 3 };
+
+				// 4 diagonal combo zones (blue squares in reference), each lighting ONLY its own side's 2 buttons!
+				const u16 bTri = static_cast<u16>(1u << (baseBtn + 0));
+				const u16 bSq  = static_cast<u16>(1u << (baseBtn + 1));
+				const u16 bCr  = static_cast<u16>(1u << (baseBtn + 2));
+				const u16 bCir = static_cast<u16>(1u << (baseBtn + 3));
+				g.combos[baseCombo + 0] = { vec2(c.x - comboOff, c.y - comboOff), comboHalf, static_cast<u8>((1u << 0) | (1u << 1)), static_cast<u16>(bTri | bSq) };
+				g.combos[baseCombo + 1] = { vec2(c.x + comboOff, c.y - comboOff), comboHalf, static_cast<u8>((1u << 0) | (1u << 3)), static_cast<u16>(bTri | bCir) };
+				g.combos[baseCombo + 2] = { vec2(c.x - comboOff, c.y + comboOff), comboHalf, static_cast<u8>((1u << 1) | (1u << 2)), static_cast<u16>(bSq  | bCr) };
+				g.combos[baseCombo + 3] = { vec2(c.x + comboOff, c.y + comboOff), comboHalf, static_cast<u8>((1u << 3) | (1u << 2)), static_cast<u16>(bCir | bCr) };
+			};
+			fillCluster(leftC, 0, 0);
+			fillCluster(rightC, 4, 4);
+			// Corner QUAD (all 4 notes) buttons matching top-left & top-right small circles
+			g.buttons[8] = { vec2(leftC.x - 205.0f * s,  leftC.y - 175.0f * s),  quadR, 0x0Fu, 4 };
+			g.buttons[9] = { vec2(rightC.x + 205.0f * s, rightC.y - 175.0f * s), quadR, 0x0Fu, 4 };
+
+			g.slideUpperBottomY = vp.bottom - 515.0f * s;
+			g.centerDipLeftX = leftC.x + 225.0f * s;
+			g.centerDipRightX = rightC.x - 225.0f * s;
+			g.centerDipBottomY = vp.bottom - 260.0f * s;
+			return g;
+		}
+	};
+
+	void DrawTapModeOverlay(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		const AdaptiveViewport& vp,
+		const std::array<bool, 4>& lanePressed);
+
+	void DrawGameplayTouchControls(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		const ArcadeHUDData& hud);
 
 	void DrawArcadeHUD(
 		Render::Renderer2D& renderer,
@@ -120,6 +365,14 @@ namespace Comfy::PortableDsc
 		Render::Renderer2D& renderer,
 		const Studio::Editor::TargetRenderHelper& renderHelper,
 		const RenderPauseMenu& menu);
+
+	// Draws the full-viewport pause fade, Pause Menu, and screen fade strictly on top
+	// of gameplay AND HUD/Tap Mode overlays when RenderPlaySessionFrame used drawHud=false.
+	void RenderPlaySessionPauseOverlay(
+		const PlaySession& session,
+		Render::Renderer2D& renderer,
+		Studio::Editor::TargetRenderHelper& renderHelper,
+		const AdaptiveViewport& vp);
 
 	void DrawResultMenu(
 		Render::Renderer2D& renderer,

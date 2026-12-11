@@ -165,6 +165,167 @@ namespace Comfy::PortableDsc
 		return totalFrames > 0;
 	}
 
+	bool SongAudioBuffer::LoadOggPreview(const std::string& path, double startSec, double durationSec)
+	{
+		Clear();
+		if (durationSec <= 0.0) durationSec = 20.0;
+		std::FILE* f = OpenBinaryFile(path);
+		if (!f) return false;
+		std::fseek(f, 0, SEEK_END);
+		const long sz = std::ftell(f);
+		std::fseek(f, 0, SEEK_SET);
+		if (sz <= 0) { std::fclose(f); return false; }
+
+		std::vector<u8> encoded(static_cast<std::size_t>(sz));
+		const std::size_t readBytes = std::fread(encoded.data(), 1, encoded.size(), f);
+		std::fclose(f);
+		if (readBytes != encoded.size()) return false;
+
+		int err = 0;
+		stb_vorbis* v = stb_vorbis_open_memory(encoded.data(), static_cast<int>(encoded.size()), &err, nullptr);
+		if (!v) return false;
+		const stb_vorbis_info info = stb_vorbis_get_info(v);
+		const unsigned totalSrc = stb_vorbis_stream_length_in_samples(v);
+		if (info.channels <= 0 || info.sample_rate == 0 || totalSrc == 0)
+		{
+			stb_vorbis_close(v);
+			return false;
+		}
+		const double totalDur = static_cast<double>(totalSrc) / static_cast<double>(info.sample_rate);
+		double effStart = (startSec >= 0.0 && startSec < totalDur - 4.0)
+			? startSec
+			: (totalDur > 20.0 ? totalDur * 0.30 : 0.0);
+		unsigned wantSrc = static_cast<unsigned>(std::ceil(durationSec * static_cast<double>(info.sample_rate)));
+		if (wantSrc > totalSrc) wantSrc = totalSrc;
+		unsigned startSample = static_cast<unsigned>(std::min(std::max(0.0, effStart) * info.sample_rate, static_cast<double>(totalSrc)));
+		if (startSample + wantSrc > totalSrc)
+			startSample = (totalSrc > wantSrc) ? (totalSrc - wantSrc) : 0;
+
+		if (stb_vorbis_seek(v, startSample) != 1)
+			stb_vorbis_seek_start(v);
+
+		const int ch = info.channels;
+		std::vector<i16> interleaved(static_cast<std::size_t>(wantSrc) * static_cast<std::size_t>(ch));
+		const int decodedFrames = stb_vorbis_get_samples_short_interleaved(
+			v, ch, interleaved.data(), static_cast<int>(interleaved.size()));
+		stb_vorbis_close(v);
+		if (decodedFrames <= 0) return false;
+
+		constexpr u32 outRate = 48000;
+		const double ratio = static_cast<double>(info.sample_rate) / static_cast<double>(outRate);
+		const u64 outFrames = static_cast<u64>(static_cast<double>(decodedFrames) * static_cast<double>(outRate) / static_cast<double>(info.sample_rate));
+		if (outFrames == 0) return false;
+		stereo48k.resize(static_cast<std::size_t>(outFrames) * 2);
+		const bool hasVocal = (ch >= 4);
+		auto sampleAt = [&](int idx, int c) -> float {
+			const float base = static_cast<float>(interleaved[static_cast<std::size_t>(idx) * ch + (c < ch ? c : 0)]);
+			if (hasVocal)
+				return std::clamp(base + static_cast<float>(interleaved[static_cast<std::size_t>(idx) * ch + (2 + c)]), -32768.0f, 32767.0f);
+			return base;
+		};
+		for (u64 i = 0; i < outFrames; ++i)
+		{
+			const double srcPos = static_cast<double>(i) * ratio;
+			const int i0 = std::min(decodedFrames - 1, static_cast<int>(srcPos));
+			const int i1 = std::min(decodedFrames - 1, i0 + 1);
+			const float frac = static_cast<float>(srcPos - static_cast<double>(i0));
+			const float l = sampleAt(i0, 0) + (sampleAt(i1, 0) - sampleAt(i0, 0)) * frac;
+			const float r = sampleAt(i0, 1) + (sampleAt(i1, 1) - sampleAt(i0, 1)) * frac;
+			// Gentle 12ms fade-in at the very start so instant switches never click
+			float env = 1.0f;
+			if (i < 576) env = static_cast<float>(i) / 576.0f;
+			else if (i + 576 > outFrames) env = static_cast<float>(outFrames - i) / 576.0f;
+			stereo48k[static_cast<std::size_t>(i) * 2 + 0] = static_cast<i16>(std::clamp(l * env, -32768.0f, 32767.0f));
+			stereo48k[static_cast<std::size_t>(i) * 2 + 1] = static_cast<i16>(std::clamp(r * env, -32768.0f, 32767.0f));
+		}
+		sampleRate = outRate;
+		sourceChannels = 2;
+		totalFrames = outFrames;
+		return totalFrames > 0;
+	}
+
+	bool SongAudioBuffer::LoadMediaFile(const std::string& path)
+	{
+		Clear();
+		const std::wstring widePath = ToWideBestEffort(path);
+		if (widePath.empty()) return false;
+
+		const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		const bool coInit = SUCCEEDED(coHr);
+		const HRESULT mfHr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+		if (FAILED(mfHr))
+		{
+			if (coInit) CoUninitialize();
+			return false;
+		}
+
+		IMFSourceReader* reader = nullptr;
+		HRESULT hr = MFCreateSourceReaderFromURL(widePath.c_str(), nullptr, &reader);
+		if (SUCCEEDED(hr) && reader)
+		{
+			reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+			reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+
+			IMFMediaType* outType = nullptr;
+			if (SUCCEEDED(MFCreateMediaType(&outType)))
+			{
+				outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+				outType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+				outType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+				outType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+				outType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+				outType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+				outType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48000 * 4);
+				hr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, outType);
+				outType->Release();
+			}
+
+			if (SUCCEEDED(hr))
+			{
+				for (;;)
+				{
+					DWORD streamIdx = 0, flags = 0;
+					LONGLONG ts = 0;
+					IMFSample* sample = nullptr;
+					hr = reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
+					if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+					{
+						if (sample) sample->Release();
+						break;
+					}
+					if (sample)
+					{
+						IMFMediaBuffer* buf = nullptr;
+						if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf)
+						{
+							BYTE* data = nullptr;
+							DWORD len = 0;
+							if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && len >= 4)
+							{
+								const size_t samplesCount = (len / 4) * 2;
+								const size_t oldSz = stereo48k.size();
+								stereo48k.resize(oldSz + samplesCount);
+								std::memcpy(stereo48k.data() + oldSz, data, samplesCount * sizeof(i16));
+								buf->Unlock();
+							}
+							buf->Release();
+						}
+						sample->Release();
+					}
+				}
+			}
+			reader->Release();
+		}
+
+		MFShutdown();
+		if (coInit) CoUninitialize();
+
+		sampleRate = 48000;
+		sourceChannels = 2;
+		totalFrames = stereo48k.size() / 2;
+		return totalFrames > 0;
+	}
+
 	void SongAudioBuffer::Clear()
 	{
 		totalFrames = 0;
@@ -196,6 +357,9 @@ namespace Comfy::PortableDsc
 		std::mutex mutex;
 		bool running = false;
 		bool songPlaying = false;
+		bool loopEnabled = false;
+		u64 loopStartFrame = 0;
+		u64 loopEndFrame = 0;
 		u64 songFrameCursor = 0;
 		i64 lastMixQpc = 0;
 		u64 lastReportedSongFrame = 0;
@@ -297,9 +461,24 @@ namespace Comfy::PortableDsc
 		impl->songFrameCursor = 0;
 		impl->lastReportedSongFrame = 0;
 		impl->maxReportedSeconds = 0.0;
+		impl->loopEnabled = false;
+		impl->loopStartFrame = 0;
+		impl->loopEndFrame = impl->song ? impl->song->totalFrames : 0;
 		impl->lastMixQpc = QpcNow();
 		impl->vocalCurrentGain = 1.0f;
 		impl->vocalTargetGain = 1.0f;
+	}
+
+	void WinAudioEngine::SetLoopRange(bool enabled, double startSec, double endSec)
+	{
+		if (!impl) return;
+		std::lock_guard<std::mutex> lock(impl->mutex);
+		impl->loopEnabled = enabled;
+		const u64 total = impl->song ? impl->song->totalFrames : 0;
+		const u64 startF = (startSec > 0.0) ? static_cast<u64>(startSec * Impl::SampleRate) : 0;
+		const u64 endF = (endSec > startSec && endSec > 0.0) ? static_cast<u64>(endSec * Impl::SampleRate) : total;
+		impl->loopStartFrame = std::min(startF, total);
+		impl->loopEndFrame = (endF > impl->loopStartFrame && endF <= total) ? endF : total;
 	}
 
 	void WinAudioEngine::SetSongPlaying(bool playing)
@@ -373,10 +552,16 @@ namespace Comfy::PortableDsc
 		std::lock_guard<std::mutex> lock(impl->mutex);
 		impl->sfxMixer->Mix(impl->sfxScratch.data(), frames, Impl::SampleRate);
 
-		const bool playSong = impl->songPlaying && impl->song && impl->songFrameCursor < impl->song->totalFrames;
+		const bool playSong = impl->songPlaying && impl->song && impl->song->totalFrames > 0 &&
+			(impl->loopEnabled || impl->songFrameCursor < impl->song->totalFrames);
 		const i16* songData = playSong ? impl->song->stereo48k.data() : nullptr;
 		const i16* vocalData = (playSong && impl->song->HasVocalTrack()) ? impl->song->vocal48k.data() : nullptr;
 		const u64 songTotal = impl->song ? impl->song->totalFrames : 0;
+		const u64 loopStart = impl->loopEnabled ? std::min(impl->loopStartFrame, songTotal) : 0;
+		const u64 loopEnd = (impl->loopEnabled && impl->loopEndFrame > loopStart && impl->loopEndFrame <= songTotal)
+			? impl->loopEndFrame : songTotal;
+		const bool isSnippetLoop = impl->loopEnabled && (loopStart > 0 || loopEnd < songTotal);
+		constexpr u64 previewFadeFrames = Impl::SampleRate / 2; // 0.5s smooth preview fade
 		u64 cursor = impl->songFrameCursor;
 		const float baseScale = (vocalData ? 0.65f : 0.80f) * impl->bgmGain;
 		constexpr float fadeStep = 1.0f / (0.12f * static_cast<float>(Impl::SampleRate));
@@ -388,13 +573,24 @@ namespace Comfy::PortableDsc
 			else if (impl->vocalCurrentGain > impl->vocalTargetGain)
 				impl->vocalCurrentGain = std::max(impl->vocalTargetGain, impl->vocalCurrentGain - fadeStep);
 
+			if (playSong && impl->loopEnabled && cursor >= loopEnd && loopEnd > loopStart)
+				cursor = loopStart;
+
 			i32 sl = 0, sr = 0;
 			if (playSong && cursor < songTotal)
 			{
-				const float bgL = static_cast<float>(songData[cursor * 2 + 0]) * baseScale;
-				const float bgR = static_cast<float>(songData[cursor * 2 + 1]) * baseScale;
-				const float vocL = vocalData ? (static_cast<float>(vocalData[cursor * 2 + 0]) * baseScale * impl->vocalCurrentGain) : 0.0f;
-				const float vocR = vocalData ? (static_cast<float>(vocalData[cursor * 2 + 1]) * baseScale * impl->vocalCurrentGain) : 0.0f;
+				float env = 1.0f;
+				if (isSnippetLoop && loopEnd > loopStart + previewFadeFrames * 2)
+				{
+					if (cursor - loopStart < previewFadeFrames)
+						env = static_cast<float>(cursor - loopStart) / static_cast<float>(previewFadeFrames);
+					else if (loopEnd - cursor < previewFadeFrames)
+						env = static_cast<float>(loopEnd - cursor) / static_cast<float>(previewFadeFrames);
+				}
+				const float bgL = static_cast<float>(songData[cursor * 2 + 0]) * baseScale * env;
+				const float bgR = static_cast<float>(songData[cursor * 2 + 1]) * baseScale * env;
+				const float vocL = vocalData ? (static_cast<float>(vocalData[cursor * 2 + 0]) * baseScale * env * impl->vocalCurrentGain) : 0.0f;
+				const float vocR = vocalData ? (static_cast<float>(vocalData[cursor * 2 + 1]) * baseScale * env * impl->vocalCurrentGain) : 0.0f;
 				sl = static_cast<i32>(bgL + vocL);
 				sr = static_cast<i32>(bgR + vocR);
 				++cursor;
@@ -664,8 +860,8 @@ namespace Comfy::PortableDsc
 		const LONGLONG newTarget = static_cast<LONGLONG>(std::max(0.0, movieSeconds) * 10000000.0);
 		{
 			std::lock_guard<std::mutex> lock(impl->mutex);
-			constexpr LONGLONG BackwardToleranceHns = 2000000LL;   // 0.2s
-			constexpr LONGLONG ForwardSeekThresholdHns = 30000000LL; // 3.0s (> typical H.264 GOPs)
+			constexpr LONGLONG BackwardToleranceHns = 600000LL;   // 0.06s hard sync
+			constexpr LONGLONG ForwardSeekThresholdHns = 5000000LL; // 0.50s hard sync catchup
 
 			const LONGLONG activeRef = impl->atEof
 				? std::max(impl->decodedHns, impl->eofHns)

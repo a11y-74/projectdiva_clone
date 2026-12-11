@@ -2,7 +2,7 @@
 namespace Comfy::IOS {
 struct Layout {
     static constexpr float LaneStartStageY = 576.0f;
-    static constexpr float SlideEndStageY = 794.0f;
+    static constexpr float SlideEndStageY = 974.0f;
     float width, height, safeLeft, safeRight, safeTop, safeBottom;
     static Layout FromFramebuffer(int pixelsWide, int pixelsHigh,
         float left = 0, float right = 0, float top = 0, float bottom = 0);

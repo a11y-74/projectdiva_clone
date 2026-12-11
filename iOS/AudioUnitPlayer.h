@@ -1,5 +1,6 @@
 #pragma once
 #include "ButtonAudio.h"
+#include "PortableSfxEngine.h"
 #include "PlaySession.h"
 #include <cstdint>
 #include <atomic>
@@ -45,6 +46,16 @@ public:
     void StopMenuMusic();
     void SetMenuMusicGain(float gain);
     bool MenuMusicPlaying() const { return menuMusicActive_.load(std::memory_order_relaxed); }
+    // Result-screen BGM: loops as soon as the Result screen becomes active.
+    bool LoadResultMusic(const char* path);
+    void PlayResultMusic();
+    void StopResultMusic();
+    void SetResultMusicGain(float gain);
+    bool ResultMusicPlaying() const { return resultMusicActive_.load(std::memory_order_relaxed); }
+    bool LoadResultFailMusic(const char* path);
+    void PlayResultFailMusic();
+    void StopResultFailMusic();
+    bool ResultFailMusicPlaying() const { return resultFailMusicActive_.load(std::memory_order_relaxed); }
     // Cuts every queued and sounding effect, e.g. when leaving a song.
     void StopSounds();
     void Play();
@@ -55,6 +66,9 @@ public:
     void ResumeOutput();
     void Seek(double seconds);
     double Position() const;
+    double Duration() const;
+    std::vector<std::string> HitSoundNames() const;
+    void SetHitSoundIndex(int index);
 private:
     static OSStatus Render(void* self, AudioUnitRenderActionFlags*, const AudioTimeStamp*,
                            UInt32, UInt32 frames, AudioBufferList* output);
@@ -76,11 +90,22 @@ private:
     std::atomic<uint64_t> menuMusicCursor_ {0};
     std::atomic<float> menuMusicGain_ {0.42f};
     std::atomic<bool> menuMusicActive_ {false};
+    std::vector<float> resultMusic_;
+    std::atomic<uint64_t> resultMusicCursor_ {0};
+    std::atomic<float> resultMusicGain_ {0.55f};
+    std::atomic<bool> resultMusicActive_ {false};
+    std::vector<float> resultFailMusic_;
+    std::atomic<uint64_t> resultFailMusicCursor_ {0};
+    std::atomic<bool> resultFailMusicActive_ {false};
     // Song transport. The output unit stays started while the app is active so
     // menu SFX, previews and the guide vocal are audible outside gameplay.
     std::atomic<bool> transport_ {false};
     // Engine mixer. Only touched from Render(), which drains events_ first.
     PortableDsc::ButtonAudio game_;
+    PortableDsc::DevRomSfxBank sfxBank_;
+    std::vector<unsigned> hitSoundIDs_;
+    std::atomic<int> selectedHitSound_ {0};
+    int appliedHitSound_ = -1;
     std::array<PortableDsc::SoundEvent, 256> events_ {};
     std::atomic<unsigned> write_ {0}, read_ {0};
     std::atomic<bool> resetSounds_ {false};

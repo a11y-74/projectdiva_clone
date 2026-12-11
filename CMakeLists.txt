@@ -18,13 +18,13 @@ set_target_properties(ios_vpx PROPERTIES
     IMPORTED_LOCATION "${VPX_ROOT}/lib/libvpx.a"
     INTERFACE_INCLUDE_DIRECTORIES "${VPX_ROOT}/include")
 set(ANDROID_CPP "${CMAKE_CURRENT_SOURCE_DIR}/AndroidPort/app/src/main/cpp")
-set(ANDROID_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/AndroidPort/app/src/main/assets")
+set(APK_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/AndroidPort/app/src/main/apk_assets")
+# Bundle ONLY DMCA-free custom UI assets, license, and app icon catalog.
+# SEGA / copyrighted assets are placed by the user into Files -> Project Diva FT -> Assets.
 set(BUNDLE_ASSETS
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libvpx/src/LICENSE"
-    "${ANDROID_ASSETS}/dev_rom"
-    "${ANDROID_ASSETS}/classic"
-    "${ANDROID_ASSETS}/sfx"
-    "${ANDROID_ASSETS}/menu_vox_ipad.mp3")
+    "${APK_ASSETS}/dev_rom"
+    "${IOS_DIR}/Assets.xcassets")
 set_source_files_properties(${BUNDLE_ASSETS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 add_executable(ProjectDiva MACOSX_BUNDLE
     "${IOS_DIR}/main.mm"
@@ -47,13 +47,15 @@ target_compile_features(ProjectDiva PRIVATE cxx_std_17)
 target_link_libraries(ProjectDiva PRIVATE comfy_dsc ios_vpx
     "-framework UIKit" "-framework Foundation" "-framework CoreGraphics" "-framework OpenGLES"
     "-framework QuartzCore" "-framework AudioToolbox" "-framework AVFoundation"
-    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
+    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo"
+    "-framework GameController")
 set_target_properties(ProjectDiva PROPERTIES
     OBJCXX_STANDARD 17
     OBJCXX_STANDARD_REQUIRED YES
     MACOSX_BUNDLE_INFO_PLIST "${IOS_DIR}/Info.plist"
-    XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "2"
+    XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
     XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.comfy.projectdiva"
+    XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
     XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"
     XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
     XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS "iphoneos"

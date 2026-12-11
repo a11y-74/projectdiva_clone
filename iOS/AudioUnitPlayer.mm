@@ -156,6 +156,43 @@ void AudioUnitPlayer::StopMenuMusic() {
 void AudioUnitPlayer::SetMenuMusicGain(float gain) {
     menuMusicGain_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);
 }
+bool AudioUnitPlayer::LoadResultMusic(const char* path) {
+    StopResultMusic();
+    if (!path || !*path) return false;
+    std::vector<float> decoded;
+    if (!DecodeFile(path, static_cast<int>(sampleRate_), decoded)) return false;
+    resultMusic_ = std::move(decoded);
+    resultMusicCursor_.store(0, std::memory_order_relaxed);
+    return true;
+}
+void AudioUnitPlayer::PlayResultMusic() {
+    if (resultMusic_.size() < 2) return;
+    resultMusicCursor_.store(0, std::memory_order_relaxed);
+    resultMusicActive_.store(true, std::memory_order_relaxed);
+}
+void AudioUnitPlayer::StopResultMusic() {
+    resultMusicActive_.store(false, std::memory_order_relaxed);
+}
+void AudioUnitPlayer::SetResultMusicGain(float gain) {
+    resultMusicGain_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+bool AudioUnitPlayer::LoadResultFailMusic(const char* path) {
+    StopResultFailMusic();
+    if (!path || !*path) return false;
+    std::vector<float> decoded;
+    if (!DecodeFile(path, static_cast<int>(sampleRate_), decoded)) return false;
+    resultFailMusic_ = std::move(decoded);
+    resultFailMusicCursor_.store(0, std::memory_order_relaxed);
+    return true;
+}
+void AudioUnitPlayer::PlayResultFailMusic() {
+    if (resultFailMusic_.size() < 2) return;
+    resultFailMusicCursor_.store(0, std::memory_order_relaxed);
+    resultFailMusicActive_.store(true, std::memory_order_relaxed);
+}
+void AudioUnitPlayer::StopResultFailMusic() {
+    resultFailMusicActive_.store(false, std::memory_order_relaxed);
+}
 bool AudioUnitPlayer::LoadEffects(const char* directory) {
     if (!directory) return false;
     NSString* base = [NSString stringWithUTF8String:directory];
@@ -172,18 +209,29 @@ bool AudioUnitPlayer::LoadEffects(const char* directory) {
                 duplicateSuffix) == 0)
             name.erase(name.size() - duplicateSuffix.size());
         NSString* path = [base stringByAppendingPathComponent:file];
-        // The dev_rom bank already carries these samples with their original
-        // per-sample volumes; the loose WAVs are only a fallback.
-        if (game_.HasSource(name)) continue;
+        // The dev_rom bank already carries most samples, except explicit custom overrides like Chance Success.
+        if (game_.HasSource(name) && name != "se_ft_game_chance_success_01") continue;
         if (!ReadAllBytes(path.UTF8String, bytes)) continue;
         game_.LoadWav(name, bytes.data(), bytes.size(), 1.0f);
     }
     return game_.SourceCount() > 0;
 }
 bool AudioUnitPlayer::LoadDevRomBank() {
-    PortableDsc::DevRomSfxBank bank;
-    if (!bank.LoadFromDevRom(game_)) return false;
+    if (!sfxBank_.LoadFromDevRom(game_)) return false;
+    hitSoundIDs_.clear();
+    for (unsigned id = 0; id < sfxBank_.buttonNames.size(); ++id)
+        if (!sfxBank_.buttonNames[id].empty() && game_.HasSource(sfxBank_.buttonNames[id]) &&
+            (hitSoundIDs_.empty() || sfxBank_.buttonNames[hitSoundIDs_.back()] != sfxBank_.buttonNames[id]))
+            hitSoundIDs_.push_back(id);
     return game_.SourceCount() > 0;
+}
+std::vector<std::string> AudioUnitPlayer::HitSoundNames() const {
+    std::vector<std::string> names;
+    for (unsigned id : hitSoundIDs_) names.push_back(sfxBank_.buttonNames[id]);
+    return names;
+}
+void AudioUnitPlayer::SetHitSoundIndex(int index) {
+    selectedHitSound_.store(index, std::memory_order_relaxed);
 }
 OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, const AudioTimeStamp*,
                                  UInt32, UInt32 frames, AudioBufferList* output) {
@@ -231,6 +279,35 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
             player->menuMusicCursor_.store(at, std::memory_order_relaxed);
         }
     }
+    // Result-screen BGM loops while the Result screen is visible.
+    if (player->resultMusicActive_.load(std::memory_order_relaxed)) {
+        const uint64_t musicFrames = player->resultMusic_.size() / 2;
+        if (musicFrames) {
+            const float gain = player->resultMusicGain_.load(std::memory_order_relaxed);
+            uint64_t at = player->resultMusicCursor_.load(std::memory_order_relaxed);
+            for (UInt32 i = 0; i < frames; ++i) {
+                if (at >= musicFrames) at = 0;
+                dest[i * 2] += player->resultMusic_[at * 2] * gain;
+                dest[i * 2 + 1] += player->resultMusic_[at * 2 + 1] * gain;
+                ++at;
+            }
+            player->resultMusicCursor_.store(at, std::memory_order_relaxed);
+        }
+    }
+    if (player->resultFailMusicActive_.load(std::memory_order_relaxed)) {
+        const uint64_t musicFrames = player->resultFailMusic_.size() / 2;
+        if (musicFrames) {
+            const float gain = player->resultMusicGain_.load(std::memory_order_relaxed);
+            uint64_t at = player->resultFailMusicCursor_.load(std::memory_order_relaxed);
+            for (UInt32 i = 0; i < frames; ++i) {
+                if (at >= musicFrames) at = 0;
+                dest[i * 2] += player->resultFailMusic_[at * 2] * gain;
+                dest[i * 2 + 1] += player->resultFailMusic_[at * 2 + 1] * gain;
+                ++at;
+            }
+            player->resultFailMusicCursor_.store(at, std::memory_order_relaxed);
+        }
+    }
     // Menu preview loops inside its decoded window and is independent of the
     // song transport, so it keeps playing while browsing the song list.
     if (player->previewActive_.load(std::memory_order_relaxed)) {
@@ -253,6 +330,14 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
     // the looping chain-slide sub voice and the resolved slide/touch samples.
     if (player->resetSounds_.exchange(false, std::memory_order_relaxed))
         player->game_.StopAll();
+    const int hitIndex = player->selectedHitSound_.load(std::memory_order_relaxed);
+    if (hitIndex != player->appliedHitSound_ &&
+        hitIndex >= 0 && hitIndex < static_cast<int>(player->hitSoundIDs_.size())) {
+        player->game_.SetResolvedNames(
+            player->sfxBank_.buttonNames[player->hitSoundIDs_[hitIndex]],
+            player->game_.SlideName(), player->game_.ChainNames(), player->game_.TouchNames());
+        player->appliedHitSound_ = hitIndex;
+    }
     unsigned read = player->read_.load(std::memory_order_relaxed);
     const unsigned write = player->write_.load(std::memory_order_acquire);
     while (read != write) {
@@ -292,4 +377,5 @@ void AudioUnitPlayer::Seek(double s) {
     cursor_ = std::min<uint64_t>(pcm_.size() / 2, static_cast<uint64_t>(std::max(0.0, s) * sampleRate_));
 }
 double AudioUnitPlayer::Position() const { return cursor_.load(std::memory_order_acquire) / sampleRate_; }
+double AudioUnitPlayer::Duration() const { return (pcm_.size() / 2) / sampleRate_; }
 }

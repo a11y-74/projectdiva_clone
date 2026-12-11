@@ -1,6 +1,7 @@
 #import "GameViewController.h"
 #import "EAGLView.h"
 #import <AVFoundation/AVFoundation.h>
+#import <GameController/GameController.h>
 #import <OpenGLES/ES3/gl.h>
 #import <mach/mach_time.h>
 #include "FileSystem_iOS.h"
@@ -17,6 +18,7 @@
 
 namespace {
 struct PendingLaneTap { float x, y; double time; };
+struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 }
 
 @implementation GameViewController {
@@ -24,6 +26,9 @@ struct PendingLaneTap { float x, y; double time; };
     CADisplayLink* _displayLink;
     UIView* _menu;
     UILabel* _status;
+    UIButton* _reloadButton;
+    UIButton* _filesButton;
+    UILabel* _creditsLabel;
     std::unique_ptr<Comfy::IOS::GameRuntime> _runtime;
     Comfy::IOS::AudioUnitPlayer _audio;
     Comfy::IOS::VideoPlayer _video;
@@ -44,6 +49,15 @@ struct PendingLaneTap { float x, y; double time; };
     std::unordered_map<int, float> _touchX;
     std::unordered_map<int, float> _touchY;
     std::unordered_map<int, PendingLaneTap> _pendingLaneTaps;
+    std::unordered_map<int, HeldSongArrow> _heldSongArrows;
+    int _menuDragTouchId = -1;
+    float _menuDragLastY = 0.0f;
+    float _menuDragAccumY = 0.0f;
+    bool _menuDragScrolled = false;
+    bool _gpStickLeft = false;
+    bool _gpStickRight = false;
+    bool _gpL2Down = false;
+    bool _gpR2Down = false;
 }
 - (void)loadView {
     _glView = [[EAGLView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -58,12 +72,14 @@ struct PendingLaneTap { float x, y; double time; };
         encoding:NSUTF8StringEncoding error:nil] lowercaseString];
     _pvAspectFill = [value hasPrefix:@"fill"];
     _audio.Open();
-    NSString* effectsPath = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"sfx"];
-    _audio.LoadEffects(effectsPath.UTF8String);
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioInterrupted:)
         name:AVAudioSessionInterruptionNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioRouteChanged:)
         name:AVAudioSessionRouteChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(controllerDidConnect:)
+        name:GCControllerDidConnectNotification object:nil];
+    for (GCController* controller in [GCController controllers])
+        [self configureGamepad:controller];
     [self makeMenu];
     [self restorePausedGame];
 }
@@ -81,27 +97,266 @@ struct PendingLaneTap { float x, y; double time; };
     if (_runtime) _runtime->Pause();
     [self pauseGame];
 }
+- (double)cbfInputTime:(NSTimeInterval)eventTimestamp {
+    const double timingOff = _runtime ? _runtime->TimingOffsetSeconds() : 0.0;
+    if (_prerollRemaining > 0) return _chartTime;
+    double age = 0.0;
+    if (eventTimestamp > 0.0) {
+        const double now = CACurrentMediaTime();
+        if (now >= eventTimestamp && (now - eventTimestamp) < 0.05)
+            age = std::clamp(now - eventTimestamp, 0.0, 0.025);
+    }
+    return std::max(0.0, _audio.Position() - _offsets.song + timingOff - age);
+}
+- (void)controllerDidConnect:(NSNotification*)notification {
+    GCController* controller = notification.object;
+    if ([controller isKindOfClass:[GCController class]])
+        [self configureGamepad:controller];
+}
+- (void)configureGamepad:(GCController*)controller {
+    GCExtendedGamepad* pad = controller.extendedGamepad;
+    if (!pad) return;
+    __weak GameViewController* weakSelf = self;
+    auto handleNote = ^(int bindId, int noteBit, uint16_t classicMask, BOOL pressed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime) return;
+            if (!s->_runtime->Playing()) {
+                if (!pressed) return;
+                if (noteBit == 2) {
+                    if (s->_runtime->Screen() == 2) { [s uiSound:"se_ft_music_selector_enter_01"]; [s startSelectedSong]; }
+                    else { s->_runtime->MenuAction(4); [s uiSound:"se_ft_sys_select_01"]; }
+                } else if (noteBit == 3) {
+                    s->_runtime->MenuBack(); [s uiSound:"se_ft_sys_cansel_01"];
+                } else if (noteBit == 1 && s->_runtime->Screen() == 2) {
+                    s->_runtime->MenuAction(6); [s uiSound:"se_ft_music_selector_sortfilter_change_01"];
+                } else if (noteBit == 0 && s->_runtime->Screen() == 2) {
+                    s->_runtime->MenuAction(8); [s uiSound:"se_ft_music_selector_select_01"];
+                }
+                return;
+            }
+            const double t = [s cbfInputTime:0.0];
+            if (pressed) s->_runtime->Press(bindId, 1 << noteBit, t, classicMask);
+            else s->_runtime->Release(bindId, t);
+            [s applyCommands];
+        });
+    };
+    pad.buttonY.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) { handleNote(40000, 0, 1u << 4, pressed); };
+    pad.buttonX.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) { handleNote(40001, 1, 1u << 5, pressed); };
+    pad.buttonA.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) { handleNote(40002, 2, 1u << 6, pressed); };
+    pad.buttonB.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) { handleNote(40003, 3, 1u << 7, pressed); };
+    pad.dpad.up.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime) return;
+            if (!s->_runtime->Playing()) { if (pressed) { s->_runtime->MenuAction(0); [s uiSound:"se_ft_music_selector_select_01"]; } return; }
+            const double t = [s cbfInputTime:0.0];
+            if (pressed) s->_runtime->Press(40004, 1 << 0, t, 1u << 0); else s->_runtime->Release(40004, t);
+        });
+    };
+    pad.dpad.left.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime) return;
+            if (!s->_runtime->Playing()) { if (pressed) { s->_runtime->MenuAction(2); [s uiSound:"se_ft_music_selector_difficulty_change_01"]; } return; }
+            const double t = [s cbfInputTime:0.0];
+            if (pressed) s->_runtime->Press(40005, 1 << 1, t, 1u << 1); else s->_runtime->Release(40005, t);
+        });
+    };
+    pad.dpad.down.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime) return;
+            if (!s->_runtime->Playing()) { if (pressed) { s->_runtime->MenuAction(1); [s uiSound:"se_ft_music_selector_select_01"]; } return; }
+            const double t = [s cbfInputTime:0.0];
+            if (pressed) s->_runtime->Press(40006, 1 << 2, t, 1u << 2); else s->_runtime->Release(40006, t);
+        });
+    };
+    pad.dpad.right.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime) return;
+            if (!s->_runtime->Playing()) { if (pressed) { s->_runtime->MenuAction(3); [s uiSound:"se_ft_music_selector_difficulty_change_01"]; } return; }
+            const double t = [s cbfInputTime:0.0];
+            if (pressed) s->_runtime->Press(40007, 1 << 3, t, 1u << 3); else s->_runtime->Release(40007, t);
+        });
+    };
+    pad.leftShoulder.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime) return;
+            if (!s->_runtime->Playing()) {
+                if (pressed) {
+                    if (s->_runtime->Screen() == 2) {
+                        s->_runtime->MenuAction(9);
+                        [s uiSound:"se_ft_music_selector_sortfilter_change_01"];
+                    } else {
+                        s->_runtime->MenuAction(2);
+                        [s uiSound:"se_ft_sys_select_01"];
+                    }
+                }
+                return;
+            }
+            const double t = [s cbfInputTime:0.0];
+            s->_runtime->TriggerBindInput(0, pressed, t);
+        });
+    };
+    pad.rightShoulder.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime) return;
+            if (!s->_runtime->Playing()) {
+                if (pressed) {
+                    if (s->_runtime->Screen() == 2) {
+                        s->_runtime->MenuAction(10);
+                        [s uiSound:"se_ft_music_selector_sortfilter_change_01"];
+                    } else {
+                        s->_runtime->MenuAction(3);
+                        [s uiSound:"se_ft_sys_select_01"];
+                    }
+                }
+                return;
+            }
+            const double t = [s cbfInputTime:0.0];
+            s->_runtime->TriggerBindInput(1, pressed, t);
+        });
+    };
+    pad.leftTrigger.valueChangedHandler = ^(GCControllerButtonInput*, float value, BOOL) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime || !s->_runtime->Playing()) return;
+            const bool down = value > 0.5f;
+            if (down == s->_gpL2Down) return;
+            s->_gpL2Down = down;
+            const double t = [s cbfInputTime:0.0];
+            s->_runtime->TriggerBindInput(2, down, t);
+        });
+    };
+    pad.rightTrigger.valueChangedHandler = ^(GCControllerButtonInput*, float value, BOOL) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime || !s->_runtime->Playing()) return;
+            const bool down = value > 0.5f;
+            if (down == s->_gpR2Down) return;
+            s->_gpR2Down = down;
+            const double t = [s cbfInputTime:0.0];
+            s->_runtime->TriggerBindInput(3, down, t);
+        });
+    };
+    auto handleStick = ^(float lx, float rx) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GameViewController* s = weakSelf;
+            if (!s || !s->_runtime || !s->_runtime->Playing()) return;
+            const bool left = (lx < -0.45f || rx < -0.45f);
+            const bool right = (lx > 0.45f || rx > 0.45f);
+            const double t = [s cbfInputTime:0.0];
+            if (left != s->_gpStickLeft) {
+                s->_gpStickLeft = left;
+                if (left) s->_runtime->Slide(40012, false, t); else s->_runtime->Release(40012, t);
+            }
+            if (right != s->_gpStickRight) {
+                s->_gpStickRight = right;
+                if (right) s->_runtime->Slide(40013, true, t); else s->_runtime->Release(40013, t);
+            }
+        });
+    };
+    pad.leftThumbstick.valueChangedHandler = ^(GCControllerDirectionPad*, float xValue, float) {
+        handleStick(xValue, pad.rightThumbstick.xAxis.value);
+    };
+    pad.rightThumbstick.valueChangedHandler = ^(GCControllerDirectionPad*, float xValue, float) {
+        handleStick(pad.leftThumbstick.xAxis.value, xValue);
+    };
+    if (@available(iOS 13.0, *)) {
+        pad.buttonMenu.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) {
+            if (!pressed) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                GameViewController* s = weakSelf;
+                if (!s || !s->_runtime) return;
+                if (s->_runtime->Playing()) {
+                    if (s->_runtime->Paused()) s->_runtime->Resume();
+                    else s->_runtime->Pause();
+                    [s applyCommands];
+                } else {
+                    if (s->_runtime->Screen() == 2) { [s uiSound:"se_ft_music_selector_enter_01"]; [s startSelectedSong]; }
+                    else { s->_runtime->MenuAction(4); [s uiSound:"se_ft_sys_select_01"]; }
+                }
+            });
+        };
+    }
+}
 - (void)makeMenu {
     _menu = [[UIView alloc] initWithFrame:self.view.bounds];
     _menu.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _menu.backgroundColor = UIColor.blackColor;
+    _menu.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.11 alpha:1.0];
     [self.view addSubview:_menu];
+
     _status = [[UILabel alloc] initWithFrame:CGRectZero];
-    _status.text = @"Loading game resources…";
-    _status.font = [UIFont systemFontOfSize:20 weight:UIFontWeightMedium];
+    _status.text = @"Loading Project Diva FT…";
+    _status.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
     _status.textColor = UIColor.whiteColor;
     _status.textAlignment = NSTextAlignmentCenter;
+    _status.numberOfLines = 0;
     _status.translatesAutoresizingMaskIntoConstraints = NO;
     [_menu addSubview:_status];
+
+    _reloadButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_reloadButton setTitle:@"Проверить снова / Reload" forState:UIControlStateNormal];
+    _reloadButton.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [_reloadButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    _reloadButton.backgroundColor = [UIColor colorWithRed:10.0/255.0 green:115.0/255.0 blue:127.0/255.0 alpha:1.0];
+    _reloadButton.layer.cornerRadius = 20.0;
+    _reloadButton.contentEdgeInsets = UIEdgeInsetsMake(10, 22, 10, 22);
+    _reloadButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _reloadButton.hidden = YES;
+    [_reloadButton addTarget:self action:@selector(refreshMods) forControlEvents:UIControlEventTouchUpInside];
+    [_menu addSubview:_reloadButton];
+
+    _filesButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_filesButton setTitle:@"Открыть «Файлы» / Open Files" forState:UIControlStateNormal];
+    _filesButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    [_filesButton setTitleColor:[UIColor colorWithRed:0.45 green:0.88 blue:0.95 alpha:1.0] forState:UIControlStateNormal];
+    _filesButton.layer.cornerRadius = 20.0;
+    _filesButton.layer.borderWidth = 1.0;
+    _filesButton.layer.borderColor = [UIColor colorWithRed:0.45 green:0.88 blue:0.95 alpha:0.65].CGColor;
+    _filesButton.contentEdgeInsets = UIEdgeInsetsMake(10, 20, 10, 20);
+    _filesButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _filesButton.hidden = YES;
+    [_filesButton addTarget:self action:@selector(openFilesFolder) forControlEvents:UIControlEventTouchUpInside];
+    [_menu addSubview:_filesButton];
+
+    _creditsLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _creditsLabel.text = @"Project Diva FT  •  Development & Ports: quwerix  •  Core: samyuu (GPLv3)  •  TG/YT: @qwrxw";
+    _creditsLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    _creditsLabel.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+    _creditsLabel.textAlignment = NSTextAlignmentCenter;
+    _creditsLabel.numberOfLines = 0;
+    _creditsLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_menu addSubview:_creditsLabel];
+
     [NSLayoutConstraint activateConstraints:@[
-        [_status.centerYAnchor constraintEqualToAnchor:_menu.centerYAnchor],
+        [_status.centerYAnchor constraintEqualToAnchor:_menu.centerYAnchor constant:-36],
         [_status.centerXAnchor constraintEqualToAnchor:_menu.centerXAnchor],
-        [_status.widthAnchor constraintLessThanOrEqualToAnchor:_menu.widthAnchor multiplier:0.9]
+        [_status.widthAnchor constraintLessThanOrEqualToAnchor:_menu.widthAnchor multiplier:0.85],
+
+        [_reloadButton.topAnchor constraintEqualToAnchor:_status.bottomAnchor constant:20],
+        [_reloadButton.trailingAnchor constraintEqualToAnchor:_menu.centerXAnchor constant:-8],
+
+        [_filesButton.topAnchor constraintEqualToAnchor:_status.bottomAnchor constant:20],
+        [_filesButton.leadingAnchor constraintEqualToAnchor:_menu.centerXAnchor constant:8],
+
+        [_creditsLabel.bottomAnchor constraintEqualToAnchor:_menu.safeAreaLayoutGuide.bottomAnchor constant:-14],
+        [_creditsLabel.centerXAnchor constraintEqualToAnchor:_menu.centerXAnchor],
+        [_creditsLabel.widthAnchor constraintLessThanOrEqualToAnchor:_menu.widthAnchor multiplier:0.9]
     ]];
     UILongPressGestureRecognizer* reload = [[UILongPressGestureRecognizer alloc]
         initWithTarget:self action:@selector(refreshGesture:)];
     reload.minimumPressDuration = 1.5;
     [_glView addGestureRecognizer:reload];
+}
+- (void)openFilesFolder {
+    NSString* docs = [NSString stringWithUTF8String:Comfy::IOS::DocumentsPath().c_str()];
+    NSURL* url = [NSURL URLWithString:[@"shareddocuments://" stringByAppendingString:docs]];
+    if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
 }
 - (void)initializeEngine {
     if (_runtime || ![_glView makeCurrent] || !_glView.framebufferWidth) return;
@@ -109,18 +364,34 @@ struct PendingLaneTap { float x, y; double time; };
     std::string error;
     const std::string bundle = NSBundle.mainBundle.resourcePath.UTF8String;
     if (!_runtime->Initialize(bundle, Comfy::IOS::DocumentsPath(), error)) {
+        _runtime.reset();
         _status.text = [NSString stringWithUTF8String:error.c_str()];
+        _reloadButton.hidden = NO;
+        _filesButton.hidden = NO;
+        _menu.hidden = NO;
     } else {
+        if (GCController.controllers.count > 0)
+            _runtime->SetStandardModeForGamepad();
+        const std::string assetsRootStr = Comfy::IOS::ResolveAssetsRoot();
+        NSString* assetsRoot = [NSString stringWithUTF8String:assetsRootStr.c_str()];
         // Original dev_rom SE bank (button/se_ft/slide archives) first, then
-        // the supplied menu WAV overrides, matching the Android load order.
+        // user-supplied menu WAV overrides from Files -> Project Diva FT -> Assets.
         _audio.LoadDevRomBank();
-        NSString* effectsPath = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"sfx"];
-        _audio.LoadEffects(effectsPath.UTF8String);
-        NSString* menuMusic = [NSBundle.mainBundle.resourcePath
-            stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
+        _runtime->SetHitSoundNames(_audio.HitSoundNames());
+        _audio.LoadEffects([assetsRoot stringByAppendingPathComponent:@"sfx"].UTF8String);
+        _audio.LoadEffects([assetsRoot stringByAppendingPathComponent:@"menu_sfx"].UTF8String);
+        NSString* menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
+        if (![NSFileManager.defaultManager fileExistsAtPath:menuMusic])
+            menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox.mp3"];
         if (!_audio.LoadMenuMusic(menuMusic.UTF8String))
             NSLog(@"Menu music failed to decode: %@", menuMusic);
+        NSString* resultMusic = [assetsRoot stringByAppendingPathComponent:@"result_bgm.mp3"];
+        _audio.LoadResultMusic(resultMusic.UTF8String);
+        NSString* resultFailMusic = [assetsRoot stringByAppendingPathComponent:@"result_fail_bgm.mp3"];
+        _audio.LoadResultFailMusic(resultFailMusic.UTF8String);
         [self resizeEngine];
+        _reloadButton.hidden = YES;
+        _filesButton.hidden = YES;
         _menu.hidden = YES;
     }
 }
@@ -149,7 +420,24 @@ struct PendingLaneTap { float x, y; double time; };
     // Only the main mode-selection menu (1) plays the looping VOX BGM;
     // song select (2) switches to the highlighted song's instrumental+vocal preview.
     const int screen = _runtime->Screen();
-    const bool onMenuMusic = !_runtime->Playing() && screen == 1;
+    const bool inResult = _runtime->Playing() && _runtime->Finished();
+    if (inResult) {
+        if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
+        _audio.StopMenuMusic();
+        _audio.SetResultMusicGain(0.55f);
+        if (_runtime->ResultFailed()) {
+            _audio.StopResultMusic();
+            if (!_audio.ResultFailMusicPlaying()) _audio.PlayResultFailMusic();
+        } else {
+            _audio.StopResultFailMusic();
+            if (!_audio.ResultMusicPlaying()) _audio.PlayResultMusic();
+        }
+        return;
+    } else {
+        _audio.StopResultMusic();
+        _audio.StopResultFailMusic();
+    }
+    const bool onMenuMusic = !_runtime->Playing() && (screen == 1 || screen == 3 || screen == 6);
     if (onMenuMusic) {
         if (_previewLoaded || !_previewPath.empty()) [self stopPreview];
         _audio.SetMenuMusicGain(0.42f);
@@ -169,10 +457,7 @@ struct PendingLaneTap { float x, y; double time; };
         _audio.StopPreview();
     }
     if (path.empty() || _previewLoaded) return;
-    _previewDebounce += dt;
-    if (_previewDebounce < 0.35) return;
-    // Matches the Android port: preview from 30 s (clamped for short tracks)
-    // for 12 s, at a lower gain than the song itself.
+    // Instant preview switch: zero debounce after stopping previous preview.
     if (_audio.LoadPreview(path.c_str(), 30.0, 12.0)) {
         _audio.SetPreviewGain(0.55f);
         _audio.PlayPreview();
@@ -230,6 +515,8 @@ struct PendingLaneTap { float x, y; double time; };
         [self presentViewController:notice animated:YES completion:nil];
         return;
     }
+    if (_audio.Duration() > 0.0)
+        _runtime->SetSongAudioDuration(std::max(0.0, _audio.Duration() - _offsets.song));
     _audio.SetVocals(true);
     _videoActive = _usmActive = false;
     std::string videoMessage = "The PV decoder could not open this file.";
@@ -253,8 +540,9 @@ struct PendingLaneTap { float x, y; double time; };
         [notice addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:notice animated:YES completion:nil];
     }
-    if (_videoActive) { _video.Seek(std::max(0.0, _offsets.movie)); _video.Resume(); }
-    if (_usmActive) { _usmPlayer->Seek(std::max(0.0, _offsets.movie)); _usmPlayer->Resume(); }
+    // Keep video paused at initial movieOffset during Loading so AVPlayer never runs ahead before transport starts.
+    if (_videoActive) { _video.Seek(std::max(0.0, _offsets.movie)); _video.Pause(); }
+    if (_usmActive) { _usmPlayer->Seek(std::max(0.0, _offsets.movie)); _usmPlayer->Pause(); }
     _audio.Seek(std::max(0.0, _offsets.song));
     _prerollRemaining = std::max(0.0, -_offsets.song);
     _chartTime = 0;
@@ -290,7 +578,11 @@ struct PendingLaneTap { float x, y; double time; };
     if (_displayLink) return;
     _lastTick = mach_absolute_time();
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(draw:)];
-    _displayLink.preferredFramesPerSecond = 60;
+    if (@available(iOS 15.0, *)) {
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+    } else {
+        _displayLink.preferredFramesPerSecond = 60;
+    }
     [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 - (void)applyCommands {
@@ -320,6 +612,16 @@ struct PendingLaneTap { float x, y; double time; };
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
     const double dt = std::clamp((now - _lastTick) * (double)tb.numer / tb.denom * 1e-9, 0.0, 0.25);
     _lastTick = now;
+    if (_runtime && _runtime->Screen() == 2) {
+        for (auto& [id, arrow] : _heldSongArrows) {
+            arrow.elapsed += dt;
+            while (arrow.elapsed >= arrow.next) {
+                _runtime->MenuScroll(arrow.direction);
+                [self uiSound:"se_ft_music_selector_select_01"];
+                arrow.next += 0.12;
+            }
+        }
+    } else _heldSongArrows.clear();
     if (_loading && _runtime) {
         _loadingElapsed += dt;
         if (_loadingElapsed >= 0.9) {
@@ -331,8 +633,8 @@ struct PendingLaneTap { float x, y; double time; };
             _paused = !_loadingPlayable || pauseMenuOpen;
             if (!_paused) {
                 if (_prerollRemaining <= 0) _audio.Play();
-                if (_videoActive) _video.Resume();
-                if (_usmActive) _usmPlayer->Resume();
+                if (_videoActive) { _video.Seek(std::max(0.0, _offsets.movie)); _video.Resume(); }
+                if (_usmActive) { _usmPlayer->Seek(std::max(0.0, _offsets.movie)); _usmPlayer->Resume(); }
             }
         }
     }
@@ -344,7 +646,15 @@ struct PendingLaneTap { float x, y; double time; };
                 _prerollRemaining -= step;
                 if (_prerollRemaining <= 0) _audio.Play();
             } else {
-                _chartTime = std::max(0.0, _audio.Position() - _offsets.song);
+                const double timingSec = _runtime->TimingOffsetSeconds();
+                const double position = _audio.Position();
+                const double audioTime = std::max(0.0, position - _offsets.song + timingSec);
+                // The transport cursor stops at the last PCM sample, while
+                // the result transition deliberately follows the song tail.
+                // Keep chart time moving once the soundtrack reaches EOF.
+                _chartTime = _audio.Duration() > 0.0 &&
+                    position >= _audio.Duration() - 0.02
+                    ? std::max(audioTime, _chartTime + dt) : audioTime;
             }
         }
         _runtime->Update(_chartTime, dt);
@@ -358,15 +668,16 @@ struct PendingLaneTap { float x, y; double time; };
     }
     if (_runtime && !_runtime->Playing()) _runtime->Update(0, dt);
     [self updateMenuAudio:dt];
+    if (_runtime) _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
     glViewport(0, 0, _glView.framebufferWidth, _glView.framebufferHeight);
-    // The full 4:3 surface belongs to the game; video occupies a centered,
-    // uniformly scaled 16:9 region and the extension stays themed, not black.
     glClearColor(0.004f, 0.035f, 0.075f, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     bool videoVisible = false;
+    // Hard-lock video presentation to audio-master media time (independent of user hit-timing offset).
+    const double mediaTime = _runtime ? (_chartTime - _runtime->TimingOffsetSeconds()) : _chartTime;
     if (_videoActive && _runtime && _runtime->Playing() &&
-        _chartTime + _offsets.movie >= 0.0) {
-        const GLuint frame = _video.Frame(_chartTime + _offsets.movie,
+        mediaTime + _offsets.movie >= 0.0) {
+        const GLuint frame = _video.Frame(mediaTime + _offsets.movie,
                                           _videoWidth, _videoHeight);
         if (frame) {
             if (!_videoQuad) _videoQuad = std::make_unique<Comfy::IOS::VideoQuad>();
@@ -376,8 +687,8 @@ struct PendingLaneTap { float x, y; double time; };
         }
     }
     if (_usmActive && _runtime && _runtime->Playing() &&
-        _chartTime + _offsets.movie >= 0.0 &&
-        _usmPlayer->Frame(_chartTime + _offsets.movie)) {
+        mediaTime + _offsets.movie >= 0.0 &&
+        _usmPlayer->Frame(mediaTime + _offsets.movie)) {
         _usmPlayer->Draw(_glView.framebufferWidth, _glView.framebufferHeight, _pvAspectFill);
         videoVisible = true;
     }
@@ -422,6 +733,7 @@ struct PendingLaneTap { float x, y; double time; };
     [self pauseGame];
     _pendingLaneTaps.clear();
     _touchX.clear();
+    _heldSongArrows.clear();
     _loading = NO;
     [self stopPreview];
     _video.Close(); _videoActive = NO;
@@ -435,6 +747,7 @@ struct PendingLaneTap { float x, y; double time; };
 }
 - (void)suspendGame {
     _pendingLaneTaps.clear();
+    _heldSongArrows.clear();
     if (_displayLink) { [_displayLink invalidate]; _displayLink = nil; }
     if (_runtime) _runtime->Pause();
     [self pauseGame];
@@ -463,13 +776,50 @@ struct PendingLaneTap { float x, y; double time; };
         const float y = layout.TouchY(p.y * _glView.contentScaleFactor, _glView.framebufferHeight);
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
         if (!_runtime->Playing()) {
-            if (began) { _touchX[id] = x; _touchY[id] = y; continue; }
+            if (!began && _heldSongArrows.erase(id)) {
+                _touchX.erase(id); _touchY.erase(id);
+                continue;
+            }
+            if (began && _runtime->Screen() == 2) {
+                const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
+                if (y >= band + 900.0f && y <= band + 1040.0f) {
+                    const int direction = x >= 1470.0f && x <= 1630.0f ? -1 :
+                        x >= 1660.0f && x <= 1820.0f ? 1 : 0;
+                    if (direction) {
+                        _heldSongArrows[id] = {direction};
+                        _runtime->MenuScroll(direction);
+                        [self uiSound:"se_ft_music_selector_select_01"];
+                        continue;
+                    }
+                }
+            }
+            if (began) {
+                _touchX[id] = x; _touchY[id] = y;
+                const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
+                const float stageY = y - band;
+                if (_runtime->Screen() == 2 && _menuDragTouchId < 0 &&
+                    x < 920.0f && stageY >= 110.0f && stageY <= 980.0f &&
+                    !(x <= 130.0f && stageY >= 955.0f)) {
+                    _menuDragTouchId = id;
+                    _menuDragLastY = stageY;
+                    _menuDragAccumY = 0.0f;
+                    _menuDragScrolled = false;
+                }
+                continue;
+            }
+            const bool wasDragged = (id == _menuDragTouchId && _menuDragScrolled);
+            if (id == _menuDragTouchId) {
+                _menuDragTouchId = -1;
+                _menuDragAccumY = 0.0f;
+                _menuDragScrolled = false;
+            }
             auto it = _touchX.find(id);
             const float dx = it == _touchX.end() ? 0 : x - it->second;
             auto iy = _touchY.find(id);
             const float dy = iy == _touchY.end() ? 0 : y - iy->second;
             _touchX.erase(id);
             _touchY.erase(id);
+            if (wasDragged) continue;
             if (std::abs(dy) > 65.0f && std::abs(dy) > std::abs(dx)) {
                 _runtime->MenuScroll(-static_cast<int>(std::clamp(std::round(dy / 55.0f), -6.0f, 6.0f)));
                 [self uiSound:"se_ft_music_selector_select_01"];
@@ -497,8 +847,7 @@ struct PendingLaneTap { float x, y; double time; };
             }
             continue;
         }
-        const double touchTime = _prerollRemaining > 0 ? _chartTime :
-            std::max(0.0, _audio.Position() - _offsets.song);
+        const double touchTime = [self cbfInputTime:touch.timestamp];
         const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
         const bool overlap = !_runtime->Paused() && !_runtime->Finished() &&
             x >= 0.0f && x <= 1920.0f &&
@@ -532,11 +881,34 @@ struct PendingLaneTap { float x, y; double time; };
 }
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self handleTouches:touches began:YES]; }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    if (_paused || !_runtime || !_runtime->Playing()) return;
+    if (_paused || !_runtime) return;
     const auto layout = Comfy::IOS::Layout::FromFramebuffer(_glView.framebufferWidth,
                                                               _glView.framebufferHeight);
+    if (!_runtime->Playing()) {
+        if (_runtime->Screen() == 2 && _menuDragTouchId >= 0) {
+            const float band = std::max(0.0f, layout.height - 1080.0f) * 0.5f;
+            for (UITouch* touch in touches) {
+                const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
+                if (id != _menuDragTouchId) continue;
+                const CGPoint p = [touch locationInView:_glView];
+                const float y = layout.TouchY(p.y * _glView.contentScaleFactor, _glView.framebufferHeight) - band;
+                _menuDragAccumY += (y - _menuDragLastY);
+                _menuDragLastY = y;
+                constexpr float kStepPx = 74.0f;
+                while (std::abs(_menuDragAccumY) >= kStepPx) {
+                    const int step = (_menuDragAccumY < 0.0f) ? 1 : -1;
+                    _runtime->MenuScroll(step);
+                    [self uiSound:"se_ft_music_selector_select_01"];
+                    _menuDragAccumY -= (_menuDragAccumY < 0.0f ? -kStepPx : kStepPx);
+                    _menuDragScrolled = true;
+                }
+            }
+        }
+        return;
+    }
     for (UITouch* touch in touches) {
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
+        if (_heldSongArrows.count(id)) continue;
         auto it = _touchX.find(id);
         if (it == _touchX.end()) continue;
         const CGPoint p = [touch locationInView:_glView];
@@ -550,23 +922,21 @@ struct PendingLaneTap { float x, y; double time; };
             if (std::abs(dx) < 48.0f || std::abs(dx) <= std::abs(dy)) continue;
             _pendingLaneTaps.erase(pending);
             // This finger is now exclusively a slide; no button was pressed.
-            const double touchTime = _prerollRemaining > 0 ? _chartTime :
-                std::max(0.0, _audio.Position() - _offsets.song);
+            const double touchTime = [self cbfInputTime:touch.timestamp];
             _runtime->Slide(id, dx > 0.0f, touchTime);
             it->second = x;
             continue;
         }
         // Swipes are accepted through the overlap, but never in the lower
         // button-only region. A stationary finger never generates a slide.
-        if (x < 0.0f || x > 1920.0f || y < 35.0f ||
+        if (x < 0.0f || x > 1920.0f || y < 28.0f ||
             y >= band + Comfy::IOS::Layout::SlideEndStageY) {
             it->second = x;
             continue;
         }
         const float delta = x - it->second;
         if (std::abs(delta) < 48.0f) continue;
-        const double touchTime = _prerollRemaining > 0 ? _chartTime :
-            std::max(0.0, _audio.Position() - _offsets.song);
+        const double touchTime = [self cbfInputTime:touch.timestamp];
         _runtime->Slide(id, delta > 0, touchTime);
         it->second = x;
     }
@@ -583,7 +953,9 @@ struct PendingLaneTap { float x, y; double time; };
     }
     for (UITouch* touch in touches) {
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
+        _heldSongArrows.erase(id);
         _touchX.erase(id); _touchY.erase(id);
+        if (id == _menuDragTouchId) { _menuDragTouchId = -1; _menuDragAccumY = 0.0f; _menuDragScrolled = false; }
     }
 }
 - (void)dealloc {
