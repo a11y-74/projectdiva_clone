@@ -261,6 +261,7 @@ class MainActivity : Activity() {
         // Audio is authoritative; video locks via PLL playback-speed nudging for small
         // drift (25..220 ms) and exact seek for large drift (> 220 ms) or seeks.
         movie.setSeekParameters(SeekParameters.EXACT)
+        movie.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
         movie.trackSelectionParameters = movie.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
         menuAudio = ExoPlayer.Builder(this).build()
@@ -291,8 +292,23 @@ class MainActivity : Activity() {
         touchOverlay = TouchOverlayView()
         val stage = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val content = FrameLayout(this)
-        content.addView(videoView, FrameLayout.LayoutParams(-1, -1))
+        content.addView(videoView, FrameLayout.LayoutParams(-1, -1, android.view.Gravity.CENTER))
         content.addView(glView, FrameLayout.LayoutParams(-1, -1))
+        // Always lock PV SurfaceView strictly to centered 16:9 (never stretch to ultrawide / 4:3)
+        content.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+            val w = r - l
+            val h = b - t
+            if (w > 0 && h > 0) {
+                val fit = ViewportFit.calculate(w, h)
+                val lp = videoView.layoutParams as FrameLayout.LayoutParams
+                if (lp.width != fit.width || lp.height != fit.height || lp.gravity != android.view.Gravity.CENTER) {
+                    lp.width = fit.width
+                    lp.height = fit.height
+                    lp.gravity = android.view.Gravity.CENTER
+                    videoView.layoutParams = lp
+                }
+            }
+        }
         stage.addView(content, FrameLayout.LayoutParams(-1, -1))
         stage.addView(touchOverlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(stage)
@@ -444,7 +460,7 @@ class MainActivity : Activity() {
         applyCommands()
         transportPlaying = false
         flushSounds()
-        touchOverlay.message = getString(R.string.preparing_song)
+        touchOverlay.message = ""
         touchOverlay.invalidate()
         Log.i("ComfyGame", "Game chart loaded ($fileName). songOffset=$songOffset movieOffset=$movieOffset lastHit=${offsets[2]}")
         glView.requestRender()
