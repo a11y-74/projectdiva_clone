@@ -1724,8 +1724,8 @@ namespace Comfy::Studio::Editor
 				EnsureCustomUiIcons(renderer);
 				const f32 cx = (screenLeft + screenRight) * 0.5f;
 				const f32 py = hud.TopOffset;
-				const f32 pw = 188.0f;
-				const f32 ph = 56.0f;
+				const f32 pw = 376.0f;
+				const f32 ph = 112.0f;
 				const f32 op = hud.PauseDoubleTapArmed ? 0.85f : 0.48f;
 				if (customPauseTex && !customPauseTex->MipMapsArray.empty() && !customPauseTex->MipMapsArray.front().empty())
 				{

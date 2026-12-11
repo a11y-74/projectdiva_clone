@@ -2675,6 +2675,7 @@ int main(int argc, char**)
 
 	LauncherApp app;
 	app.bypassLoadingScreen = smokeGuiOnly;
+	app.settingsStore.SetPath(WideToUtf8((ExeDir() / L"settings.cfg").wstring()));
 	for (const auto& config : { ExeDir() / L"mods.txt", ExeDir().parent_path() / L"mods.txt" }) {
 		std::istringstream lines(IO::File::ReadAllText(WideToUtf8(config.wstring())));
 		std::string line;

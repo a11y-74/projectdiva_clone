@@ -832,7 +832,12 @@ float GameRuntime::SeVolume() const {
 }
 void GameRuntime::SetHitSoundNames(std::vector<std::string> names) {
     impl_->hitSoundNames = std::move(names);
-    impl_->frontend.settings.hitSoundIndex = 0;
+    if (impl_->hitSoundNames.empty())
+        impl_->frontend.settings.hitSoundIndex = 0;
+    else
+        impl_->frontend.settings.hitSoundIndex = std::clamp(
+            impl_->frontend.settings.hitSoundIndex, 0,
+            static_cast<int>(impl_->hitSoundNames.size()) - 1);
 }
 int GameRuntime::HitSoundIndex() const { return impl_->frontend.settings.hitSoundIndex; }
 void GameRuntime::SetSongAudioDuration(double endChartTimeSeconds) {
@@ -990,7 +995,7 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
     }
     // Integrated top-center semi-transparent Pause notch (double-tap within 0.45s to pause)
     const auto vp = PortableDsc::AdaptiveViewport::FromFramebuffer(p.width, p.height);
-    if (PortableDsc::HitTestTopCenterPauseButton(vp, vec2(x, y))) {
+    if (PortableDsc::HitTestTopCenterPauseButton(vp, vec2(x, stageY))) {
         const auto now = std::chrono::steady_clock::now();
         const double elapsed = p.pauseTapPending
             ? std::chrono::duration<double>(now - p.lastPauseTap).count() : 99.0;

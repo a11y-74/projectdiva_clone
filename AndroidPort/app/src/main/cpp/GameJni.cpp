@@ -136,6 +136,40 @@ namespace
         settingsStore.Save(ps);
     }
 
+    void ApplyCustomizationSettings()
+    {
+        const auto& btnNames = Comfy::Android::ButtonSfxPresetNames();
+        const auto& sldNames = Comfy::Android::SlideSfxPresetNames();
+        const auto& chnNames = Comfy::Android::ChainSfxPresetNames();
+        if (!btnNames.empty())
+        {
+            frontend.settings.hitSoundIndex = std::clamp(
+                frontend.settings.hitSoundIndex, 0, static_cast<int>(btnNames.size()) - 1);
+            frontend.hitSoundLabel = btnNames[frontend.settings.hitSoundIndex];
+        }
+        if (!sldNames.empty())
+        {
+            frontend.settings.slideSoundIndex = std::clamp(
+                frontend.settings.slideSoundIndex, 0, static_cast<int>(sldNames.size()) - 1);
+            frontend.slideSoundLabel = sldNames[frontend.settings.slideSoundIndex];
+        }
+        if (!chnNames.empty())
+        {
+            frontend.settings.chainSlideSoundIndex = std::clamp(
+                frontend.settings.chainSlideSoundIndex, 0, static_cast<int>(chnNames.size()) - 1);
+            frontend.chainSlideSoundLabel = chnNames[frontend.settings.chainSlideSoundIndex];
+        }
+        Comfy::Android::SetCustomSfxPreset(
+            frontend.settings.hitSoundIndex,
+            frontend.settings.slideSoundIndex,
+            frontend.settings.chainSlideSoundIndex);
+        if (renderHelper)
+        {
+            renderHelper->SetGameTheme(frontend.theme);
+            Comfy::PortableDsc::SetTargetRenderHelperIconStyle(*renderHelper, frontend.settings.noteIconStyle);
+        }
+    }
+
     void LoadSavedSettings()
     {
         Comfy::PortableDsc::PersistedSettings ps {};
@@ -144,22 +178,20 @@ namespace
         ps.pause = frontend.settings;
         ps.autoplay = frontend.autoplay;
         ps.noFail = frontend.modifiers.noFail;
-        if (!settingsStore.Load(ps)) return;
-        frontend.language = ps.language;
-        frontend.theme = ps.theme;
-        frontend.settings = ps.pause;
-        frontend.settings.language = ps.language;
-        frontend.modifiers.tapMode = frontend.settings.tapMode;
-        frontend.modifiers.noFail = ps.noFail;
-        frontend.autoplay = ps.autoplay;
-        Comfy::PortableDsc::SetAssetLanguage(frontend.language ==
-            Comfy::PortableDsc::UiLanguage::Japanese ? Comfy::PortableDsc::AssetLanguage::Japanese :
-            Comfy::PortableDsc::AssetLanguage::English);
-        if (renderHelper)
+        if (settingsStore.Load(ps))
         {
-            renderHelper->SetGameTheme(frontend.theme);
-            Comfy::PortableDsc::SetTargetRenderHelperIconStyle(*renderHelper, frontend.settings.noteIconStyle);
+            frontend.language = ps.language;
+            frontend.theme = ps.theme;
+            frontend.settings = ps.pause;
+            frontend.settings.language = ps.language;
+            frontend.modifiers.tapMode = frontend.settings.tapMode;
+            frontend.modifiers.noFail = ps.noFail;
+            frontend.autoplay = ps.autoplay;
+            Comfy::PortableDsc::SetAssetLanguage(frontend.language ==
+                Comfy::PortableDsc::UiLanguage::Japanese ? Comfy::PortableDsc::AssetLanguage::Japanese :
+                Comfy::PortableDsc::AssetLanguage::English);
         }
+        ApplyCustomizationSettings();
     }
     int menuScreen = 0; // title, main menu, song select, options, playing
     int optionsReturnScreen = 1;
@@ -482,11 +514,9 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
     env->ReleaseStringUTFChars(root, chars);
     std::vector<Comfy::PortableDsc::ModSong> songs;
     std::string error;
-    if (!Comfy::PortableDsc::LoadModSongPack(path, songs, error))
-    {
-        __android_log_print(ANDROID_LOG_ERROR, "ComfyGame", "Pack load failed: %s", error.c_str());
-        return JNI_FALSE;
-    }
+    const bool packLoaded = Comfy::PortableDsc::LoadModSongPack(path, songs, error);
+    if (!packLoaded)
+        __android_log_print(ANDROID_LOG_WARN, "ComfyGame", "Pack load notice: %s", error.c_str());
     for (auto& song : songs)
     {
         for (auto& chart : song.charts)
@@ -496,7 +526,6 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
     recordStore.SetPath(path + "/records.tsv");
     favoriteStore.SetPath(path + "/favorites.txt");
     settingsStore.SetPath(path + "/settings.cfg");
-    LoadSavedSettings();
     packSongs = std::move(songs);
     alternateIndex = 0;
     alternatePv = -1;
@@ -504,6 +533,7 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
     sharedMediaPack = sharedMedia == JNI_TRUE;
     frontend = {};
     frontend.settings.classicControls = false;
+    LoadSavedSettings();
     frontend.selectedDifficulty = 3;
     if (std::none_of(packSongs.begin(), packSongs.end(), [](const auto& song) { return song.charts[3].enabled; }))
         for (int d : { 2, 4, 1, 0 })
@@ -516,7 +546,7 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
         std::any_of(packSongs.begin(), packSongs.end(),
             [](const auto& song) { return song.id == 3538; }) ? 1 : 0);
     SetMenuScreen(0);
-    return JNI_TRUE;
+    return packLoaded ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -1301,7 +1331,10 @@ Java_org_comfy_port_MainActivity_renderSurfaceCreated(JNIEnv*, jobject)
     if (!Comfy::Studio::Editor::WaitTargetRenderHelperLoaded(*renderHelper, *renderer))
         __android_log_print(ANDROID_LOG_ERROR, "ComfyGame", "Failed to load TargetRenderHelper dev_rom resources");
     else
+    {
+        ApplyCustomizationSettings();
         __android_log_print(ANDROID_LOG_INFO, "ComfyGame", "TargetRenderHelper loaded with GLES3 backend");
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL

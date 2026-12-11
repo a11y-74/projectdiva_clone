@@ -398,6 +398,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         // user-supplied menu WAV overrides from Files -> Project Diva FT -> Assets.
         _audio.LoadDevRomBank();
         _runtime->SetHitSoundNames(_audio.HitSoundNames());
+        _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
         _audio.LoadEffects([assetsRoot stringByAppendingPathComponent:@"sfx"].UTF8String);
         _audio.LoadEffects([assetsRoot stringByAppendingPathComponent:@"menu_sfx"].UTF8String);
         NSString* menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
@@ -439,6 +440,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 - (void)updateMenuAudio:(double)dt {
     if (!_runtime) return;
     _audio.SetVolumes(_runtime->ButtonVolume(), _runtime->SeVolume());
+    _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
     // Only the main mode-selection menu (1) plays the looping VOX BGM;
     // song select (2) switches to the highlighted song's instrumental+vocal preview.
     const int screen = _runtime->Screen();

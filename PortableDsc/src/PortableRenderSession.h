@@ -177,8 +177,8 @@ namespace Comfy::PortableDsc
 	inline bool HitTestTopCenterPauseButton(const AdaptiveViewport& vp, vec2 worldPt)
 	{
 		const f32 cx = (vp.left + vp.right) * 0.5f;
-		return worldPt.x >= (cx - 110.0f) && worldPt.x <= (cx + 110.0f) &&
-			worldPt.y >= vp.top && worldPt.y <= (vp.top + 78.0f);
+		return worldPt.x >= (cx - 204.0f) && worldPt.x <= (cx + 204.0f) &&
+			worldPt.y >= vp.top && worldPt.y <= (vp.top + 130.0f);
 	}
 
 	inline i32 AlphabetGroupForTitle(std::string_view title)
