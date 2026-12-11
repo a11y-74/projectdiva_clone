@@ -1156,7 +1156,7 @@ Java_org_comfy_port_MainActivity_gameTouchDown(JNIEnv*, jobject, jint pointerId,
     if (game->Settings().classicControls)
     {
         const auto gp = Comfy::PortableDsc::ClassicGamepadLayout::FromViewport(vp);
-        const auto hit = gp.hitTest(pt.x, pt.y);
+        const auto hit = gp.hitTest(pt.x, pt.y, game->HasActiveComboNoteOnScreen());
         if (hit.noteFlags != 0)
         {
             game->Press({ 10000 + pointerId, hit.noteFlags, Comfy::PortableDsc::SlidePosition::None, hit.classicMask }, time);

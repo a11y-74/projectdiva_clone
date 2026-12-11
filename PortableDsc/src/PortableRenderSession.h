@@ -261,20 +261,26 @@ namespace Comfy::PortableDsc
 
 		// Returns note bitmask (bits 0..3) AND physical button bitmask (bits 0..9) so left & right
 		// clusters highlight independently when pressed!
-		HitResult hitTest(f32 x, f32 y) const
+		// Multi-hit combo zones (diagonal 2-note seams & corner QUAD) are ONLY active when
+		// allowCombos is true (i.e. when a sync/combo note is currently visible on screen).
+		HitResult hitTest(f32 x, f32 y, bool allowCombos = true) const
 		{
-			// 1. Diagonal combo zones take priority where adjacent face buttons meet!
-			for (const auto& c : combos)
+			// 1. Diagonal combo zones take priority ONLY while combo/sync notes are on screen
+			if (allowCombos)
 			{
-				if (std::abs(x - c.center.x) <= c.halfSize && std::abs(y - c.center.y) <= c.halfSize)
-					return { c.flags, c.classicMask };
+				for (const auto& c : combos)
+				{
+					if (std::abs(x - c.center.x) <= c.halfSize && std::abs(y - c.center.y) <= c.halfSize)
+						return { c.flags, c.classicMask };
+				}
 			}
-			// 2. Main face buttons & corner QUAD buttons (pick closest within hit radius)
+			// 2. Main face buttons & (when allowCombos) corner QUAD buttons
 			HitResult best {};
 			f32 bestD2 = 1e9f;
 			for (size_t i = 0; i < buttons.size(); ++i)
 			{
 				const auto& b = buttons[i];
+				if (!allowCombos && b.iconIndex == 4) continue;
 				const f32 dx = x - b.center.x;
 				const f32 dy = y - b.center.y;
 				const f32 d2 = dx * dx + dy * dy;
@@ -289,9 +295,9 @@ namespace Comfy::PortableDsc
 			return best;
 		}
 
-		u8 hitTestFlags(f32 x, f32 y) const
+		u8 hitTestFlags(f32 x, f32 y, bool allowCombos = true) const
 		{
-			return hitTest(x, y).noteFlags;
+			return hitTest(x, y, allowCombos).noteFlags;
 		}
 
 		static ClassicGamepadLayout FromViewport(const AdaptiveViewport& vp)
@@ -302,7 +308,7 @@ namespace Comfy::PortableDsc
 			const f32 btnR = 112.0f * s;   // enlarged face button visual/hit radius (+70% touch area!)
 			const f32 quadR = 76.0f * s;   // enlarged corner QUAD button radius
 			const f32 comboOff = 108.0f * s;
-			const f32 comboHalf = 60.0f * s;
+			const f32 comboHalf = 42.0f * s; // tighter multi-hit zones between adjacent buttons
 			const vec2 leftC(vp.left + 355.0f * s, vp.bottom - 305.0f * s);
 			const vec2 rightC(vp.right - 355.0f * s, vp.bottom - 305.0f * s);
 

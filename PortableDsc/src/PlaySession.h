@@ -508,6 +508,13 @@ namespace Comfy::PortableDsc
         // Frame is replaced by Update. Events/commands are retained until
         // consumed: input and transport can arrive between Update calls.
         const RenderFrame& Frame() const { return frame; }
+        bool HasActiveComboNoteOnScreen() const
+        {
+            if (!frame.syncLines.empty()) return true;
+            for (const auto& item : frame.targets)
+                if (item.target.sync) return true;
+            return false;
+        }
         const std::vector<SoundEvent>& SoundEvents() const { return soundEvents; }
         std::vector<SoundEvent> TakeSoundEvents()
         {

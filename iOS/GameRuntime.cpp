@@ -1009,7 +1009,7 @@ void GameRuntime::Touch(float x, float y, int id, bool began, double time) {
         gpVp.top = -band;
         gpVp.bottom = 1080.0f + band;
         const auto gp = PortableDsc::ClassicGamepadLayout::FromViewport(gpVp);
-        const auto hit = gp.hitTest(x, stageY);
+        const auto hit = gp.hitTest(x, stageY, p.game->HasActiveComboNoteOnScreen());
         if (hit.noteFlags != 0) Press(id, hit.noteFlags, time, hit.classicMask);
         return;
     }

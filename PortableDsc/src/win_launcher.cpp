@@ -2510,7 +2510,7 @@ namespace
 					const auto gp = ClassicGamepadLayout::FromViewport(vp);
 					app->touchDragLastX = world.x;
 					app->mouseTouchSwipeActive = gp.isSlideZone(world.x, world.y);
-					const auto hit = gp.hitTest(world.x, world.y);
+					const auto hit = gp.hitTest(world.x, world.y, app->session->HasActiveComboNoteOnScreen());
 					if (hit.noteFlags != 0)
 					{
 						app->mousePressId = 900;
