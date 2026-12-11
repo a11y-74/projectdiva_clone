@@ -26,7 +26,7 @@
     <string name="ogg_decode_failed">Не удалось декодировать OGG в PCM</string>
 
     <!-- Material You Лаунчер -->
-    <string name="launcher_subtitle">Future Tone Portable Launcher</string>
+    <string name="launcher_title">Project Diva Future Tone</string>
     <string name="launcher_assets_title">Ассеты игры (обязательно)</string>
     <string name="launcher_assets_desc">Ассеты SEGA не вшиты в APK. Загрузите архив ProjectDivaFT_Assets.zip — он сразу распакуется и сохранится в папку игры.</string>
     <string name="launcher_assets_ready">Ассеты установлены</string>
@@ -40,7 +40,7 @@
     <string name="launcher_mod_song_count">Песен: %1$d</string>
     <string name="launcher_mod_no_songs">Песни (pv_db.txt) в этом моде не найдены</string>
     <string name="launcher_mod_delete_confirm">Удалить мод «%1$s»?</string>
-    <string name="launcher_btn_launch">Запустить Project Diva FT</string>
+    <string name="launcher_btn_launch">Запустить Project Diva Future Tone</string>
     <string name="launcher_working_extract">Распаковка архива… %1$d файлов</string>
     <string name="launcher_working_mods_multi">Установка мода %1$d/%2$d… %3$d файлов</string>
     <string name="launcher_import_done">Установлено в папку игры: %1$d файлов</string>

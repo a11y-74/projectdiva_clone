@@ -126,32 +126,28 @@ class LauncherActivity : AppCompatActivity() {
             insets
         }
 
-        // ---- Header with App Icon + Title ----
+        // ---- Header with Future Tone Logo + Title ----
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(8), dp(4), dp(20))
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(8), dp(8), dp(8), dp(20))
         }
-        val icon = ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher)
-            scaleType = ImageView.ScaleType.CENTER_CROP
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.launcher_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+            maxHeight = dp(96)
         }
-        header.addView(icon, LinearLayout.LayoutParams(dp(64), dp(64)).apply {
-            marginEnd = dp(16)
+        header.addView(logo, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(10)
         })
-        val titleStack = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titleStack.addView(TextView(this).apply {
-            text = getString(R.string.app_name)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+        header.addView(TextView(this).apply {
+            text = getString(R.string.launcher_title)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(onSurface)
+            gravity = Gravity.CENTER_HORIZONTAL
         })
-        titleStack.addView(TextView(this).apply {
-            text = getString(R.string.launcher_subtitle)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(onSurfaceVariant)
-        })
-        header.addView(titleStack)
         container.addView(header)
 
         // ---- Progress Bar (shown during ZIP extraction) ----

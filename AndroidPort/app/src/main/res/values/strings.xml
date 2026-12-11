@@ -26,7 +26,7 @@
     <string name="ogg_decode_failed">Could not decode OGG to PCM</string>
 
     <!-- Material You Launcher -->
-    <string name="launcher_subtitle">Future Tone Portable Launcher</string>
+    <string name="launcher_title">Project Diva Future Tone</string>
     <string name="launcher_assets_title">Game assets (Required)</string>
     <string name="launcher_assets_desc">No copyrighted SEGA assets are bundled in this APK. Import ProjectDivaFT_Assets.zip — it will be unpacked directly into the game folder.</string>
     <string name="launcher_assets_ready">Assets ready</string>
@@ -40,7 +40,7 @@
     <string name="launcher_mod_song_count">%1$d song(s)</string>
     <string name="launcher_mod_no_songs">No pv_db.txt songs detected in this folder</string>
     <string name="launcher_mod_delete_confirm">Delete mod \"%1$s\"?</string>
-    <string name="launcher_btn_launch">Launch Project Diva FT</string>
+    <string name="launcher_btn_launch">Launch Project Diva Future Tone</string>
     <string name="launcher_working_extract">Extracting archive… %1$d files</string>
     <string name="launcher_working_mods_multi">Installing mod %1$d/%2$d… %3$d files</string>
     <string name="launcher_import_done">Imported %1$d files into game folder</string>
