@@ -278,7 +278,7 @@ namespace Comfy::PortableDsc
 				const f32 dx = x - b.center.x;
 				const f32 dy = y - b.center.y;
 				const f32 d2 = dx * dx + dy * dy;
-				const f32 hitR = b.radius * 1.08f;
+				const f32 hitR = b.radius * 1.15f;
 				if (d2 <= hitR * hitR && d2 < bestD2)
 				{
 					bestD2 = d2;
@@ -298,13 +298,13 @@ namespace Comfy::PortableDsc
 		{
 			ClassicGamepadLayout g {};
 			const f32 s = std::clamp(std::min(vp.width() / 1920.0f, vp.height() / 1080.0f), 0.85f, 1.15f);
-			const f32 d = 152.0f * s;      // diamond offset from cluster center
-			const f32 btnR = 86.0f * s;    // face button visual/hit radius
-			const f32 quadR = 62.0f * s;   // corner QUAD button radius
-			const f32 comboOff = 88.0f * s;
-			const f32 comboHalf = 48.0f * s;
-			const vec2 leftC(vp.left + 325.0f * s, vp.bottom - 265.0f * s);
-			const vec2 rightC(vp.right - 325.0f * s, vp.bottom - 265.0f * s);
+			const f32 d = 184.0f * s;      // wider diamond offset for larger, easier-to-hit buttons
+			const f32 btnR = 112.0f * s;   // enlarged face button visual/hit radius (+70% touch area!)
+			const f32 quadR = 76.0f * s;   // enlarged corner QUAD button radius
+			const f32 comboOff = 108.0f * s;
+			const f32 comboHalf = 60.0f * s;
+			const vec2 leftC(vp.left + 355.0f * s, vp.bottom - 305.0f * s);
+			const vec2 rightC(vp.right - 355.0f * s, vp.bottom - 305.0f * s);
 
 			auto fillCluster = [&](vec2 c, size_t baseBtn, size_t baseCombo)
 			{
@@ -327,12 +327,12 @@ namespace Comfy::PortableDsc
 			fillCluster(leftC, 0, 0);
 			fillCluster(rightC, 4, 4);
 			// Corner QUAD (all 4 notes) buttons matching top-left & top-right small circles
-			g.buttons[8] = { vec2(leftC.x - 205.0f * s,  leftC.y - 175.0f * s),  quadR, 0x0Fu, 4 };
-			g.buttons[9] = { vec2(rightC.x + 205.0f * s, rightC.y - 175.0f * s), quadR, 0x0Fu, 4 };
+			g.buttons[8] = { vec2(leftC.x - 245.0f * s,  leftC.y - 218.0f * s),  quadR, 0x0Fu, 4 };
+			g.buttons[9] = { vec2(rightC.x + 245.0f * s, rightC.y - 218.0f * s), quadR, 0x0Fu, 4 };
 
-			g.slideUpperBottomY = vp.bottom - 515.0f * s;
-			g.centerDipLeftX = leftC.x + 225.0f * s;
-			g.centerDipRightX = rightC.x - 225.0f * s;
+			g.slideUpperBottomY = vp.bottom - 565.0f * s;
+			g.centerDipLeftX = leftC.x + 265.0f * s;
+			g.centerDipRightX = rightC.x - 265.0f * s;
 			g.centerDipBottomY = vp.bottom - 260.0f * s;
 			return g;
 		}

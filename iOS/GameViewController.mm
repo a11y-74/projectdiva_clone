@@ -26,6 +26,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     CADisplayLink* _displayLink;
     UIView* _menu;
     UILabel* _status;
+    UIActivityIndicatorView* _spinner;
     UIButton* _reloadButton;
     UIButton* _filesButton;
     UILabel* _creditsLabel;
@@ -307,6 +308,12 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     _status.translatesAutoresizingMaskIntoConstraints = NO;
     [_menu addSubview:_status];
 
+    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    _spinner.color = [UIColor colorWithRed:0.41 green:0.84 blue:0.89 alpha:1.0];
+    _spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [_spinner startAnimating];
+    [_menu addSubview:_spinner];
+
     _reloadButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [_reloadButton setTitle:@"Проверить снова / Reload" forState:UIControlStateNormal];
     _reloadButton.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
@@ -342,7 +349,10 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     [_menu addSubview:_creditsLabel];
 
     [NSLayoutConstraint activateConstraints:@[
-        [_status.centerYAnchor constraintEqualToAnchor:_menu.centerYAnchor constant:-36],
+        [_spinner.bottomAnchor constraintEqualToAnchor:_status.topAnchor constant:-16],
+        [_spinner.centerXAnchor constraintEqualToAnchor:_menu.centerXAnchor],
+
+        [_status.centerYAnchor constraintEqualToAnchor:_menu.centerYAnchor constant:-20],
         [_status.centerXAnchor constraintEqualToAnchor:_menu.centerXAnchor],
         [_status.widthAnchor constraintLessThanOrEqualToAnchor:_menu.widthAnchor multiplier:0.85],
 
@@ -373,6 +383,8 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     const std::string bundle = NSBundle.mainBundle.resourcePath.UTF8String;
     if (!_runtime->Initialize(bundle, Comfy::IOS::DocumentsPath(), error)) {
         _runtime.reset();
+        [_spinner stopAnimating];
+        _spinner.hidden = YES;
         _status.text = [NSString stringWithUTF8String:error.c_str()];
         _reloadButton.hidden = NO;
         _filesButton.hidden = NO;
@@ -398,6 +410,8 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         NSString* resultFailMusic = [assetsRoot stringByAppendingPathComponent:@"result_fail_bgm.mp3"];
         _audio.LoadResultFailMusic(resultFailMusic.UTF8String);
         [self resizeEngine];
+        [_spinner stopAnimating];
+        _spinner.hidden = YES;
         _reloadButton.hidden = YES;
         _filesButton.hidden = YES;
         _menu.hidden = YES;

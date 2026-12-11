@@ -24,6 +24,9 @@ import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import java.io.File
 import kotlin.concurrent.thread
 import androidx.media3.common.C
@@ -31,6 +34,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import javax.microedition.khronos.egl.EGLConfig
@@ -88,6 +92,10 @@ class MainActivity : Activity() {
     private lateinit var videoView: SurfaceView
     private lateinit var glView: GLSurfaceView
     private lateinit var touchOverlay: TouchOverlayView
+    private lateinit var startupOverlay: FrameLayout
+    @Volatile private var startupPacksReady = false
+    @Volatile private var startupFirstFrameRendered = false
+    private var startupOverlayDismissed = false
     private lateinit var buttonSounds: ButtonSoundPlayer
 
     private var startNano = 0L
@@ -264,7 +272,21 @@ class MainActivity : Activity() {
         movie.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
         movie.trackSelectionParameters = movie.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
-        menuAudio = ExoPlayer.Builder(this).build()
+        val fastAudioLoadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(1500, 5000, 50, 100)
+            .build()
+        menuAudio = ExoPlayer.Builder(this)
+            .setLoadControl(fastAudioLoadControl)
+            .build()
+        // Pre-prepare main menu BGM immediately so it starts instantaneously on Main Menu entry
+        val preloadedMenuTrack = externalAssetAudioUri("menu_vox.mp3", "menu_vox_ipad.mp3")
+        if (preloadedMenuTrack.isNotEmpty()) {
+            lastPreviewPath = preloadedMenuTrack
+            menuAudio.setMediaItem(MediaItem.fromUri(preloadedMenuTrack))
+            menuAudio.repeatMode = Player.REPEAT_MODE_ONE
+            menuAudio.playWhenReady = false
+            menuAudio.prepare()
+        }
 
         videoView = SurfaceView(this)
         movie.setVideoSurfaceView(videoView)
@@ -284,12 +306,38 @@ class MainActivity : Activity() {
                 }
                 override fun onDrawFrame(gl: GL10?) {
                     renderDrawFrame(!movieStarted)
+                    if (!startupFirstFrameRendered) {
+                        startupFirstFrameRendered = true
+                        runOnUiThread { maybeDismissStartupOverlay() }
+                    }
                 }
             })
             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
         }
 
         touchOverlay = TouchOverlayView()
+        startupOverlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0F171A"))
+            isClickable = true
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = android.view.Gravity.CENTER_HORIZONTAL
+            }
+            val spinner = ProgressBar(this@MainActivity).apply {
+                isIndeterminate = true
+                indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#68D6E4"))
+            }
+            val label = TextView(this@MainActivity).apply {
+                text = getString(R.string.app_name)
+                setTextColor(Color.WHITE)
+                textSize = 18f
+                setPadding(0, (16 * resources.displayMetrics.density).toInt(), 0, 0)
+            }
+            val spinPx = (52 * resources.displayMetrics.density).toInt()
+            box.addView(spinner, LinearLayout.LayoutParams(spinPx, spinPx))
+            box.addView(label, LinearLayout.LayoutParams(-2, -2))
+            addView(box, FrameLayout.LayoutParams(-2, -2, android.view.Gravity.CENTER))
+        }
         val stage = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val content = FrameLayout(this)
         content.addView(videoView, FrameLayout.LayoutParams(-1, -1, android.view.Gravity.CENTER))
@@ -311,50 +359,51 @@ class MainActivity : Activity() {
         }
         stage.addView(content, FrameLayout.LayoutParams(-1, -1))
         stage.addView(touchOverlay, FrameLayout.LayoutParams(-1, -1))
+        stage.addView(startupOverlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(stage)
 
-        try {
-            buttonSounds = ButtonSoundPlayer(this)
-            File(cacheDir, "usm").listFiles()?.filter { it.name.startsWith("smoke-") }
-                ?.forEach { it.delete() }
-            check(hasGameAssets()) { getString(R.string.assets_missing) }
-            val rom = externalModsDir.apply { mkdirs() }
-            if (packageName == "org.comfy.port.latency512") {
-                touchOverlay.message = getString(R.string.songs_prepare)
-                touchOverlay.invalidate()
-                thread(name = "ComfySharedSongs") {
-                    try {
-                        prepareSharedSongCache(rom)
-                        check(openSongPack(rom.absolutePath, true)) {
-                            getString(R.string.shared_pack_open_failed)
-                        }
-                        if (hasGamepadConnected()) menuSetDefaultStandardForGamepad()
-                        runOnUiThread {
-                            syncVolumes()
-                            touchOverlay.message = ""
-                            touchOverlay.invalidate()
-                        }
-                    } catch (e: Exception) {
-                        Log.e("ComfyGame", "Cannot read shared song pack", e)
-                        runOnUiThread {
-                            touchOverlay.message = e.message ?: getString(R.string.songs_shared_unavailable)
-                            touchOverlay.invalidate()
-                        }
-                    }
-                }
-            } else {
-                check(openSongPack(rom.absolutePath, false)) {
-                    getString(R.string.songs_install, rom.absolutePath)
+        val rom = externalModsDir.apply { mkdirs() }
+        thread(name = "ComfyStartupInit") {
+            try {
+                File(cacheDir, "usm").listFiles()?.filter { it.name.startsWith("smoke-") }
+                    ?.forEach { it.delete() }
+                buttonSounds = ButtonSoundPlayer(this)
+                check(hasGameAssets()) { getString(R.string.assets_missing) }
+                if (packageName == "org.comfy.port.latency512") {
+                    prepareSharedSongCache(rom)
+                    openSongPack(rom.absolutePath, true)
+                } else {
+                    openSongPack(rom.absolutePath, false)
                 }
                 if (hasGamepadConnected()) menuSetDefaultStandardForGamepad()
-                syncVolumes()
-                touchOverlay.invalidate()
+                runOnUiThread {
+                    syncVolumes()
+                    startupPacksReady = true
+                    touchOverlay.message = ""
+                    touchOverlay.invalidate()
+                    glView.requestRender()
+                    maybeDismissStartupOverlay()
+                }
+            } catch (e: Exception) {
+                Log.e("ComfyGame", "Cannot initialize game", e)
+                runOnUiThread {
+                    startupPacksReady = true
+                    maybeDismissStartupOverlay()
+                    touchOverlay.message = e.message ?: getString(R.string.chart_start_failed)
+                    touchOverlay.invalidate()
+                }
             }
-        } catch (e: Exception) {
-            Log.e("ComfyGame", "Cannot start chart", e)
-            touchOverlay.message = e.message ?: getString(R.string.chart_start_failed)
-            touchOverlay.invalidate()
         }
+    }
+
+    private fun maybeDismissStartupOverlay() {
+        if (startupOverlayDismissed || !startupPacksReady || !startupFirstFrameRendered) return
+        startupOverlayDismissed = true
+        startupOverlay.animate()
+            .alpha(0f)
+            .setDuration(220L)
+            .withEndAction { startupOverlay.visibility = View.GONE }
+            .start()
     }
 
     private fun sharedNames(relative: String): List<String> =
@@ -590,17 +639,19 @@ class MainActivity : Activity() {
         if (screen != 2) {
             previewCandidate = ""
             if (screen != 1 && screen != 3 && screen != 6) {
-                if (menuAudio.isPlaying) menuAudio.pause()
-                lastPreviewPath = ""
+                if (menuAudio.playWhenReady) menuAudio.pause()
                 return
             }
             val targetMenuTrack = externalAssetAudioUri("menu_vox.mp3", "menu_vox_ipad.mp3")
-            if (targetMenuTrack.isNotEmpty() && (lastPreviewPath != targetMenuTrack || !menuAudio.isPlaying)) {
+            if (targetMenuTrack.isEmpty()) return
+            if (lastPreviewPath != targetMenuTrack) {
                 lastPreviewPath = targetMenuTrack
-                menuAudio.setMediaItem(MediaItem.fromUri(lastPreviewPath))
+                menuAudio.setMediaItem(MediaItem.fromUri(targetMenuTrack))
                 menuAudio.repeatMode = Player.REPEAT_MODE_ONE
-                menuAudio.volume = (menuVolumes()[0] / 100f) * 0.6f
                 menuAudio.prepare()
+            }
+            menuAudio.volume = (menuVolumes()[0] / 100f) * 0.6f
+            if (!menuAudio.playWhenReady) {
                 menuAudio.play()
             }
             return

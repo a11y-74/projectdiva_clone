@@ -2842,11 +2842,12 @@ namespace Comfy::Studio::Editor
 					const frame_t settled = l->FindMarkerFrame("ed_in").value_or(std::max(l->StartFrame, l->EndFrame - 1.0f));
 					const frame_t f = std::min<frame_t>(static_cast<frame_t>(data.animElapsed * 60.0), settled);
 					Aet::Util::GetAddObjectsAt(cache, *l, f);
+					const vec2 listOffset(data.viewportLeft * 0.55f, 0.0f);
 					for (const auto& obj : cache) {
 						int i = -1;
 						// All 6 Future Tone tabs (0 = Rhythm Game, 5 = Settings active; 1..4 stubs)
 						if (std::sscanf(obj.SourceLayer->GetName().c_str(), "p_menu_list%d_c", &i) == 1 && i >= 1 && i <= 6)
-							consider(obj, Kind::Menu, i - 1);
+							consider(obj, Kind::Menu, i - 1, listOffset);
 					}
 				}
 			} else if (data.mode == PortableDsc::FrontendMode::SongSelect) {
@@ -2898,13 +2899,13 @@ namespace Comfy::Studio::Editor
 				if (!data.songs.empty() && point.x >= 1766.0f && point.x <= 1848.0f &&
 					point.y >= 224.0f && point.y <= 306.0f)
 					return { Kind::Favorite, 0 };
-				// Baked Cover / Alternate Vocal Switch plate (MAIN_MENU_PLATE_SEL01_FT.psd, 598x196 @ 0.78x -> 895,326)
+				// Baked Cover / Alternate Vocal Switch plate (MAIN_MENU_PLATE_SEL01_FT.psd, 780x206 @ 0.78x -> 857,322)
 				if (!data.alternateSongLabel.empty()) {
-					if (point.x >= 1186.0f && point.x <= 1265.0f && point.y >= 404.0f && point.y <= 479.0f)
+					if (point.x >= 1188.0f && point.x <= 1266.0f && point.y >= 400.0f && point.y <= 478.0f)
 						return { Kind::AlternateSong, 0, -1 };
-					if (point.x >= 1265.0f && point.x <= 1348.0f && point.y >= 404.0f && point.y <= 479.0f)
+					if (point.x >= 1266.0f && point.x <= 1346.0f && point.y >= 400.0f && point.y <= 478.0f)
 						return { Kind::AlternateSong, 0, 1 };
-					if (point.x >= 895.0f && point.x <= 1361.0f && point.y >= 326.0f && point.y <= 448.0f)
+					if (point.x >= 895.0f && point.x <= 1362.0f && point.y >= 322.0f && point.y <= 448.0f)
 						return { Kind::AlternateSong, 0, 1 };
 				}
 				// Larger Start Rhythm Game button
@@ -3076,9 +3077,16 @@ namespace Comfy::Studio::Editor
 			}
 
 			// ---- 2. FUTURE TONE TITLE SCREEN (aet_ps4_adv.bin) ----
+			// Keep key art & Future Tone logo at true unzoomed 1.0x aspect-preserved scale,
+			// with a seamless full-bleed Future Tone pastel backdrop filling ultrawide/4:3 margins!
 			if (data.mode == PortableDsc::FrontendMode::Title) {
+				if (const auto cmnBg = layer(aetMenu.get(), std::string("cmn_bg01_") + suffix + "__f"))
+					DrawNativeGraph(renderer, cmnBg, PortableDsc::FrontendAetFrame(*cmnBg, data.animElapsed), bgCoverTf);
+				else
+					renderer.Draw(Render::RenderCommand2D(vec2(data.viewportLeft, data.viewportTop),
+						vec2(vpW, vpH), vec4(0.90f, 0.97f, 0.99f, 1.0f)));
 				if (const auto bg = layer(aetAdv.get(), std::string("adv_bg_") + suffix + "__f"))
-					DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
+					DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed));
 				draw(layer(aetAdv.get(), std::string("adv_txt_press_") + suffix));
 				return;
 			}
@@ -3134,15 +3142,17 @@ namespace Comfy::Studio::Editor
 					if (plate) DrawNativeGraph(renderer, plate, PortableDsc::FrontendAetFrame(*plate, data.selectionElapsed), tf);
 					return true;
 				});
+				const Transform2D listShift(vec2(data.viewportLeft * 0.55f, 0.0f));
 				if (const auto list = layers.MenuListIn) {
 					const frame_t settled = list->FindMarkerFrame("ed_in").value_or(std::max(list->StartFrame, list->EndFrame - 1.0f));
 					const frame_t listFrame = data.exiting
 						? std::max(0.0f, settled - static_cast<frame_t>(data.exitElapsed * 60.0))
 						: std::min<frame_t>(static_cast<frame_t>(data.animElapsed * 60.0), settled);
-					DrawNativeGraph(renderer, list, listFrame);
+					DrawNativeGraph(renderer, list, listFrame, listShift);
 				}
 				renderer.Aet().SetObjCallback({});
-				draw(layers.MenuTxt[selected], true);
+				if (const auto& txt = layers.MenuTxt[selected])
+					DrawNativeGraph(renderer, txt, PortableDsc::FrontendAetFrame(*txt, data.selectionElapsed), listShift);
 				drawHeaderAndEmptyFooter();
 				if (const auto hdr = PickTheme(layers.MenuHeaderFT, layers.MenuHeaderF, layers.MenuHeaderT))
 					DrawNativeGraph(renderer, hdr, PortableDsc::FrontendAetFrame(*hdr, data.animElapsed), headerShift);
@@ -3440,11 +3450,11 @@ namespace Comfy::Studio::Editor
 					DrawFrontendSprite(renderer, favSpr, favTf);
 				}
 
-				// Baked Cover / Alternate Vocal Switch plate (MAIN_MENU_PLATE_SEL01_FT.psd) with RodinWanpakuPro font
+				// Baked Cover / Alternate Vocal Switch plate (updated MAIN_MENU_PLATE_SEL01_FT.psd, 780x206) with RodinWanpakuPro font
 				if (!data.alternateSongLabel.empty())
 				{
 					constexpr f32 sc = 0.78f;
-					const vec2 plateTL(895.0f, 326.0f);
+					const vec2 plateTL(857.0f, 322.0f);
 					if (coverPlateTex && !coverPlateTex->MipMapsArray.empty() && !coverPlateTex->MipMapsArray.front().empty())
 					{
 						const vec2 native = vec2(coverPlateTex->MipMapsArray.front().front().Size);
@@ -3458,19 +3468,18 @@ namespace Comfy::Studio::Editor
 					}
 					if (rodinFont.IsLoaded())
 					{
-						// Real proportional OpenType RodinWanpakuPro for Cover vocal name
-						// Exact Layer 4 slot ("BSWEEDY" in MAIN_MENU_PLATE_SEL01_FT.psd): x=280..512, centerY=78.5
-						const f32 drawX = plateTL.x + 280.0f * sc;
-						const f32 centerY = plateTL.y + 78.5f * sc;
+						// Exact Layer 4 slot ("Nastya Luch" in MAIN_MENU_PLATE_SEL01_FT.psd): x=347..571, centerY=84.5
+						const f32 drawX = plateTL.x + 347.0f * sc;
+						const f32 centerY = plateTL.y + 84.5f * sc;
 						rodinFont.Draw(renderer, data.alternateSongLabel,
-							vec2(drawX, centerY - 14.0f), 28.0f, vec3(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f), 1.0f, false, 180.0f);
+							vec2(drawX, centerY - 14.0f), 27.0f, vec3(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f), 1.0f, false, 175.0f);
 					}
 					else if (font)
 					{
 						const vec2 lblSz = renderer.Font().Measure(*font, data.alternateSongLabel);
-						const f32 lblSc = std::min(0.84f, 178.0f / std::max(1.0f, lblSz.x));
-						const f32 drawX = plateTL.x + 280.0f * sc;
-						const f32 drawY = plateTL.y + 78.5f * sc - (lblSz.y * lblSc * 0.5f);
+						const f32 lblSc = std::min(0.84f, 175.0f / std::max(1.0f, lblSz.x));
+						const f32 drawX = plateTL.x + 347.0f * sc;
+						const f32 drawY = plateTL.y + 84.5f * sc - (lblSz.y * lblSc * 0.5f);
 						renderer.Font().Draw(*font, data.alternateSongLabel,
 							ScaledTextTransform(vec2(drawX, drawY), lblSc), vec3(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f));
 					}

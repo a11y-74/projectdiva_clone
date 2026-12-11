@@ -180,20 +180,26 @@ namespace Comfy::PortableDsc
         };
         const auto base = PathFromUtf8(root);
         readFolder(base);
-        const auto mods = base / "mods";
-        std::error_code modsEc;
-        if (fs::is_directory(mods, modsEc) && !modsEc)
+        auto scanSubdirMods = [&](const fs::path& container)
         {
+            std::error_code dirEc;
+            if (!fs::is_directory(container, dirEc) || dirEc) return;
             std::error_code ec;
-            for (fs::directory_iterator it(mods, ec), end; !ec && it != end; it.increment(ec))
+            for (fs::directory_iterator it(container, ec), end; !ec && it != end; it.increment(ec))
             {
                 std::error_code entryEc;
                 if (!it->is_directory(entryEc) || entryEc) continue;
+                const auto name = PathToUtf8(it->path().filename());
+                if (name == "mods" || name == "2d" || name == "script" || name == "sound" ||
+                    name == "movie" || name == "Assets" || name == "config" || name == "songs")
+                    continue;
                 const auto nestedRom = it->path() / "rom";
                 std::error_code romEc;
                 readFolder(fs::is_directory(nestedRom, romEc) && !romEc ? nestedRom : it->path());
             }
-        }
+        };
+        scanSubdirMods(base / "mods");
+        scanSubdirMods(base);
         if (songs.empty()) { error = "No PV records found in rom or rom/mods/*"; return false; }
         return true;
     }

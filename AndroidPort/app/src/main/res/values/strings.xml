@@ -28,23 +28,25 @@
     <!-- Material You Launcher -->
     <string name="launcher_subtitle">Future Tone Portable Launcher</string>
     <string name="launcher_assets_title">Game assets (Required)</string>
-    <string name="launcher_assets_desc">No copyrighted SEGA assets are bundled in this APK. Import ProjectDivaFT_Assets.zip or select your extracted assets folder containing dev_rom, sound effects, and fonts.</string>
+    <string name="launcher_assets_desc">No copyrighted SEGA assets are bundled in this APK. Import ProjectDivaFT_Assets.zip — it will be unpacked directly into the game folder.</string>
     <string name="launcher_assets_ready">Assets ready</string>
     <string name="launcher_assets_missing">Assets not installed</string>
     <string name="launcher_btn_import_assets_zip">Import assets ZIP</string>
-    <string name="launcher_btn_select_assets_folder">Select assets folder</string>
     <string name="launcher_mods_title">Mods &amp; song packs</string>
-    <string name="launcher_mods_desc">Select the folder containing your song packs (rom/ with *_pv_db.txt or .dsc + .ogg files) or import a zipped mod pack.</string>
-    <string name="launcher_mods_ready">Found %1$d song pack(s) / chart(s)</string>
-    <string name="launcher_mods_empty">No song packs found yet</string>
-    <string name="launcher_btn_select_mods_folder">Select mods folder</string>
-    <string name="launcher_btn_import_mods_zip">Import mods ZIP</string>
+    <string name="launcher_mods_desc">Install one or multiple mod ZIP archives at once. Tap any mod below to inspect its songs and difficulties.</string>
+    <string name="launcher_mods_summary">%1$d mod(s) • %2$d song(s)</string>
+    <string name="launcher_mods_empty">No mods installed yet</string>
+    <string name="launcher_btn_import_mods_zip">Install mod ZIP(s)</string>
+    <string name="launcher_mod_song_count">%1$d song(s)</string>
+    <string name="launcher_mod_no_songs">No pv_db.txt songs detected in this folder</string>
+    <string name="launcher_mod_delete_confirm">Delete mod \"%1$s\"?</string>
     <string name="launcher_btn_launch">Launch Project Diva FT</string>
     <string name="launcher_working_extract">Extracting archive… %1$d files</string>
-    <string name="launcher_working_copy">Copying files… %1$d files</string>
-    <string name="launcher_import_done">Imported %1$d files successfully</string>
+    <string name="launcher_working_mods_multi">Installing mod %1$d/%2$d… %3$d files</string>
+    <string name="launcher_import_done">Imported %1$d files into game folder</string>
+    <string name="launcher_mods_import_done">Installed %1$d mod archive(s) (%2$d files)</string>
     <string name="launcher_import_failed">Import failed: %1$s</string>
-    <string name="launcher_need_assets_toast">Please import ProjectDivaFT_Assets.zip or select an assets folder first.</string>
+    <string name="launcher_need_assets_toast">Please import ProjectDivaFT_Assets.zip first.</string>
     <string name="launcher_credits_title">Credits</string>
     <string name="launcher_credits_body">Game Development, Design &amp; Ports: quwerix\nGameplay Code &amp; Core Mechanics: samyuu\n(based on GPLv3 open-source code)\n\nTelegram: @qwrxw\nYouTube: @qwrxw\nTikTok: @_quwerix\n\nThis project is free and open-source software, licensed under the GNU General Public License v3.0 (GPLv3). No SEGA assets are included.</string>
 </resources>

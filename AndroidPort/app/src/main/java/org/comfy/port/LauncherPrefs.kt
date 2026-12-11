@@ -2,13 +2,24 @@ package org.comfy.port
 
 import android.content.Context
 import android.net.Uri
-import android.os.Environment
-import android.provider.DocumentsContract
-import androidx.documentfile.provider.DocumentFile
+import android.provider.OpenableColumns
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.TreeMap
 import java.util.zip.ZipInputStream
+
+data class ModSongInfo(
+    val pvId: Int,
+    val title: String,
+    val difficulties: List<String>
+)
+
+data class ModPackInfo(
+    val name: String,
+    val dir: File,
+    val songs: List<ModSongInfo>
+)
 
 object LauncherPrefs {
     private const val PREFS_NAME = "project_diva_ft_launcher"
@@ -67,49 +78,33 @@ object LauncherPrefs {
 
     fun hasRequiredAssets(assetsDir: File): Boolean = missingRequiredAssets(assetsDir).isEmpty()
 
-    fun countModPacksOrCharts(modsDir: File): Int {
-        if (!modsDir.isDirectory) return 0
-        var count = 0
-        modsDir.walkTopDown().maxDepth(5).forEach { file ->
-            if (!file.isFile) return@forEach
-            val n = file.name.lowercase()
-            if (n.endsWith("pv_db.txt") || n.endsWith(".dsc")) count++
-        }
-        return count
+    fun queryDisplayName(context: Context, uri: Uri): String {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "mod_pack.zip"
     }
 
-    /** Best-effort resolution of a SAF tree URI to a direct readable POSIX directory. */
-    fun tryResolveDirectDirectory(treeUri: Uri): File? {
-        return try {
-            val docId = DocumentsContract.getTreeDocumentId(treeUri)
-            val split = docId.split(":", limit = 2)
-            if (split.size == 2 && split[0].equals("primary", ignoreCase = true)) {
-                val candidate = File(Environment.getExternalStorageDirectory(), split[1])
-                if (candidate.isDirectory && candidate.canRead() && candidate.listFiles() != null) {
-                    candidate
-                } else null
-            } else null
-        } catch (_: Exception) {
-            null
-        }
+    private fun sanitizeFolderName(raw: String): String {
+        val base = raw.removeSuffix(".zip").removeSuffix(".ZIP").trim()
+        val cleaned = base.replace(Regex("[\\\\/:*?\"<>|]+"), "_").trim('.', ' ')
+        return if (cleaned.isNotEmpty()) cleaned else "ModPack"
     }
 
     /**
-     * Extracts a ZIP archive into [targetDir] with Zip-Slip protection.
-     * Automatically strips a single leading wrapper folder if present (e.g. MyAssets/dev_rom/...).
+     * Extracts the SEGA base assets ZIP directly into the app's game assets folder.
+     * Automatically strips a single leading wrapper folder before dev_rom/.
      */
-    fun extractZip(
+    fun extractAssetsZip(
         context: Context,
         zipUri: Uri,
         targetDir: File,
         onProgress: (Int) -> Unit
     ): Int {
-        targetDir.mkdirs()
-        val canonicalRoot = targetDir.canonicalPath + File.separator
-        var extracted = 0
-        val buffer = ByteArray(64 * 1024)
-
-        // First pass: detect if all entries live under a single wrapper directory before dev_rom/
         var stripPrefix = ""
         context.contentResolver.openInputStream(zipUri)?.use { raw ->
             ZipInputStream(BufferedInputStream(raw)).use { zis ->
@@ -125,6 +120,66 @@ object LauncherPrefs {
                 }
             }
         }
+        return extractZipWithPrefix(context, zipUri, targetDir, stripPrefix, onProgress)
+    }
+
+    /**
+     * Extracts a mod pack ZIP into <modsRoot>/mods/<modName>/ so multiple mod packs
+     * coexist cleanly without overwriting each other's pv_db.txt.
+     */
+    fun extractModZip(
+        context: Context,
+        zipUri: Uri,
+        modsRoot: File,
+        onProgress: (Int) -> Unit
+    ): Pair<String, Int> {
+        val displayName = queryDisplayName(context, zipUri)
+        val modName = sanitizeFolderName(displayName)
+        val modsContainer = File(modsRoot, "mods").apply { mkdirs() }
+        val modTargetDir = File(modsContainer, modName)
+
+        // Inspect top-level segments: if every file lives inside one wrapper folder (and it isn't "rom"),
+        // strip that wrapper folder so modTargetDir contains rom/ or *_pv_db.txt directly.
+        val topDirs = mutableSetOf<String>()
+        var hasRootFile = false
+        context.contentResolver.openInputStream(zipUri)?.use { raw ->
+            ZipInputStream(BufferedInputStream(raw)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val norm = entry.name.replace('\\', '/').trimStart('/')
+                    if (norm.isNotEmpty() && !norm.startsWith("__MACOSX/")) {
+                        val slash = norm.indexOf('/')
+                        if (slash < 0) {
+                            if (!entry.isDirectory) hasRootFile = true
+                        } else {
+                            topDirs.add(norm.substring(0, slash))
+                        }
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        val stripPrefix = if (!hasRootFile && topDirs.size == 1 && !topDirs.first().equals("rom", true)) {
+            topDirs.first() + "/"
+        } else {
+            ""
+        }
+
+        val count = extractZipWithPrefix(context, zipUri, modTargetDir, stripPrefix, onProgress)
+        return modName to count
+    }
+
+    private fun extractZipWithPrefix(
+        context: Context,
+        zipUri: Uri,
+        targetDir: File,
+        stripPrefix: String,
+        onProgress: (Int) -> Unit
+    ): Int {
+        targetDir.mkdirs()
+        val canonicalRoot = targetDir.canonicalPath + File.separator
+        var extracted = 0
+        val buffer = ByteArray(64 * 1024)
 
         context.contentResolver.openInputStream(zipUri)?.use { raw ->
             ZipInputStream(BufferedInputStream(raw)).use { zis ->
@@ -164,53 +219,94 @@ object LauncherPrefs {
         return extracted
     }
 
-    /** Copies a SAF DocumentTree folder into [targetDir] so native C++ has fast direct I/O. */
-    fun copyDocumentTree(
-        context: Context,
-        treeUri: Uri,
-        targetDir: File,
-        preserveRootIfNamedDevRom: Boolean,
-        onProgress: (Int) -> Unit
-    ): Int {
-        val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
-            ?: error("Cannot access selected folder")
-        val destBase = if (preserveRootIfNamedDevRom &&
-            rootDoc.name.equals("dev_rom", ignoreCase = true)) {
-            File(targetDir, "dev_rom")
-        } else {
-            targetDir
+    /** Scans all installed mod packs and returns a structured hierarchy (mod -> songs -> difficulties). */
+    fun scanInstalledMods(modsRoot: File): List<ModPackInfo> {
+        val result = mutableListOf<ModPackInfo>()
+        if (!modsRoot.isDirectory) return result
+
+        // 1. Direct root pack (if user put *_pv_db.txt directly in rom/)
+        val rootSongs = parsePvDbInFolder(modsRoot)
+        if (rootSongs.isNotEmpty()) {
+            result.add(ModPackInfo("Base Pack", modsRoot, rootSongs))
         }
-        destBase.mkdirs()
 
-        val buffer = ByteArray(64 * 1024)
-        var copied = 0
+        // 2. Installed mod folders under rom/mods/<ModName>
+        val modsDir = File(modsRoot, "mods")
+        if (modsDir.isDirectory) {
+            modsDir.listFiles().orEmpty()
+                .filter { it.isDirectory }
+                .sortedBy { it.name.lowercase() }
+                .forEach { modFolder ->
+                    val nestedRom = File(modFolder, "rom")
+                    val dbFolder = if (nestedRom.isDirectory) nestedRom else modFolder
+                    val songs = parsePvDbInFolder(dbFolder)
+                    result.add(ModPackInfo(modFolder.name, modFolder, songs))
+                }
+        }
+        return result
+    }
 
-        fun copyNode(node: DocumentFile, dstDir: File) {
-            for (child in node.listFiles()) {
-                val name = child.name ?: continue
-                if (name == "." || name == ".." || '/' in name || '\\' in name) continue
-                val dst = File(dstDir, name)
-                if (child.isDirectory) {
-                    dst.mkdirs()
-                    copyNode(child, dst)
-                } else if (child.isFile) {
-                    dst.parentFile?.mkdirs()
-                    context.contentResolver.openInputStream(child.uri)?.use { input ->
-                        FileOutputStream(dst).use { output ->
-                            var n: Int
-                            while (input.read(buffer).also { n = it } > 0) {
-                                output.write(buffer, 0, n)
-                            }
-                        }
+    private fun parsePvDbInFolder(folder: File): List<ModSongInfo> {
+        val dbFiles = folder.listFiles().orEmpty()
+            .filter { f ->
+                f.isFile && (f.name.equals("pv_db.txt", true) || f.name.lowercase().endsWith("_pv_db.txt"))
+            }
+            .sortedBy { it.name.lowercase() }
+        if (dbFiles.isEmpty()) return emptyList()
+
+        val records = TreeMap<Int, MutableMap<String, String>>()
+        for (db in dbFiles) {
+            try {
+                db.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.forEach { rawLine ->
+                        val line = rawLine.removePrefix("\uFEFF").trim()
+                        if (line.isEmpty() || line.startsWith("#") || !line.startsWith("pv_")) return@forEach
+                        val eq = line.indexOf('=')
+                        val dot = line.indexOf('.')
+                        if (eq <= 0 || dot <= 3 || dot > eq) return@forEach
+                        val id = line.substring(3, dot).toIntOrNull() ?: return@forEach
+                        val key = line.substring(dot + 1, eq).trim()
+                        val value = line.substring(eq + 1).trim()
+                        records.getOrPut(id) { HashMap() }[key] = value
                     }
-                    copied++
-                    if (copied % 10 == 0) onProgress(copied)
+                }
+            } catch (_: Exception) {}
+        }
+
+        fun formatLevel(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            val m = Regex("PV_LV_(\\d+)_(\\d+)").matchEntire(raw) ?: return ""
+            val whole = m.groupValues[1].toIntOrNull() ?: return ""
+            val half = m.groupValues[2].toIntOrNull() ?: 0
+            return if (half == 5) " $whole.5★" else " $whole★"
+        }
+
+        val songs = mutableListOf<ModSongInfo>()
+        for ((id, props) in records) {
+            val title = props["song_name_en"]?.takeIf { it.isNotBlank() }
+                ?: props["song_name"]?.takeIf { it.isNotBlank() }
+                ?: "PV %03d".format(id)
+
+            val diffs = mutableListOf<String>()
+            val checks = listOf(
+                Triple("difficulty.easy.0.", "Easy", "difficulty.easy.length"),
+                Triple("difficulty.normal.0.", "Normal", "difficulty.normal.length"),
+                Triple("difficulty.hard.0.", "Hard", "difficulty.hard.length"),
+                Triple("difficulty.extreme.0.", "Extreme", "difficulty.extreme.length"),
+                Triple("difficulty.extreme.1.", "ExExtreme", "difficulty.extreme.length")
+            )
+            for ((prefix, label, lenKey) in checks) {
+                val script = props[prefix + "script_file_name"]
+                if (!script.isNullOrBlank()) {
+                    if (label == "ExExtreme" && (props[lenKey]?.toIntOrNull() ?: 0) < 2) continue
+                    val lv = formatLevel(props[prefix + "level"])
+                    diffs.add("$label$lv")
                 }
             }
+            if (diffs.isNotEmpty() || !props["song_file_name"].isNullOrBlank()) {
+                songs.add(ModSongInfo(id, title, diffs))
+            }
         }
-
-        copyNode(rootDoc, destBase)
-        onProgress(copied)
-        return copied
+        return songs.sortedBy { it.title.lowercase() }
     }
 }

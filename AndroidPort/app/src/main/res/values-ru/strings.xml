@@ -28,23 +28,25 @@
     <!-- Material You Лаунчер -->
     <string name="launcher_subtitle">Future Tone Portable Launcher</string>
     <string name="launcher_assets_title">Ассеты игры (обязательно)</string>
-    <string name="launcher_assets_desc">Ассеты SEGA не вшиты в APK. Импортируйте архив ProjectDivaFT_Assets.zip или укажите распакованную папку с dev_rom, звуками и шрифтами.</string>
+    <string name="launcher_assets_desc">Ассеты SEGA не вшиты в APK. Загрузите архив ProjectDivaFT_Assets.zip — он сразу распакуется и сохранится в папку игры.</string>
     <string name="launcher_assets_ready">Ассеты установлены</string>
     <string name="launcher_assets_missing">Ассеты не установлены</string>
-    <string name="launcher_btn_import_assets_zip">Импорт ZIP ассетов</string>
-    <string name="launcher_btn_select_assets_folder">Выбрать папку ассетов</string>
+    <string name="launcher_btn_import_assets_zip">Загрузить ZIP ассетов</string>
     <string name="launcher_mods_title">Моды и паки песен</string>
-    <string name="launcher_mods_desc">Укажите папку с модами / паками песен (rom/ с *_pv_db.txt или .dsc + .ogg) либо импортируйте ZIP-архив с модом.</string>
-    <string name="launcher_mods_ready">Найдено паков / чартов: %1$d</string>
-    <string name="launcher_mods_empty">Паки песен пока не добавлены</string>
-    <string name="launcher_btn_select_mods_folder">Выбрать папку модов</string>
-    <string name="launcher_btn_import_mods_zip">Импорт ZIP мода</string>
+    <string name="launcher_mods_desc">Выберите один или сразу несколько ZIP-архивов с модами. Нажмите на мод в списке ниже, чтобы увидеть песни и сложности.</string>
+    <string name="launcher_mods_summary">Модов: %1$d • Песен: %2$d</string>
+    <string name="launcher_mods_empty">Моды пока не установлены</string>
+    <string name="launcher_btn_import_mods_zip">Установить ZIP модов</string>
+    <string name="launcher_mod_song_count">Песен: %1$d</string>
+    <string name="launcher_mod_no_songs">Песни (pv_db.txt) в этом моде не найдены</string>
+    <string name="launcher_mod_delete_confirm">Удалить мод «%1$s»?</string>
     <string name="launcher_btn_launch">Запустить Project Diva FT</string>
     <string name="launcher_working_extract">Распаковка архива… %1$d файлов</string>
-    <string name="launcher_working_copy">Копирование файлов… %1$d файлов</string>
-    <string name="launcher_import_done">Успешно импортировано файлов: %1$d</string>
+    <string name="launcher_working_mods_multi">Установка мода %1$d/%2$d… %3$d файлов</string>
+    <string name="launcher_import_done">Установлено в папку игры: %1$d файлов</string>
+    <string name="launcher_mods_import_done">Установлено модов: %1$d (%2$d файлов)</string>
     <string name="launcher_import_failed">Ошибка импорта: %1$s</string>
-    <string name="launcher_need_assets_toast">Сначала импортируйте ProjectDivaFT_Assets.zip или укажите папку с ассетами.</string>
+    <string name="launcher_need_assets_toast">Сначала загрузите ZIP ассетов ProjectDivaFT_Assets.zip.</string>
     <string name="launcher_credits_title">Кредиты</string>
     <string name="launcher_credits_body">Game Development, Design &amp; Ports: quwerix\nGameplay Code &amp; Core Mechanics: samyuu\n(based on GPLv3 open-source code)\n\nTelegram: @qwrxw\nYouTube: @qwrxw\nTikTok: @_quwerix\n\nСвободное ПО с открытым исходным кодом под лицензией GNU GPLv3. Ассеты SEGA не входят в состав приложения.</string>
 </resources>

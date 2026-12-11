@@ -1,6 +1,8 @@
 package org.comfy.port
 
+import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -24,13 +26,13 @@ import com.google.android.material.color.DynamicColors
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.snackbar.Snackbar
-import java.io.File
 import kotlin.concurrent.thread
 
 /**
  * Material You (Material 3) launcher for Project Diva FT.
- * Lets the user supply their own SEGA assets (ZIP or folder) and Mods folder
- * so no copyrighted SEGA files are distributed inside the APK.
+ * - Assets: import ProjectDivaFT_Assets.zip directly into the app's game directory.
+ * - Mods: multi-select mod ZIP installation + hierarchical expandable mod/song/difficulty browser.
+ * - Credits: quwerix & samyuu (GPLv3).
  */
 class LauncherActivity : AppCompatActivity() {
 
@@ -38,11 +40,12 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var assetsBadge: TextView
     private lateinit var assetsPathText: TextView
     private lateinit var modsBadge: TextView
-    private lateinit var modsPathText: TextView
+    private lateinit var modsHierarchyContainer: LinearLayout
     private lateinit var progressBar: LinearProgressIndicator
     private lateinit var progressText: TextView
     private lateinit var launchButton: MaterialButton
     private val interactiveButtons = mutableListOf<MaterialButton>()
+    private val expandedMods = mutableSetOf<String>()
 
     @Volatile
     private var busy = false
@@ -51,17 +54,9 @@ class LauncherActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) importAssetsZip(uri) }
 
-    private val pickAssetsFolder = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri -> if (uri != null) selectAssetsFolder(uri) }
-
-    private val pickModsFolder = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri -> if (uri != null) selectModsFolder(uri) }
-
-    private val pickModsZip = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) importModsZip(uri) }
+    private val pickModsZips = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> if (uris.isNotEmpty()) importModZips(uris) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         DynamicColors.applyToActivityIfAvailable(this)
@@ -98,6 +93,14 @@ class LauncherActivity : AppCompatActivity() {
         val outlineVariant = themeColor(
             com.google.android.material.R.attr.colorOutlineVariant,
             R.color.md_theme_surfaceVariant
+        )
+        val secondaryContainer = themeColor(
+            com.google.android.material.R.attr.colorSecondaryContainer,
+            R.color.md_theme_secondaryContainer
+        )
+        val onSecondaryContainer = themeColor(
+            com.google.android.material.R.attr.colorOnSecondaryContainer,
+            R.color.md_theme_onSecondaryContainer
         )
 
         val scroll = NestedScrollView(this).apply {
@@ -151,7 +154,7 @@ class LauncherActivity : AppCompatActivity() {
         header.addView(titleStack)
         container.addView(header)
 
-        // ---- Progress Bar (shown during ZIP extract / folder copy) ----
+        // ---- Progress Bar (shown during ZIP extraction) ----
         progressBar = LinearProgressIndicator(this).apply {
             isIndeterminate = true
             visibility = View.GONE
@@ -192,34 +195,20 @@ class LauncherActivity : AppCompatActivity() {
             setPadding(dp(12), dp(5), dp(12), dp(5))
         }
 
-        val secondaryContainer = themeColor(
-            com.google.android.material.R.attr.colorSecondaryContainer,
-            R.color.md_theme_secondaryContainer
-        )
-        val onSecondaryContainer = themeColor(
-            com.google.android.material.R.attr.colorOnSecondaryContainer,
-            R.color.md_theme_onSecondaryContainer
-        )
-
-        fun makeActionButton(label: String, tonal: Boolean, onClick: () -> Unit): MaterialButton {
-            val styleAttr = if (tonal)
-                com.google.android.material.R.attr.materialButtonStyle
-            else
-                com.google.android.material.R.attr.materialButtonOutlinedStyle
-            return MaterialButton(this, null, styleAttr).apply {
+        fun makeTonalButton(label: String, onClick: () -> Unit): MaterialButton {
+            return MaterialButton(this, null, com.google.android.material.R.attr.materialButtonStyle).apply {
                 text = label
-                cornerRadius = dp(20)
+                cornerRadius = dp(22)
                 isAllCaps = false
-                if (tonal) {
-                    backgroundTintList = android.content.res.ColorStateList.valueOf(secondaryContainer)
-                    setTextColor(onSecondaryContainer)
-                }
+                minimumHeight = dp(48)
+                backgroundTintList = ColorStateList.valueOf(secondaryContainer)
+                setTextColor(onSecondaryContainer)
                 setOnClickListener { if (!busy) onClick() }
                 interactiveButtons.add(this)
             }
         }
 
-        // ---- Card 1: Game Assets (SEGA assets external import) ----
+        // ---- Card 1: Game Assets (ZIP import straight into game directory) ----
         val (_, assetsInner) = makeCard()
         assetsInner.addView(TextView(this).apply {
             text = getString(R.string.launcher_assets_title)
@@ -239,28 +228,19 @@ class LauncherActivity : AppCompatActivity() {
             setLineSpacing(dp(2).toFloat(), 1.0f)
         })
         assetsPathText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTextColor(onSurfaceVariant)
             setPadding(0, dp(8), 0, dp(12))
         }
         assetsInner.addView(assetsPathText)
-
-        val assetsBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        assetsBtnRow.addView(
-            makeActionButton(getString(R.string.launcher_btn_import_assets_zip), true) {
+        assetsInner.addView(
+            makeTonalButton(getString(R.string.launcher_btn_import_assets_zip)) {
                 pickAssetsZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
             },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
+            LinearLayout.LayoutParams(-1, -2)
         )
-        assetsBtnRow.addView(
-            makeActionButton(getString(R.string.launcher_btn_select_assets_folder), false) {
-                pickAssetsFolder.launch(null)
-            },
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-        assetsInner.addView(assetsBtnRow, LinearLayout.LayoutParams(-1, -2))
 
-        // ---- Card 2: Mods & Song Packs ----
+        // ---- Card 2: Mods (multi-ZIP installer + hierarchical tree) ----
         val (_, modsInner) = makeCard()
         modsInner.addView(TextView(this).apply {
             text = getString(R.string.launcher_mods_title)
@@ -278,28 +258,21 @@ class LauncherActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTextColor(onSurfaceVariant)
             setLineSpacing(dp(2).toFloat(), 1.0f)
+            setPadding(0, 0, 0, dp(12))
         })
-        modsPathText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(onSurfaceVariant)
-            setPadding(0, dp(8), 0, dp(12))
-        }
-        modsInner.addView(modsPathText)
+        modsInner.addView(
+            makeTonalButton(getString(R.string.launcher_btn_import_mods_zip)) {
+                pickModsZips.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            },
+            LinearLayout.LayoutParams(-1, -2)
+        )
 
-        val modsBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        modsBtnRow.addView(
-            makeActionButton(getString(R.string.launcher_btn_select_mods_folder), true) {
-                pickModsFolder.launch(null)
-            },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
-        )
-        modsBtnRow.addView(
-            makeActionButton(getString(R.string.launcher_btn_import_mods_zip), false) {
-                pickModsZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
-            },
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-        modsInner.addView(modsBtnRow, LinearLayout.LayoutParams(-1, -2))
+        // Hierarchical Mods Tree Container (Mod -> Song count -> Songs -> Difficulties)
+        modsHierarchyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        modsInner.addView(modsHierarchyContainer, LinearLayout.LayoutParams(-1, -2))
 
         // ---- Primary CTA: Launch Project Diva FT ----
         launchButton = MaterialButton(this).apply {
@@ -345,10 +318,14 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun refreshStatus() {
-        val assetsDir = LauncherPrefs.getAssetsDir(this)
-        val modsDir = LauncherPrefs.getModsDir(this)
+        val assetsDir = LauncherPrefs.defaultAssetsDir(this)
+        LauncherPrefs.setAssetsDir(this, assetsDir)
+        val modsDir = LauncherPrefs.defaultModsDir(this)
+        LauncherPrefs.setModsDir(this, modsDir)
+
         val assetsOk = LauncherPrefs.hasRequiredAssets(assetsDir)
-        val modCount = LauncherPrefs.countModPacksOrCharts(modsDir)
+        val modPacks = LauncherPrefs.scanInstalledMods(modsDir)
+        val totalSongs = modPacks.sumOf { it.songs.size }
 
         styleBadge(
             assetsBadge,
@@ -360,13 +337,142 @@ class LauncherActivity : AppCompatActivity() {
 
         styleBadge(
             modsBadge,
-            modCount > 0,
-            if (modCount > 0) getString(R.string.launcher_mods_ready, modCount)
-            else getString(R.string.launcher_mods_empty)
+            totalSongs > 0,
+            if (modPacks.isNotEmpty())
+                getString(R.string.launcher_mods_summary, modPacks.size, totalSongs)
+            else
+                getString(R.string.launcher_mods_empty)
         )
-        modsPathText.text = modsDir.absolutePath
 
+        rebuildModsHierarchy(modPacks)
         launchButton.alpha = if (assetsOk) 1.0f else 0.55f
+    }
+
+    private fun rebuildModsHierarchy(packs: List<ModPackInfo>) {
+        modsHierarchyContainer.removeAllViews()
+        if (packs.isEmpty()) return
+
+        val onSurface = themeColor(com.google.android.material.R.attr.colorOnSurface, R.color.md_theme_onSurface)
+        val onSurfaceVariant = themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant, R.color.md_theme_onSurfaceVariant)
+        val primaryColor = themeColor(com.google.android.material.R.attr.colorPrimary, R.color.md_theme_primary)
+        val surfaceHighest = themeColor(com.google.android.material.R.attr.colorSurfaceContainerHigh, R.color.md_theme_surfaceVariant)
+        val outlineVariant = themeColor(com.google.android.material.R.attr.colorOutlineVariant, R.color.md_theme_surfaceVariant)
+
+        for (pack in packs) {
+            val isExpanded = expandedMods.contains(pack.name)
+
+            val packCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    setColor(surfaceHighest)
+                    setStroke(dp(1), outlineVariant)
+                }
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+            }
+
+            // Mod pack header row: [▶/▼] [Mod Name + Song count] [✕ Delete]
+            val headerRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                setOnClickListener {
+                    if (expandedMods.contains(pack.name)) expandedMods.remove(pack.name)
+                    else expandedMods.add(pack.name)
+                    rebuildModsHierarchy(packs)
+                }
+            }
+            val arrow = TextView(this).apply {
+                text = if (isExpanded) "▼" else "▶"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(primaryColor)
+                setPadding(0, 0, dp(10), 0)
+            }
+            headerRow.addView(arrow)
+
+            val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            titleCol.addView(TextView(this).apply {
+                text = pack.name
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(onSurface)
+            })
+            titleCol.addView(TextView(this).apply {
+                text = getString(R.string.launcher_mod_song_count, pack.songs.size)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(onSurfaceVariant)
+            })
+            headerRow.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
+
+            if (pack.dir != LauncherPrefs.defaultModsDir(this)) {
+                val delBtn = TextView(this).apply {
+                    text = "✕"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setTextColor(onSurfaceVariant)
+                    setPadding(dp(12), dp(6), dp(6), dp(6))
+                    setOnClickListener { confirmDeleteMod(pack) }
+                }
+                headerRow.addView(delBtn)
+            }
+            packCard.addView(headerRow, LinearLayout.LayoutParams(-1, -2))
+
+            // Expanded songs & difficulties hierarchy
+            if (isExpanded) {
+                val divider = View(this).apply { setBackgroundColor(outlineVariant) }
+                packCard.addView(divider, LinearLayout.LayoutParams(-1, dp(1)).apply {
+                    topMargin = dp(8)
+                    bottomMargin = dp(6)
+                })
+                if (pack.songs.isEmpty()) {
+                    packCard.addView(TextView(this).apply {
+                        text = getString(R.string.launcher_mod_no_songs)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setTextColor(onSurfaceVariant)
+                        setPadding(dp(18), dp(2), 0, dp(4))
+                    })
+                } else {
+                    for (song in pack.songs) {
+                        val songRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(16), dp(5), dp(4), dp(5))
+                        }
+                        songRow.addView(TextView(this).apply {
+                            text = "• ${song.title}"
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                            setTextColor(onSurface)
+                        })
+                        if (song.difficulties.isNotEmpty()) {
+                            songRow.addView(TextView(this).apply {
+                                text = song.difficulties.joinToString("  •  ")
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                                setTextColor(primaryColor)
+                                setPadding(dp(10), dp(2), 0, 0)
+                            })
+                        }
+                        packCard.addView(songRow, LinearLayout.LayoutParams(-1, -2))
+                    }
+                }
+            }
+
+            modsHierarchyContainer.addView(packCard, LinearLayout.LayoutParams(-1, -2).apply {
+                bottomMargin = dp(10)
+            })
+        }
+    }
+
+    private fun confirmDeleteMod(pack: ModPackInfo) {
+        if (busy) return
+        AlertDialog.Builder(this)
+            .setTitle(pack.name)
+            .setMessage(getString(R.string.launcher_mod_delete_confirm, pack.name))
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                pack.dir.deleteRecursively()
+                expandedMods.remove(pack.name)
+                refreshStatus()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun setBusy(working: Boolean, message: String = "") {
@@ -382,7 +488,7 @@ class LauncherActivity : AppCompatActivity() {
         setBusy(true, getString(R.string.launcher_working_extract, 0))
         thread(name = "AssetsZipImport") {
             try {
-                val count = LauncherPrefs.extractZip(this, uri, target) { done ->
+                val count = LauncherPrefs.extractAssetsZip(this, uri, target) { done ->
                     runOnUiThread { progressText.text = getString(R.string.launcher_working_extract, done) }
                 }
                 LauncherPrefs.setAssetsDir(this, target)
@@ -401,100 +507,34 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun selectAssetsFolder(treeUri: Uri) {
-        try {
-            contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: Exception) {}
-
-        // Fast path: if the folder resolves directly to readable storage and has dev_rom, use it in-place!
-        val direct = LauncherPrefs.tryResolveDirectDirectory(treeUri)
-        if (direct != null) {
-            val candidate = if (direct.name.equals("dev_rom", true)) direct.parentFile ?: direct else direct
-            if (LauncherPrefs.hasRequiredAssets(candidate)) {
-                LauncherPrefs.setAssetsDir(this, candidate)
-                refreshStatus()
-                Snackbar.make(rootView, getString(R.string.launcher_assets_ready), Snackbar.LENGTH_SHORT).show()
-                return
-            }
-        }
-
-        // Reliable SAF copy path into app external storage so C++ always has full fast file access.
-        val target = LauncherPrefs.defaultAssetsDir(this)
-        setBusy(true, getString(R.string.launcher_working_copy, 0))
-        thread(name = "AssetsFolderImport") {
+    private fun importModZips(uris: List<Uri>) {
+        val modsRoot = LauncherPrefs.defaultModsDir(this)
+        setBusy(true, getString(R.string.launcher_working_mods_multi, 1, uris.size, 0))
+        thread(name = "ModsMultiZipImport") {
             try {
-                val count = LauncherPrefs.copyDocumentTree(this, treeUri, target, true) { done ->
-                    runOnUiThread { progressText.text = getString(R.string.launcher_working_copy, done) }
+                var totalFiles = 0
+                val installedNames = mutableListOf<String>()
+                uris.forEachIndexed { idx, uri ->
+                    val (modName, count) = LauncherPrefs.extractModZip(this, uri, modsRoot) { done ->
+                        runOnUiThread {
+                            progressText.text = getString(
+                                R.string.launcher_working_mods_multi, idx + 1, uris.size, done
+                            )
+                        }
+                    }
+                    totalFiles += count
+                    installedNames.add(modName)
                 }
-                LauncherPrefs.setAssetsDir(this, target)
+                LauncherPrefs.setModsDir(this, modsRoot)
                 runOnUiThread {
+                    installedNames.forEach { expandedMods.add(it) }
                     setBusy(false)
                     refreshStatus()
-                    Snackbar.make(rootView, getString(R.string.launcher_import_done, count), Snackbar.LENGTH_LONG).show()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    setBusy(false)
-                    refreshStatus()
-                    Snackbar.make(rootView, getString(R.string.launcher_import_failed, e.message ?: "?"), Snackbar.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
-    private fun selectModsFolder(treeUri: Uri) {
-        try {
-            contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: Exception) {}
-
-        val direct = LauncherPrefs.tryResolveDirectDirectory(treeUri)
-        if (direct != null && LauncherPrefs.countModPacksOrCharts(direct) > 0) {
-            LauncherPrefs.setModsDir(this, direct)
-            refreshStatus()
-            Snackbar.make(
-                rootView,
-                getString(R.string.launcher_mods_ready, LauncherPrefs.countModPacksOrCharts(direct)),
-                Snackbar.LENGTH_SHORT
-            ).show()
-            return
-        }
-
-        val target = LauncherPrefs.defaultModsDir(this)
-        setBusy(true, getString(R.string.launcher_working_copy, 0))
-        thread(name = "ModsFolderImport") {
-            try {
-                val count = LauncherPrefs.copyDocumentTree(this, treeUri, target, false) { done ->
-                    runOnUiThread { progressText.text = getString(R.string.launcher_working_copy, done) }
-                }
-                LauncherPrefs.setModsDir(this, target)
-                runOnUiThread {
-                    setBusy(false)
-                    refreshStatus()
-                    Snackbar.make(rootView, getString(R.string.launcher_import_done, count), Snackbar.LENGTH_LONG).show()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    setBusy(false)
-                    refreshStatus()
-                    Snackbar.make(rootView, getString(R.string.launcher_import_failed, e.message ?: "?"), Snackbar.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
-    private fun importModsZip(uri: Uri) {
-        val target = LauncherPrefs.defaultModsDir(this)
-        setBusy(true, getString(R.string.launcher_working_extract, 0))
-        thread(name = "ModsZipImport") {
-            try {
-                val count = LauncherPrefs.extractZip(this, uri, target) { done ->
-                    runOnUiThread { progressText.text = getString(R.string.launcher_working_extract, done) }
-                }
-                LauncherPrefs.setModsDir(this, target)
-                runOnUiThread {
-                    setBusy(false)
-                    refreshStatus()
-                    Snackbar.make(rootView, getString(R.string.launcher_import_done, count), Snackbar.LENGTH_LONG).show()
+                    Snackbar.make(
+                        rootView,
+                        getString(R.string.launcher_mods_import_done, uris.size, totalFiles),
+                        Snackbar.LENGTH_LONG
+                    ).show()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -507,12 +547,12 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun onLaunchClicked() {
-        val assetsDir = LauncherPrefs.getAssetsDir(this)
+        val assetsDir = LauncherPrefs.defaultAssetsDir(this)
         if (!LauncherPrefs.hasRequiredAssets(assetsDir)) {
             Snackbar.make(rootView, getString(R.string.launcher_need_assets_toast), Snackbar.LENGTH_LONG).show()
             return
         }
-        val modsDir = LauncherPrefs.getModsDir(this)
+        val modsDir = LauncherPrefs.defaultModsDir(this)
         startActivity(Intent(this, MainActivity::class.java).apply {
             putExtra(MainActivity.EXTRA_ASSETS_DIR, assetsDir.absolutePath)
             putExtra(MainActivity.EXTRA_MODS_DIR, modsDir.absolutePath)
