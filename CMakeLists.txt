@@ -23,8 +23,7 @@ set(APK_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/AndroidPort/app/src/main/apk_assets"
 # SEGA / copyrighted assets are placed by the user into Files -> Project Diva FT -> Assets.
 set(BUNDLE_ASSETS
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libvpx/src/LICENSE"
-    "${APK_ASSETS}/dev_rom"
-    "${IOS_DIR}/Assets.xcassets")
+    "${APK_ASSETS}/dev_rom")
 set_source_files_properties(${BUNDLE_ASSETS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 add_executable(ProjectDiva MACOSX_BUNDLE
     "${IOS_DIR}/main.mm"
@@ -41,6 +40,7 @@ add_executable(ProjectDiva MACOSX_BUNDLE
     "${IOS_DIR}/UsmPlayer.cpp"
     "${IOS_DIR}/GameRuntime.cpp"
     "${ANDROID_CPP}/Gles3Render2DBackend.cpp"
+    "${IOS_DIR}/Assets.xcassets"
     ${BUNDLE_ASSETS})
 target_include_directories(ProjectDiva PRIVATE "${IOS_DIR}" "${ANDROID_CPP}")
 target_compile_features(ProjectDiva PRIVATE cxx_std_17)
@@ -53,6 +53,7 @@ set_target_properties(ProjectDiva PROPERTIES
     OBJCXX_STANDARD 17
     OBJCXX_STANDARD_REQUIRED YES
     MACOSX_BUNDLE_INFO_PLIST "${IOS_DIR}/Info.plist"
+    RESOURCE "${IOS_DIR}/Assets.xcassets"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
     XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.comfy.projectdiva"
     XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
