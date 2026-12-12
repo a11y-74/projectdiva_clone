@@ -226,13 +226,48 @@ namespace
 		bool draggingR = false;
 		POINT lastMouse {};
 
-		fs::path FindAsset(const std::string& relPath) const
+		static bool IsPlainFArcFile(const fs::path& p)
+		{
+			std::ifstream in(p, std::ios::binary);
+			if (!in) return false;
+			char magic[4] = {};
+			in.read(magic, 4);
+			if (in.gcount() < 4) return false;
+			return (std::memcmp(magic, "FARC", 4) == 0 ||
+			        std::memcmp(magic, "FArC", 4) == 0 ||
+			        std::memcmp(magic, "FArc", 4) == 0);
+		}
+
+		static bool IsPlainOggFile(const fs::path& p)
+		{
+			std::ifstream in(p, std::ios::binary);
+			if (!in) return false;
+			char magic[4] = {};
+			in.read(magic, 4);
+			return in.gcount() == 4 && std::memcmp(magic, "OggS", 4) == 0;
+		}
+
+		fs::path FindAsset(const std::string& relPath, bool* outFoundEncrypted = nullptr) const
 		{
 			std::error_code ec;
+			const std::string lower = ToLower(relPath);
+			const bool isFarc = lower.size() > 5 && lower.compare(lower.size() - 5, 5, ".farc") == 0;
+			const bool isOgg = lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".ogg") == 0;
 			for (const auto& root : romRoots)
 			{
 				const fs::path p = root / Utf8ToWide(relPath);
-				if (fs::is_regular_file(p, ec)) return p;
+				if (!fs::is_regular_file(p, ec)) continue;
+				if (isFarc && !IsPlainFArcFile(p))
+				{
+					if (outFoundEncrypted) *outFoundEncrypted = true;
+					continue;
+				}
+				if (isOgg && !IsPlainOggFile(p))
+				{
+					if (outFoundEncrypted) *outFoundEncrypted = true;
+					continue;
+				}
+				return p;
 			}
 			return {};
 		}
@@ -250,16 +285,23 @@ namespace
 					std::printf("[PV3D] Mounted ROM layer: %s\n", WideToUtf8(p.wstring()).c_str());
 				}
 			};
+			auto addGameLayout = [&](const fs::path& base) {
+				tryAdd(base);
+				tryAdd(base / L"rom");
+				tryAdd(base / L"rom_ps4_patch" / L"rom");
+				tryAdd(base / L"rom_ps4" / L"rom");
+				tryAdd(base / L"rom_steam" / L"rom");
+				tryAdd(base / L"rom_switch" / L"rom");
+			};
 			for (const auto& r : cliRoms)
-			{
-				fs::path p = Utf8ToWide(r);
-				tryAdd(p);
-				tryAdd(p / L"rom");
-				tryAdd(p / L"rom_steam" / L"rom");
-				tryAdd(p / L"rom_ps4" / L"rom");
-			}
-			// Default Mega Mix+ mods with unencrypted 3D stages, cameras, motions, and XHD Miku module
-			const fs::path mmMods = L"e:\\SteamLibrary\\steamapps\\common\\Hatsune Miku Project DIVA Mega Mix Plus\\mods";
+				addGameLayout(Utf8ToWide(r));
+
+			// Auto-mount diva_main (supports decrypted dumps automatically; encrypted files are skipped safely)
+			const fs::path mmRoot = L"e:\\SteamLibrary\\steamapps\\common\\Hatsune Miku Project DIVA Mega Mix Plus";
+			addGameLayout(mmRoot / L"diva_main");
+
+			// Default Mega Mix+ mods with unencrypted 3D stages, cameras, motions, and modules
+			const fs::path mmMods = mmRoot / L"mods";
 			tryAdd(mmMods / L"X Song Pack" / L"rom");
 			tryAdd(mmMods / L"EdenProject_Core" / L"rom");
 		}
@@ -278,6 +320,7 @@ namespace
 					const std::string fn = ToLower(WideToUtf8(ent.path().filename().wstring()));
 					if (fn.rfind("campv", 0) == 0 && fn.size() > 10 && fn.compare(fn.size() - 5, 5, ".farc") == 0)
 					{
+						if (!IsPlainFArcFile(ent.path())) continue;
 						const int id = std::atoi(fn.c_str() + 5);
 						if (id > 0 && std::find(availablePvIds.begin(), availablePvIds.end(), id) == availablePvIds.end())
 							availablePvIds.push_back(id);
@@ -335,9 +378,14 @@ namespace
 		void LoadLightingParam(int pvId)
 		{
 			lighting = {};
-			char fn[64];
-			std::snprintf(fn, sizeof(fn), "light_param/light_pv%03d.txt", pvId);
-			const fs::path p = FindAsset(fn);
+			fs::path p;
+			for (const char* suffix : { "", "s01", "s02" })
+			{
+				char fn[64];
+				std::snprintf(fn, sizeof(fn), "light_param/light_pv%03d%s.txt", pvId, suffix);
+				p = FindAsset(fn);
+				if (!p.empty()) break;
+			}
 			if (p.empty()) return;
 			std::ifstream in(p);
 			if (!in) return;
@@ -384,11 +432,25 @@ namespace
 			std::printf("[PV3D] Loading PV %03d: %s (stage=%s, chara=%s)\n",
 				pvId, pvMeta.title.c_str(), pvMeta.stageName.c_str(), pvMeta.chara.c_str());
 
-			// 1. Load Stage & Stage HRC ObjSets
+			// 1. Load Stage, base stage (stgpv<id>), sub-scenes (s01/s02), & Stage HRC ObjSets
+			bool sawEncrypted = false;
 			const std::string stgLower = ToLower(pvMeta.stageName);
-			for (const std::string& stgFile : { "objset/" + stgLower + ".farc", "objset/" + stgLower + "hrc.farc" })
+			char baseStg[32];
+			std::snprintf(baseStg, sizeof(baseStg), "stgpv%03d", pvId);
+			std::vector<std::string> stgCandidates = {
+				"objset/" + stgLower + ".farc",
+				"objset/" + stgLower + "s01.farc",
+				"objset/" + stgLower + "s02.farc",
+				"objset/" + stgLower + "hrc.farc"
+			};
+			if (stgLower != baseStg)
 			{
-				const fs::path p = FindAsset(stgFile);
+				stgCandidates.insert(stgCandidates.begin(), std::string("objset/") + baseStg + ".farc");
+				stgCandidates.push_back(std::string("objset/") + baseStg + "hrc.farc");
+			}
+			for (const std::string& stgFile : stgCandidates)
+			{
+				const fs::path p = FindAsset(stgFile, &sawEncrypted);
 				if (!p.empty())
 				{
 					LoadedObjPair pair;
@@ -400,7 +462,7 @@ namespace
 			// 2. Load Stage Auth3D animations (EFFSTGPV<id>.farc)
 			char effName[64];
 			std::snprintf(effName, sizeof(effName), "auth_3d/EFFSTGPV%03d.farc", pvId);
-			if (const fs::path effPath = FindAsset(effName); !effPath.empty())
+			if (const fs::path effPath = FindAsset(effName, &sawEncrypted); !effPath.empty())
 			{
 				if (auto farc = IO::FArc::Open(WideToUtf8(effPath.wstring())))
 				{
@@ -419,7 +481,7 @@ namespace
 			// 3. Load PV Camera (CAMPV<id>.farc)
 			char camName[64];
 			std::snprintf(camName, sizeof(camName), "auth_3d/CAMPV%03d.farc", pvId);
-			if (const fs::path camPath = FindAsset(camName); !camPath.empty())
+			if (const fs::path camPath = FindAsset(camName, &sawEncrypted); !camPath.empty())
 			{
 				if (auto farc = IO::FArc::Open(WideToUtf8(camPath.wstring())))
 				{
@@ -435,6 +497,13 @@ namespace
 						}
 					}
 				}
+			}
+			if (stageSets.empty() && cameraAnim.cameras.empty() && sawEncrypted)
+			{
+				std::fprintf(stderr,
+					"[PV3D] ERROR: PV %03d assets exist in diva_main, but the files are still CPK-encrypted!\n"
+					"[PV3D]        Pass a decrypted ROM directory via: --rom <path> --pv %03d\n",
+					pvId, pvId);
 			}
 
 			// 4. Load Character Module (recommended module parts: body + hands + hair/head + face if present)
@@ -811,7 +880,7 @@ int main()
 		return (wargv && i < wargc && wargv[i]) ? WideToUtf8(wargv[i]) : std::string();
 	};
 
-	int startPv = 800;
+	int startPv = -1;
 	std::vector<std::string> cliRoms;
 	std::string screenshotPath;
 	double screenshotTime = 4.0;
@@ -835,6 +904,18 @@ int main()
 	app.freeCam = startFreeCam;
 	app.DiscoverRomRoots(cliRoms);
 	app.ScanAvailablePVs();
+	if (startPv < 0)
+	{
+		// Prefer PV 629 if decrypted assets are present, otherwise pick the first available decrypted PV (e.g. PV 800)
+		if (std::find(app.availablePvIds.begin(), app.availablePvIds.end(), 629) != app.availablePvIds.end())
+			startPv = 629;
+		else if (std::find(app.availablePvIds.begin(), app.availablePvIds.end(), 800) != app.availablePvIds.end())
+			startPv = 800;
+		else if (!app.availablePvIds.empty())
+			startPv = app.availablePvIds.front();
+		else
+			startPv = 629;
+	}
 
 	const HINSTANCE hInst = GetModuleHandleW(nullptr);
 	WNDCLASSEXW wc {};
