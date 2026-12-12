@@ -285,36 +285,76 @@ namespace Comfy::Diva3D
 			pAnkleR = posOr("kl_asi_r_wj_co", posOr("n_asi_r_wj_ex", vec3(-0.078f, 0.09f, -0.02f)));
 			pToeR   = posOr("kl_toe_r_wj",    posOr("n_toe_r_wj_ex", vec3(-0.078f, 0.02f, 0.09f)));
 
-			// Build spring-pendulum chains for Miku's twintails & skirt!
+			// Auto-discover ALL OSAGE spring-pendulum chains (*_000_wj .. *_015_wj) across loaded module objsets!
 			springs.clear();
-			auto tryAddChain = [&](const std::string& parent, const std::string& prefix, int maxN, f32 stiff, f32 damp, f32 grav)
+			std::vector<std::string> chainPrefixes;
+			for (const auto& [bname, _] : restWorldPos)
 			{
+				if (bname.size() > 7 && bname.compare(bname.size() - 7, 7, "_000_wj") == 0)
+					chainPrefixes.push_back(bname.substr(0, bname.size() - 7));
+			}
+			std::sort(chainPrefixes.begin(), chainPrefixes.end());
+
+			for (const std::string& prefix : chainPrefixes)
+			{
+				// Only simulate genuine cloth/hair/ribbon/accessory OSAGE chains (never rigid body/hand/leg bones)
+				const bool isHair = (prefix.find("hair") != std::string::npos || prefix.find("kami") != std::string::npos ||
+				    prefix.find("twin") != std::string::npos || prefix.find("atama") != std::string::npos ||
+				    prefix.find("mimi") != std::string::npos || prefix.find("hat") != std::string::npos ||
+				    prefix.find("poni") != std::string::npos || prefix.find("side") != std::string::npos);
+				const bool isSkirt = (prefix.find("skirt") != std::string::npos || prefix.find("kosi") != std::string::npos ||
+				    prefix.find("suso") != std::string::npos || prefix.find("coat") != std::string::npos ||
+				    prefix.find("frill") != std::string::npos || prefix.find("cloth") != std::string::npos ||
+				    prefix.find("ribbon") != std::string::npos || prefix.find("tail") != std::string::npos ||
+				    prefix.find("tie") != std::string::npos || prefix.find("neck") != std::string::npos ||
+				    prefix.find("muff") != std::string::npos || prefix.find("cape") != std::string::npos ||
+				    prefix.find("belt") != std::string::npos || prefix.find("himo") != std::string::npos);
+				if (!isHair && !isSkirt) continue;
+
+				std::vector<std::string> nodes;
+				for (int i = 0; i < 16; ++i)
+				{
+					char buf[96];
+					std::snprintf(buf, sizeof(buf), "%s_%03d_wj", prefix.c_str(), i);
+					if (restWorldPos.find(buf) == restWorldPos.end()) break;
+					nodes.push_back(buf);
+				}
+				if (nodes.size() < 2) continue;
+
+				std::string parent = "kl_mune_b_wj";
+				f32 stiff = 34.0f, damp = 7.5f, grav = 6.0f;
+				if (isHair)
+				{
+					parent = "j_kao_wj";
+					const bool isFront = (prefix.find("front") != std::string::npos || nodes.size() <= 3);
+					stiff = isFront ? 55.0f : 26.0f;
+					damp = isFront ? 10.0f : 6.5f;
+					grav = isFront ? 4.0f : 7.5f;
+				}
+				else
+				{
+					const f32 rootY = restWorldPos[nodes[0]].y;
+					parent = (rootY > pHips.y + 0.12f) ? "kl_mune_b_wj" : "kl_kosi_etc_wj";
+					stiff = 42.0f;
+					damp = 9.0f;
+					grav = 6.5f;
+				}
+
 				SpringChain sc;
 				sc.parentBone = parent;
 				sc.stiffness = stiff;
 				sc.damping = damp;
 				sc.gravity = grav;
 				vec3 prevP = posOr(parent.c_str(), pHead);
-				for (int i = 0; i < maxN; ++i)
+				for (const auto& nb : nodes)
 				{
-					char buf[64];
-					std::snprintf(buf, sizeof(buf), "%s_%03d_wj", prefix.c_str(), i);
-					auto it = restWorldPos.find(buf);
-					if (it == restWorldPos.end()) break;
-					sc.boneNames.push_back(buf);
-					sc.restLocalOffsets.push_back(it->second - prevP);
-					prevP = it->second;
+					sc.boneNames.push_back(nb);
+					sc.restLocalOffsets.push_back(restWorldPos[nb] - prevP);
+					prevP = restWorldPos[nb];
 				}
-				if (!sc.boneNames.empty())
-					springs.push_back(std::move(sc));
-			};
-			tryAddChain("j_kao_wj", "j_hair_twin_l", 8, 22.0f, 5.5f, 7.5f);
-			tryAddChain("j_kao_wj", "j_hair_twin_r", 8, 22.0f, 5.5f, 7.5f);
-			tryAddChain("j_kao_wj", "j_fronthair_a", 4, 38.0f, 8.0f, 5.0f);
-			tryAddChain("j_kao_wj", "j_fronthair_b", 4, 38.0f, 8.0f, 5.0f);
-			tryAddChain("j_kao_wj", "j_fronthair_c", 4, 38.0f, 8.0f, 5.0f);
-			for (const char* sk : { "j_cloth_skirt_f", "j_cloth_skirt_b", "j_cloth_skirt_l_02", "j_cloth_skirt_l_04", "j_cloth_skirt_l_06", "j_cloth_skirt_r_02", "j_cloth_skirt_r_04", "j_cloth_skirt_r_06" })
-				tryAddChain("kl_kosi_etc_wj", sk, 4, 32.0f, 7.0f, 6.0f);
+				springs.push_back(std::move(sc));
+			}
+			lastEvalFrame = -1e9f;
 		}
 
 		static mat4 EulerXYZ(vec3 r)
@@ -504,21 +544,6 @@ namespace Comfy::Diva3D
 			boneDelta["n_ste_r_wj_ex"] = wristDeltaR;
 			boneDelta["kl_te_r_wj"] = wristDeltaR;
 
-			// Fingers & sleeve/wrist helper bones follow their side's arm/wrist delta cleanly
-			for (const auto& [bname, bpos] : restWorldPos)
-			{
-				if (bname.rfind("nl_", 0) == 0)
-				{
-					if (bname.find("_l_") != std::string::npos) boneDelta[bname] = wristDeltaL;
-					else if (bname.find("_r_") != std::string::npos) boneDelta[bname] = wristDeltaR;
-				}
-				else if (bname.find("sleeve") != std::string::npos)
-				{
-					if (bname.find("_l_") != std::string::npos) boneDelta[bname] = armLB;
-					else if (bname.find("_r_") != std::string::npos) boneDelta[bname] = armRB;
-				}
-			}
-
 			// 6. Left & Right Legs (2-bone IK to e_sune_l_cp / e_sune_r_cp!)
 			const vec3 worldHipL = vec3(pelvisDelta * vec4(pHipL, 1.0f));
 			const vec3 worldHipR = vec3(pelvisDelta * vec4(pHipR, 1.0f));
@@ -563,37 +588,117 @@ namespace Comfy::Diva3D
 			boneDelta["n_toe_r_wj_ex"] = ankleDeltaR;
 			boneDelta["n_nude_asi_r_wj_ex"] = ankleDeltaR;
 
-			// 7. Spring-pendulum OSAGE physics for Miku's twintails & skirt!
-			const f32 simDt = std::clamp(dt, 0.001f, 0.033f);
+			// Barefoot toes, fingers, and sleeve/wrist helper bones follow their anatomical parent cleanly
+			for (const auto& [bname, bpos] : restWorldPos)
+			{
+				if (boneDelta.find(bname) != boneDelta.end()) continue;
+				// Any lower-foot / barefoot toe bone near floor (y < 0.28) follows its side's ankle!
+				if (bpos.y < 0.28f)
+				{
+					const bool isLeft = (bname.find("_l_") != std::string::npos) ? true
+						: (bname.find("_r_") != std::string::npos) ? false : (bpos.x >= 0.0f);
+					boneDelta[bname] = isLeft ? ankleDeltaL : ankleDeltaR;
+					continue;
+				}
+				if (bname.rfind("nl_", 0) == 0)
+				{
+					if (bname.find("_l_") != std::string::npos) boneDelta[bname] = wristDeltaL;
+					else if (bname.find("_r_") != std::string::npos) boneDelta[bname] = wristDeltaR;
+				}
+				else if (bname.find("sleeve") != std::string::npos || bname.find("sode") != std::string::npos)
+				{
+					if (bname.find("_l_") != std::string::npos) boneDelta[bname] = armLB;
+					else if (bname.find("_r_") != std::string::npos) boneDelta[bname] = armRB;
+				}
+			}
+
+			// 7. Stabilized OSAGE hair/cloth physics with body sphere collisions & seek-jump reset!
+			const bool jumped = std::abs(f - lastEvalFrame) > 4.0f;
+			lastEvalFrame = f;
+			const f32 simDt = std::clamp(dt, 0.002f, 0.025f);
+
+			// Body collision spheres (head, upper chest, waist, pelvis, upper thighs)
+			struct ColiSphere { vec3 c; f32 r; };
+			const ColiSphere bodyColi[] = {
+				{ worldHead + vec3(headRot * vec4(0.0f, 0.06f, 0.01f, 0.0f)), 0.115f },
+				{ worldChest + vec3(chestRot * vec4(0.0f, 0.02f, 0.01f, 0.0f)), 0.135f },
+				{ glm::mix(worldHips, worldChest, 0.5f), 0.120f },
+				{ worldHips, 0.135f },
+				{ glm::mix(worldHipL, worldKneeL, 0.35f), 0.085f },
+				{ glm::mix(worldHipR, worldKneeR, 0.35f), 0.085f },
+			};
+
+			auto restPosOf = [&](const std::string& bn) -> vec3 {
+				auto it = restWorldPos.find(bn);
+				return it != restWorldPos.end() ? it->second : pHead;
+			};
+
 			for (auto& sc : springs)
 			{
 				const mat4 parentD = GetBoneDelta(sc.parentBone);
 				const mat3 parentR = mat3(parentD);
-				if (!sc.initialized || sc.tipPos.size() != sc.boneNames.size())
+				if (jumped || !sc.initialized || sc.tipPos.size() != sc.boneNames.size())
 				{
 					sc.tipPos.resize(sc.boneNames.size());
 					sc.tipVel.assign(sc.boneNames.size(), vec3(0.0f));
 					for (size_t i = 0; i < sc.boneNames.size(); ++i)
-						sc.tipPos[i] = vec3(parentD * vec4(restWorldPos[sc.boneNames[i]], 1.0f));
+						sc.tipPos[i] = vec3(parentD * vec4(restPosOf(sc.boneNames[i]), 1.0f));
 					sc.initialized = true;
 				}
-				vec3 prevAnim = vec3(parentD * vec4(restWorldPos[sc.parentBone], 1.0f));
+				vec3 prevAnim = vec3(parentD * vec4(restPosOf(sc.parentBone), 1.0f));
 				for (size_t i = 0; i < sc.boneNames.size(); ++i)
 				{
-					const vec3 restP = restWorldPos[sc.boneNames[i]];
-					const vec3 targetP = prevAnim + parentR * sc.restLocalOffsets[i];
-					const f32 segLen = std::max(0.01f, glm::length(sc.restLocalOffsets[i]));
+					const vec3 restP = restPosOf(sc.boneNames[i]);
+					const vec3 expectedDir = parentR * sc.restLocalOffsets[i];
+					const vec3 targetP = prevAnim + expectedDir;
+					const f32 segLen = std::max(0.008f, glm::length(sc.restLocalOffsets[i]));
 
-					vec3 force = (targetP - sc.tipPos[i]) * sc.stiffness + vec3(0.0f, -sc.gravity, 0.0f) * 0.25f;
+					// Root node (i == 0) stays anchored cleanly to parent transform; lower segments simulate smoothly
+					if (i == 0)
+					{
+						sc.tipPos[i] = targetP;
+						sc.tipVel[i] = vec3(0.0f);
+						boneDelta[sc.boneNames[i]] = parentD;
+						prevAnim = sc.tipPos[i];
+						continue;
+					}
+
+					vec3 force = (targetP - sc.tipPos[i]) * sc.stiffness + vec3(0.0f, -sc.gravity, 0.0f) * 0.18f;
 					sc.tipVel[i] = (sc.tipVel[i] + force * simDt) * std::exp(-sc.damping * simDt);
+					const f32 vLen = glm::length(sc.tipVel[i]);
+					if (vLen > 4.0f) sc.tipVel[i] *= (4.0f / vLen);
 					sc.tipPos[i] += sc.tipVel[i] * simDt;
 
-					// Enforce segment length constraint
+					// Soft angle-cone pull toward expectedDir so hair/skirt never flips inside-out
 					vec3 d = sc.tipPos[i] - prevAnim;
-					const f32 dl = glm::length(d);
+					f32 dl = glm::length(d);
+					if (dl > 1e-4f)
+					{
+						vec3 dirN = d / dl;
+						const vec3 expN = glm::normalize(expectedDir);
+						if (glm::dot(dirN, expN) < 0.25f)
+							dirN = glm::normalize(glm::mix(dirN, expN, 0.55f));
+						sc.tipPos[i] = prevAnim + dirN * segLen;
+					}
+					else
+					{
+						sc.tipPos[i] = targetP;
+					}
+
+					// Push outside body collision spheres (skip head sphere for bangs/front hair)
+					const bool skipHead = (sc.parentBone == "j_kao_wj" && i <= 1);
+					for (size_t ci = skipHead ? 1 : 0; ci < 6; ++ci)
+					{
+						const vec3 diff = sc.tipPos[i] - bodyColi[ci].c;
+						const f32 dist = glm::length(diff);
+						if (dist > 1e-4f && dist < bodyColi[ci].r)
+							sc.tipPos[i] = bodyColi[ci].c + (diff / dist) * bodyColi[ci].r;
+					}
+					// Re-enforce exact segment length after collision push
+					d = sc.tipPos[i] - prevAnim;
+					dl = glm::length(d);
 					if (dl > 1e-4f) sc.tipPos[i] = prevAnim + (d / dl) * segLen;
 
-					const vec3 expectedDir = parentR * sc.restLocalOffsets[i];
 					const mat4 segRot = RotationFromTo(expectedDir, sc.tipPos[i] - prevAnim);
 					boneDelta[sc.boneNames[i]] = glm::translate(mat4(1.0f), sc.tipPos[i]) * segRot * mat4(parentR) * glm::translate(mat4(1.0f), -restP);
 					prevAnim = sc.tipPos[i];
@@ -605,13 +710,39 @@ namespace Comfy::Diva3D
 		{
 			auto it = boneDelta.find(name);
 			if (it != boneDelta.end()) return it->second;
-			// Fallback to closest body parent by prefix
-			if (name.find("hair") != std::string::npos || name.find("kao") != std::string::npos || name.find("eye") != std::string::npos)
+			// Fallback to closest anatomical parent by Japanese/English bone naming conventions
+			if (name.find("hair") != std::string::npos || name.find("kami") != std::string::npos ||
+			    name.find("kao") != std::string::npos || name.find("eye") != std::string::npos ||
+			    name.find("mabu") != std::string::npos || name.find("kuti") != std::string::npos ||
+			    name.find("mayu") != std::string::npos || name.find("atama") != std::string::npos ||
+			    name.find("mimi") != std::string::npos || name.find("tooth") != std::string::npos ||
+			    name.find("shita") != std::string::npos || name.find("hoho") != std::string::npos ||
+			    name.find("face") != std::string::npos || name.find("head") != std::string::npos ||
+			    name.find("twin") != std::string::npos || name.find("hat") != std::string::npos)
 			{
 				auto h = boneDelta.find("j_kao_wj");
 				if (h != boneDelta.end()) return h->second;
 			}
-			if (name.find("skirt") != std::string::npos || name.find("kosi") != std::string::npos)
+			if (name.find("sode") != std::string::npos || name.find("sleeve") != std::string::npos || name.find("ude") != std::string::npos)
+			{
+				const char* side = (name.find("_l_") != std::string::npos || name.find("_l") == name.size() - 2) ? "j_ude_l_wj" : "j_ude_r_wj";
+				auto a = boneDelta.find(side);
+				if (a != boneDelta.end()) return a->second;
+			}
+			if (name.find("_te_") != std::string::npos || name.find("hand") != std::string::npos || name.rfind("nl_", 0) == 0)
+			{
+				const char* side = (name.find("_l_") != std::string::npos) ? "kl_te_l_wj" : "kl_te_r_wj";
+				auto a = boneDelta.find(side);
+				if (a != boneDelta.end()) return a->second;
+			}
+			if (name.find("asi") != std::string::npos || name.find("toe") != std::string::npos || name.find("foot") != std::string::npos)
+			{
+				const char* side = (name.find("_l_") != std::string::npos) ? "kl_asi_l_wj_co" : "kl_asi_r_wj_co";
+				auto a = boneDelta.find(side);
+				if (a != boneDelta.end()) return a->second;
+			}
+			if (name.find("skirt") != std::string::npos || name.find("kosi") != std::string::npos ||
+			    name.find("suso") != std::string::npos || name.find("frill") != std::string::npos)
 			{
 				auto k = boneDelta.find("kl_kosi_etc_wj");
 				if (k != boneDelta.end()) return k->second;
@@ -645,6 +776,7 @@ namespace Comfy::Diva3D
 		std::unordered_map<std::string, mat4> restInvBind;
 		std::unordered_map<std::string, mat4> boneDelta;
 		std::vector<SpringChain> springs;
+		f32 lastEvalFrame = -1e9f;
 
 		vec3 pHips {}, pChest {}, pNeck {}, pHead {};
 		vec3 pShldrL {}, pElbowL {}, pWristL {};

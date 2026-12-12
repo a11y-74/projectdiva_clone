@@ -7,14 +7,22 @@
 #include "Diva3DRenderer.h"
 #include "DivaA3DC.h"
 #include "DivaMotion.h"
+#include "Dsc.h"
+#include "DesktopGlRender2DBackend.h"
+#include "PortableRenderer2D.h"
 #include "WinMediaPlayer.h"
 #include "ButtonAudio.h"
 #include "PortablePath.h"
 #include "IO/Archive/FArc.h"
+#include "IO/File.h"
 #include "IO/Stream/MemoryStream.h"
 #include "IO/Stream/Manipulator/StreamReader.h"
 #include "Graphics/Auth3D/ObjSet.h"
+#include "Graphics/Auth2D/Aet/AetSet.h"
+#include "Graphics/Auth2D/SprSet.h"
 #include "Graphics/TexSet.h"
+#include "Render/Core/Renderer2D/Renderer2D.h"
+#include "Render/Core/Renderer2D/AetRenderer.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -30,6 +38,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -169,15 +178,39 @@ namespace
 		return true;
 	}
 
+	struct PvFieldDef
+	{
+		std::string stage;
+		std::string aetFront;
+		std::string aetBack;
+		std::string light;
+		std::vector<std::string> auth3dList;
+		std::vector<i32> auth3dFrameList;
+	};
+
+	struct PvFieldEvent
+	{
+		double dscSec = 0.0;
+		int fieldId = 1;
+	};
+
+	struct PvDispEvent
+	{
+		double dscSec = 0.0;
+		bool visible = true;
+	};
+
 	struct PvMetadata
 	{
-		int pvId = 800;
+		int pvId = 629;
 		std::string title;
 		std::string stageName;
 		std::string songFile;
 		std::string motionName;
 		std::string chara = "MIK";
 		int pvCostume = 1;
+		std::unordered_map<int, PvFieldDef> fields;
+		std::unordered_map<int, std::string> lyrics;
 	};
 
 	struct Pv3DApp
@@ -191,21 +224,36 @@ namespace
 
 		std::vector<fs::path> romRoots;
 		std::vector<int> availablePvIds;
-		int currentPvId = 800;
+		int currentPvId = 629;
 		PvMetadata pvMeta {};
 
 		Diva3DRenderer renderer;
 		SceneLighting lighting {};
 
+		// 2D AET/SPR overlay renderer (PV title cards, infographics, HUD effects)
+		std::shared_ptr<PortableDsc::DesktopGlRender2DBackend> glBackend2D;
+		std::unique_ptr<Render::Renderer2D> renderer2D;
+		std::unique_ptr<Render::AetRenderer> aetRenderer;
+		std::unique_ptr<Graphics::Aet::AetSet> pvAetSet;
+		std::unique_ptr<Graphics::SprSet> pvSprSet;
+
 		// Stage + Stage HRC + Character module parts
 		std::vector<LoadedObjPair> stageSets;
 		std::vector<LoadedObjPair> charaSets;
 		std::vector<A3DCFile> stageAnims;
+		std::unordered_map<std::string, size_t> stageAnimByName;
 		A3DCFile cameraAnim;
 		MotDatabase motDb;
 		MotClip charaMotion;
 		bool hasCharaMotion = false;
 		DivaHumanoidRig charaRig;
+
+		// DSC PV Timeline (CHANGE_FIELD, MUSIC_PLAY, DATA_CAMERA, SET_MOTION, MIKU_DISP)
+		double dscMusicStartSec = 0.0;
+		double dscCameraStartSec = 0.0;
+		double dscMotionStartSec = 0.0;
+		std::vector<PvFieldEvent> dscFieldEvents;
+		std::vector<PvDispEvent> dscMikuDispEvents;
 
 		// Synchronized OGG song audio
 		PortableDsc::ButtonAudio dummyBtnAudio;
@@ -296,8 +344,9 @@ namespace
 			for (const auto& r : cliRoms)
 				addGameLayout(Utf8ToWide(r));
 
-			// Auto-mount diva_main (supports decrypted dumps automatically; encrypted files are skipped safely)
+			// Auto-mount unpacked ROM folder ("Новая папка") and diva_main if present
 			const fs::path mmRoot = L"e:\\SteamLibrary\\steamapps\\common\\Hatsune Miku Project DIVA Mega Mix Plus";
+			addGameLayout(mmRoot / L"Новая папка");
 			addGameLayout(mmRoot / L"diva_main");
 
 			// Default Mega Mix+ mods with unencrypted 3D stages, cameras, motions, and modules
@@ -356,7 +405,50 @@ namespace
 					else if (key == "motion.01" && pvMeta.motionName.empty()) pvMeta.motionName = val;
 					else if (key == "performer.0.chara") pvMeta.chara = val;
 					else if (key == "performer.0.pv_costume") pvMeta.pvCostume = std::atoi(val.c_str());
-					else if (key == "field.01.stage" && pvMeta.stageName.empty()) pvMeta.stageName = val;
+					else if (key.rfind("lyric.", 0) == 0)
+					{
+						const int lid = std::atoi(key.c_str() + 6);
+						if (lid > 0 && pvMeta.lyrics[lid].empty()) pvMeta.lyrics[lid] = val;
+					}
+					else if (key.rfind("field.", 0) == 0 && key != "field.length")
+					{
+						const auto dot = key.find('.', 6);
+						if (dot != std::string::npos)
+						{
+							const int fid = std::atoi(key.substr(6, dot - 6).c_str());
+							const std::string sub = key.substr(dot + 1);
+							if (fid > 0)
+							{
+								auto& fld = pvMeta.fields[fid];
+								if (sub == "stage")
+								{
+									fld.stage = val;
+									if (fid == 1 && pvMeta.stageName.empty()) pvMeta.stageName = val;
+								}
+								else if (sub == "aet_front") fld.aetFront = val;
+								else if (sub == "aet_back") fld.aetBack = val;
+								else if (sub == "light") fld.light = val;
+								else if (sub.rfind("auth_3d_list.", 0) == 0 && sub != "auth_3d_list.length")
+								{
+									const size_t idx = static_cast<size_t>(std::atoi(sub.c_str() + 13));
+									if (idx < 64)
+									{
+										if (fld.auth3dList.size() <= idx) fld.auth3dList.resize(idx + 1);
+										fld.auth3dList[idx] = val;
+									}
+								}
+								else if (sub.rfind("auth_3d_frame_list.", 0) == 0 && sub != "auth_3d_frame_list.length")
+								{
+									const size_t idx = static_cast<size_t>(std::atoi(sub.c_str() + 19));
+									if (idx < 64)
+									{
+										if (fld.auth3dFrameList.size() <= idx) fld.auth3dFrameList.resize(idx + 1, -1);
+										fld.auth3dFrameList[idx] = std::atoi(val.c_str());
+									}
+								}
+							}
+						}
+					}
 				}
 			};
 			for (const auto& root : romRoots)
@@ -375,6 +467,124 @@ namespace
 			}
 		}
 
+		std::vector<std::string> ResolveRecommendedModuleObjSets(const std::string& charaCode, int pvCostume)
+		{
+			std::vector<std::string> out;
+			const std::string ch = ToLower(charaCode.empty() ? "MIK" : charaCode);
+			// Always include base face/head (<chara>itm000.farc) when present!
+			if (!FindAsset("objset/" + ch + "itm000.farc").empty())
+				out.push_back("objset/" + ch + "itm000.farc");
+
+			// Look up costume items from chritm_prop.farc (<chara>itm_tbl.txt)
+			// Prefer rom_switch/rom/chritm_prop.farc (most complete) -> rom_ps4_patch/rom/chritm_prop.farc
+			std::vector<fs::path> propCandidates;
+			std::error_code ec;
+			for (const auto& root : romRoots)
+			{
+				const fs::path p = root / L"chritm_prop.farc";
+				if (fs::is_regular_file(p, ec) && IsPlainFArcFile(p))
+					propCandidates.push_back(p);
+			}
+			// Prefer switch table (later in romRoots) first because it has all MM+/FT costumes
+			std::reverse(propCandidates.begin(), propCandidates.end());
+
+			const int targetCosId = (pvCostume > 0) ? (pvCostume - 1) : 0;
+			const std::string tblName = ch + "itm_tbl.txt";
+			for (const auto& propPath : propCandidates)
+			{
+				auto farc = IO::FArc::Open(WideToUtf8(propPath.wstring()));
+				if (!farc) continue;
+				const auto* ent = farc->FindFile(tblName);
+				if (!ent) continue;
+				auto raw = ent->ReadArray();
+				std::string txt(reinterpret_cast<const char*>(raw.get()), ent->OriginalSize);
+
+				// Parse cos.N.id, cos.N.item.K, item.M.no, item.M.objset.J
+				std::unordered_map<int, std::vector<int>> cosItems;
+				std::unordered_map<std::string, int> cosIdxToId;
+				std::unordered_map<std::string, std::vector<int>> cosIdxItems;
+				std::unordered_map<std::string, int> itemIdxToNo;
+				std::unordered_map<std::string, std::vector<std::string>> itemIdxObjsets;
+
+				size_t pos = 0;
+				while (pos < txt.size())
+				{
+					size_t nl = txt.find('\n', pos);
+					if (nl == std::string::npos) nl = txt.size();
+					std::string line = txt.substr(pos, nl - pos);
+					if (!line.empty() && line.back() == '\r') line.pop_back();
+					pos = nl + 1;
+
+					const auto eq = line.find('=');
+					if (eq == std::string::npos) continue;
+					const std::string k = line.substr(0, eq);
+					const std::string v = line.substr(eq + 1);
+
+					if (k.rfind("cos.", 0) == 0)
+					{
+						const auto d1 = k.find('.', 4);
+						if (d1 == std::string::npos) continue;
+						const std::string cIdx = k.substr(4, d1 - 4);
+						const std::string rest = k.substr(d1 + 1);
+						if (rest == "id") cosIdxToId[cIdx] = std::atoi(v.c_str());
+						else if (rest.rfind("item.", 0) == 0 && rest != "item.length")
+							cosIdxItems[cIdx].push_back(std::atoi(v.c_str()));
+					}
+					else if (k.rfind("item.", 0) == 0)
+					{
+						const auto d1 = k.find('.', 5);
+						if (d1 == std::string::npos) continue;
+						const std::string iIdx = k.substr(5, d1 - 5);
+						const std::string rest = k.substr(d1 + 1);
+						if (rest == "no") itemIdxToNo[iIdx] = std::atoi(v.c_str());
+						else if (rest.rfind("objset.", 0) == 0 && rest != "objset.length")
+							itemIdxObjsets[iIdx].push_back(ToLower(v));
+					}
+				}
+				for (const auto& [cIdx, cid] : cosIdxToId)
+					cosItems[cid] = cosIdxItems[cIdx];
+
+				std::unordered_map<int, std::vector<std::string>> itemNoObjsets;
+				for (const auto& [iIdx, ino] : itemIdxToNo)
+					itemNoObjsets[ino] = itemIdxObjsets[iIdx];
+
+				auto itCos = cosItems.find(targetCosId);
+				if (itCos == cosItems.end() && targetCosId != 0) itCos = cosItems.find(0);
+				if (itCos != cosItems.end() && !itCos->second.empty())
+				{
+					for (int ino : itCos->second)
+					{
+						auto itO = itemNoObjsets.find(ino);
+						if (itO == itemNoObjsets.end()) continue;
+						for (const auto& os : itO->second)
+						{
+							const std::string rel = "objset/" + os + ".farc";
+							if (std::find(out.begin(), out.end(), rel) == out.end())
+								out.push_back(rel);
+						}
+					}
+					if (out.size() > 1)
+					{
+						std::printf("[PV3D] Resolved costume #%d (pv_costume=%d) -> %zu objsets from %s\n",
+							itCos->first, pvCostume, out.size(), WideToUtf8(propPath.wstring()).c_str());
+						return out;
+					}
+				}
+			}
+
+			// Fallback: default Miku (body+hair+hands) or XHD Miku from X Song Pack
+			if (!FindAsset("objset/mikitm001.farc").empty())
+			{
+				for (const char* def : { "objset/mikitm001.farc", "objset/mikitm500.farc", "objset/mikitm301.farc" })
+					if (std::find(out.begin(), out.end(), def) == out.end()) out.push_back(def);
+			}
+			else
+			{
+				out = { "objset/mikitm3182.farc", "objset/mikitm3482.farc", "objset/mikitm3682.farc" };
+			}
+			return out;
+		}
+
 		void LoadLightingParam(int pvId)
 		{
 			lighting = {};
@@ -390,18 +600,43 @@ namespace
 			std::ifstream in(p);
 			if (!in) return;
 			std::string line;
+			int curId = -1;
 			while (std::getline(in, line))
 			{
-				if (line.find("id 0") != std::string::npos) continue;
+				if (!line.empty() && line.back() == '\r') line.pop_back();
 				f32 a = 0, b = 0, c = 0, d = 0;
-				if (line.find("chara.diffuse") != std::string::npos && std::sscanf(line.c_str(), "%*s %f %f %f %f", &a, &b, &c, &d) >= 3)
-					lighting.charaDiffuse = glm::clamp(vec3(a, b, c) * 1.15f, vec3(0.45f), vec3(1.5f));
-				else if (line.find("chara.ambient") != std::string::npos && std::sscanf(line.c_str(), "%*s %f %f %f %f", &a, &b, &c, &d) >= 3)
-					lighting.charaAmbient = glm::clamp(vec3(a, b, c) * 1.15f, vec3(0.25f), vec3(0.9f));
-				else if (line.find("stage.diffuse") != std::string::npos && std::sscanf(line.c_str(), "%*s %f %f %f %f", &a, &b, &c, &d) >= 3)
-					lighting.stageDiffuse = glm::clamp(vec3(a, b, c) * 1.15f, vec3(0.45f), vec3(1.5f));
-				else if (line.find("stage.ambient") != std::string::npos && std::sscanf(line.c_str(), "%*s %f %f %f %f", &a, &b, &c, &d) >= 3)
-					lighting.stageAmbient = glm::clamp(vec3(a, b, c) * 1.15f, vec3(0.25f), vec3(0.9f));
+				int idVal = -1;
+				if (std::sscanf(line.c_str(), "id_start %d", &idVal) == 1) { curId = idVal; continue; }
+				if (line.rfind("id_end", 0) == 0) { curId = -1; continue; }
+				if (curId == 0)
+				{
+					if (line.rfind("diffuse ", 0) == 0 && std::sscanf(line.c_str(), "diffuse %f %f %f", &a, &b, &c) == 3)
+						lighting.charaDiffuse = glm::clamp(vec3(a, b, c) * 1.05f, vec3(0.55f), vec3(1.35f));
+					else if (line.rfind("ambient ", 0) == 0 && std::sscanf(line.c_str(), "ambient %f %f %f", &a, &b, &c) == 3 && glm::length(vec3(a, b, c)) > 0.05f)
+						lighting.charaAmbient = glm::clamp(vec3(a, b, c), vec3(0.35f), vec3(0.85f));
+					else if (line.rfind("position ", 0) == 0 && std::sscanf(line.c_str(), "position %f %f %f", &a, &b, &c) == 3 && glm::length(vec3(a, b, c)) > 0.05f)
+						lighting.charaLightDir = glm::normalize(vec3(a, b, c));
+				}
+				else if (curId == 1)
+				{
+					if (line.rfind("diffuse ", 0) == 0 && std::sscanf(line.c_str(), "diffuse %f %f %f", &a, &b, &c) == 3)
+						lighting.stageDiffuse = glm::clamp(vec3(a, b, c), vec3(0.5f), vec3(1.35f));
+					else if (line.rfind("ambient ", 0) == 0 && std::sscanf(line.c_str(), "ambient %f %f %f", &a, &b, &c) == 3 && glm::length(vec3(a, b, c)) > 0.05f)
+						lighting.stageAmbient = glm::clamp(vec3(a, b, c) * 0.7f, vec3(0.35f), vec3(0.85f));
+					else if (line.rfind("position ", 0) == 0 && std::sscanf(line.c_str(), "position %f %f %f", &a, &b, &c) == 3 && glm::length(vec3(a, b, c)) > 0.05f)
+						lighting.stageLightDir = glm::normalize(vec3(a, b, c));
+				}
+				else
+				{
+					if (line.find("chara.diffuse") != std::string::npos && std::sscanf(line.c_str(), "%*s %f %f %f %f", &a, &b, &c, &d) >= 3)
+						lighting.charaDiffuse = glm::clamp(vec3(a, b, c) * 1.15f, vec3(0.45f), vec3(1.5f));
+					else if (line.find("chara.ambient") != std::string::npos && std::sscanf(line.c_str(), "%*s %f %f %f %f", &a, &b, &c, &d) >= 3)
+						lighting.charaAmbient = glm::clamp(vec3(a, b, c) * 1.15f, vec3(0.25f), vec3(0.9f));
+					else if (line.find("stage.diffuse") != std::string::npos && std::sscanf(line.c_str(), "%*s %f %f %f %f", &a, &b, &c, &d) >= 3)
+						lighting.stageDiffuse = glm::clamp(vec3(a, b, c) * 1.15f, vec3(0.45f), vec3(1.5f));
+					else if (line.find("stage.ambient") != std::string::npos && std::sscanf(line.c_str(), "%*s %f %f %f %f", &a, &b, &c, &d) >= 3)
+						lighting.stageAmbient = glm::clamp(vec3(a, b, c) * 1.15f, vec3(0.25f), vec3(0.9f));
+				}
 			}
 		}
 
@@ -415,10 +650,23 @@ namespace
 			stageSets.clear();
 			charaSets.clear();
 			stageAnims.clear();
+			stageAnimByName.clear();
 			cameraAnim = {};
 			charaMotion = {};
 			hasCharaMotion = false;
 			charaRig = {};
+			if (pvSprSet && glBackend2D)
+			{
+				for (const auto& t : pvSprSet->TexSet.Textures)
+					if (t) glBackend2D->FreeTexture(t.get());
+			}
+			pvAetSet.reset();
+			pvSprSet.reset();
+			dscMusicStartSec = 0.0;
+			dscCameraStartSec = 0.0;
+			dscMotionStartSec = 0.0;
+			dscFieldEvents.clear();
+			dscMikuDispEvents.clear();
 		}
 
 		bool LoadPV(int pvId)
@@ -468,33 +716,55 @@ namespace
 				{
 					for (const auto& e : farc->GetEntries())
 					{
-						if (ToLower(e.Name).find(".a3da") == std::string::npos) continue;
+						const std::string el = ToLower(e.Name);
+						if (el.find(".a3da") == std::string::npos) continue;
 						auto raw = e.ReadArray();
 						A3DCFile af;
 						if (af.Parse(raw.get(), e.OriginalSize) && !af.objects.empty())
+						{
+							if (af.fileName.empty()) af.fileName = e.Name;
+							std::string stem = ToLower(e.Name);
+							if (auto dot = stem.rfind('.'); dot != std::string::npos) stem.resize(dot);
+							stageAnimByName[stem] = stageAnims.size();
 							stageAnims.push_back(std::move(af));
+						}
 					}
 					std::printf("[PV3D] Loaded %zu stage A3D animations from %s\n", stageAnims.size(), effName);
 				}
 			}
 
-			// 3. Load PV Camera (CAMPV<id>.farc)
+			// 3. Load PV Camera (CAMPV<id>.farc) — prefer *_BASE.a3da, else longest camera track!
 			char camName[64];
 			std::snprintf(camName, sizeof(camName), "auth_3d/CAMPV%03d.farc", pvId);
 			if (const fs::path camPath = FindAsset(camName, &sawEncrypted); !camPath.empty())
 			{
 				if (auto farc = IO::FArc::Open(WideToUtf8(camPath.wstring())))
 				{
+					A3DCFile bestCam;
+					std::string bestName;
+					bool bestIsBase = false;
 					for (const auto& e : farc->GetEntries())
 					{
-						if (ToLower(e.Name).find(".a3da") == std::string::npos) continue;
+						const std::string el = ToLower(e.Name);
+						if (el.find(".a3da") == std::string::npos) continue;
 						auto raw = e.ReadArray();
-						if (cameraAnim.Parse(raw.get(), e.OriginalSize) && !cameraAnim.cameras.empty())
+						A3DCFile cand;
+						if (cand.Parse(raw.get(), e.OriginalSize) && !cand.cameras.empty())
 						{
-							std::printf("[PV3D] Loaded PV camera %s (%.1f frames @ %.0f fps)\n",
-								e.Name.c_str(), cameraAnim.durationFrames, cameraAnim.fps);
-							break;
+							const bool isBase = (el.find("_base.") != std::string::npos);
+							if (bestCam.cameras.empty() || (isBase && !bestIsBase) || (isBase == bestIsBase && cand.durationFrames > bestCam.durationFrames))
+							{
+								bestCam = std::move(cand);
+								bestName = e.Name;
+								bestIsBase = isBase;
+							}
 						}
+					}
+					if (!bestCam.cameras.empty())
+					{
+						cameraAnim = std::move(bestCam);
+						std::printf("[PV3D] Loaded PV camera %s (%.1f frames @ %.0f fps)\n",
+							bestName.c_str(), cameraAnim.durationFrames, cameraAnim.fps);
 					}
 				}
 			}
@@ -506,21 +776,8 @@ namespace
 					pvId, pvId);
 			}
 
-			// 4. Load Character Module (recommended module parts: body + hands + hair/head + face if present)
-			// Try base FT/MM+ character parts first if decrypted, otherwise XHD Hatsune Miku module from X Song Pack!
-			std::vector<std::string> moduleFiles;
-			if (!FindAsset("objset/mikitm001.farc").empty())
-			{
-				moduleFiles = { "objset/mikitm001.farc", "objset/mikitm002.farc" };
-			}
-			else
-			{
-				moduleFiles = {
-					"objset/mikitm3182.farc", // XHD Hatsune Miku body & outfit
-					"objset/mikitm3482.farc", // XHD Hatsune Miku hands
-					"objset/mikitm3682.farc", // XHD Hatsune Miku hair & headset
-				};
-			}
+			// 4. Load Character Module (exact recommended module resolved from chritm_prop.farc + base face <chara>itm000)
+			const std::vector<std::string> moduleFiles = ResolveRecommendedModuleObjSets(pvMeta.chara, pvMeta.pvCostume);
 			for (const auto& mf : moduleFiles)
 			{
 				const fs::path p = FindAsset(mf);
@@ -580,7 +837,99 @@ namespace
 				? (cameraAnim.durationFrames / cameraAnim.fps)
 				: (hasCharaMotion ? (charaMotion.frameCount / 60.0) : 180.0);
 
-			// 6. Load Synchronized OGG Audio
+			// 6. Load DSC PV Timeline (CHANGE_FIELD, MUSIC_PLAY, DATA_CAMERA, SET_MOTION, MIKU_DISP)
+			for (const char* diff : { "extreme", "hard", "normal", "easy" })
+			{
+				char dscRel[64];
+				std::snprintf(dscRel, sizeof(dscRel), "script/pv_%03d_%s.dsc", pvId, diff);
+				const fs::path dscPath = FindAsset(dscRel);
+				if (dscPath.empty()) continue;
+				PortableDsc::Chart chart;
+				std::string err;
+				if (!PortableDsc::LoadFile(WideToUtf8(dscPath.wstring()), chart, err)) continue;
+				double curT = 0.0;
+				bool gotMusic = false, gotCam = false, gotMot = false;
+				for (const auto& cmd : chart.commands)
+				{
+					if (cmd.Type == PVCommandType::Time)
+					{
+						curT = static_cast<i32>(cmd.Param[0]) / 100000.0;
+					}
+					else if (cmd.Type == PVCommandType::MusicPlay && !gotMusic)
+					{
+						dscMusicStartSec = curT;
+						gotMusic = true;
+					}
+					else if ((cmd.Type == PVCommandType::DataCamera || cmd.Type == PVCommandType::DataCameraStart) && !gotCam)
+					{
+						dscCameraStartSec = curT;
+						gotCam = true;
+					}
+					else if (cmd.Type == PVCommandType::SetMotion && cmd.Param[0] == 0 && !gotMot)
+					{
+						dscMotionStartSec = curT;
+						gotMot = true;
+					}
+					else if (cmd.Type == PVCommandType::ChangeField)
+					{
+						const int fid = static_cast<int>(cmd.Param[0]);
+						if (fid > 0) dscFieldEvents.push_back({ curT, fid });
+					}
+					else if (cmd.Type == PVCommandType::MikuDisp && cmd.Param[0] == 0)
+					{
+						dscMikuDispEvents.push_back({ curT, cmd.Param[1] != 0 });
+					}
+				}
+				std::printf("[PV3D] Loaded DSC timeline %s (%zu field cuts, musicStart=%.2fs, camStart=%.2fs, motStart=%.2fs)\n",
+					dscRel, dscFieldEvents.size(), dscMusicStartSec, dscCameraStartSec, dscMotionStartSec);
+				break;
+			}
+
+			// 7. Load 2D PV Infographic / Title / HUD Overlays (aet_gam_pv<id>.bin + spr_gam_pv<id>.farc)
+			{
+				char aetRel[64], sprRel[64];
+				std::snprintf(aetRel, sizeof(aetRel), "2d/aet_gam_pv%03d.bin", pvId);
+				std::snprintf(sprRel, sizeof(sprRel), "2d/spr_gam_pv%03d.farc", pvId);
+				const fs::path aetPath = FindAsset(aetRel);
+				const fs::path sprPath = FindAsset(sprRel);
+				if (!aetPath.empty() && !sprPath.empty())
+				{
+					std::vector<u8> aetBytes;
+					if (ReadFileBytes(aetPath, aetBytes))
+					{
+						IO::MemoryStream ms;
+						ms.FromBuffer(aetBytes.size(), [&](void* dst, size_t sz) { std::memcpy(dst, aetBytes.data(), sz); });
+						IO::StreamReader r(ms);
+						auto aet = std::make_unique<Graphics::Aet::AetSet>();
+						if (aet->Read(r) == IO::StreamResult::Success)
+							pvAetSet = std::move(aet);
+					}
+					if (auto farc = IO::FArc::Open(WideToUtf8(sprPath.wstring())))
+					{
+						for (const auto& e : farc->GetEntries())
+						{
+							if (ToLower(e.Name).find(".bin") == std::string::npos) continue;
+							auto buf = e.ReadArray();
+							IO::MemoryStream ms;
+							ms.FromBuffer(e.OriginalSize, [&](void* dst, size_t sz) { std::memcpy(dst, buf.get(), sz); });
+							IO::StreamReader r(ms);
+							auto spr = std::make_unique<Graphics::SprSet>();
+							if (spr->Read(r) == IO::StreamResult::Success)
+							{
+								pvSprSet = std::move(spr);
+								break;
+							}
+						}
+					}
+					if (pvAetSet && pvSprSet)
+					{
+						std::printf("[PV3D] Loaded 2D PV overlays: %zu AET scenes, %zu sprites, %zu textures\n",
+							pvAetSet->GetScenes().size(), pvSprSet->Sprites.size(), pvSprSet->TexSet.Textures.size());
+					}
+				}
+			}
+
+			// 8. Load Synchronized OGG Audio
 			if (audioEnabled)
 			{
 				std::string relSong = pvMeta.songFile;
@@ -635,16 +984,69 @@ namespace
 			SetWindowTextW(hwnd, Utf8ToWide(buf).c_str());
 		}
 
+		void DrawPvAetLayer(const std::string& layerName, f32 elapsedFrames)
+		{
+			if (layerName.empty() || !pvAetSet || !pvSprSet || !renderer2D || !aetRenderer || !glBackend2D)
+				return;
+			const std::string target = ToLower(layerName);
+			const Graphics::Aet::Scene* foundScene = nullptr;
+			const Graphics::Aet::Layer* foundLayer = nullptr;
+			for (const auto& scene : pvAetSet->GetScenes())
+			{
+				if (!scene || !scene->RootComposition) continue;
+				for (const auto& layer : scene->RootComposition->GetLayers())
+				{
+					if (layer && ToLower(layer->GetName()) == target)
+					{
+						foundScene = scene.get();
+						foundLayer = layer.get();
+						break;
+					}
+				}
+				if (foundLayer) break;
+			}
+			if (!foundLayer || !foundScene) return;
+			// Support looping AET layers (st_lp..ed_lp) as well as one-shot intro/outro effects
+			f32 localFrame = foundLayer->StartFrame + elapsedFrames;
+			if (localFrame > foundLayer->EndFrame)
+			{
+				const auto lpStart = foundLayer->FindMarkerFrame("st_lp");
+				const auto lpEnd = foundLayer->FindMarkerFrame("ed_lp");
+				if (lpStart && lpEnd && *lpEnd > *lpStart + 0.5f)
+					localFrame = *lpStart + std::fmod(localFrame - *lpStart, *lpEnd - *lpStart);
+				else
+					return;
+			}
+			if (localFrame < foundLayer->StartFrame) return;
+
+			aetRenderer->SetSprGetter([this](const Graphics::Aet::VideoSource& src) {
+				return Render::SprSetNameStringSprGetter(src, pvSprSet.get());
+			});
+
+			Render::Camera2D cam2D {};
+			cam2D.ProjectionSize = vec2(
+				foundScene->Resolution.x > 0 ? static_cast<f32>(foundScene->Resolution.x) : 1280.0f,
+				foundScene->Resolution.y > 0 ? static_cast<f32>(foundScene->Resolution.y) : 720.0f);
+			auto rt2D = Render::Renderer2D::CreateRenderTarget();
+			rt2D->Param.Clear = false;
+			glBackend2D->SetViewport(width, height);
+			renderer2D->Begin(cam2D, *rt2D);
+			aetRenderer->DrawLayer(*foundLayer, localFrame);
+			renderer2D->End();
+		}
+
 		void RenderAtTime(double tSec, f32 dt)
 		{
-			const f32 frame = static_cast<f32>(tSec * 60.0);
+			const double dscSec = dscMusicStartSec + tSec;
+			const f32 camFrame = static_cast<f32>(std::max(0.0, dscSec - dscCameraStartSec) * 60.0);
+			const f32 motFrame = static_cast<f32>(std::max(0.0, dscSec - dscMotionStartSec) * 60.0);
 			const f32 aspect = static_cast<f32>(width) / static_cast<f32>(std::max(1, height));
 
 			CameraState cam {};
 			if (!freeCam)
 			{
 				A3DCFile::SampledCamera sc;
-				if (cameraAnim.SampleCamera(frame, aspect, sc))
+				if (cameraAnim.SampleCamera(camFrame, aspect, sc))
 				{
 					cam.eye = sc.eye;
 					cam.target = sc.target;
@@ -661,56 +1063,156 @@ namespace
 				cam.verticalFovRad = glm::radians(40.0f);
 			}
 
-			// Evaluate stage Auth3D object animations (case-insensitive keys for both uidName & name)
-			std::unordered_map<std::string, mat4> stageTransforms;
-			std::unordered_map<std::string, bool> stageVis;
-			for (const auto& anim : stageAnims)
+			// Resolve active PV field from DSC CHANGE_FIELD timeline + track per-animation start times
+			int activeFieldId = 1;
+			double activeFieldStartDsc = 0.0;
+			std::unordered_map<std::string, double> animStartSec;
+			std::unordered_map<std::string, f32> animStartFrame;
+			if (!dscFieldEvents.empty())
 			{
-				const f32 af = (anim.durationFrames > 1.0f) ? std::fmod(frame, anim.durationFrames) : frame;
-				for (const auto& ao : anim.objects)
+				for (const auto& ev : dscFieldEvents)
 				{
-					if (!ao.transform.valid) continue;
-					const mat4 m = ao.transform.SampleMatrix(af);
-					const bool v = ao.transform.SampleVisible(af);
-					if (!ao.uidName.empty())
+					if (ev.dscSec > dscSec + 1e-4) break;
+					activeFieldId = ev.fieldId;
+					activeFieldStartDsc = ev.dscSec;
+					auto itF = pvMeta.fields.find(ev.fieldId);
+					if (itF != pvMeta.fields.end())
 					{
-						const std::string k = ToLower(ao.uidName);
-						stageTransforms[k] = m;
-						stageVis[k] = v;
-					}
-					if (!ao.name.empty())
-					{
-						const std::string k = ToLower(ao.name);
-						stageTransforms[k] = m;
-						stageVis[k] = v;
+						for (size_t i = 0; i < itF->second.auth3dList.size(); ++i)
+						{
+							const std::string an = ToLower(itF->second.auth3dList[i]);
+							if (an.empty()) continue;
+							const i32 sf = (i < itF->second.auth3dFrameList.size()) ? itF->second.auth3dFrameList[i] : 0;
+							if (sf >= 0 || animStartSec.find(an) == animStartSec.end())
+							{
+								animStartSec[an] = ev.dscSec;
+								animStartFrame[an] = static_cast<f32>(std::max(0, sf));
+							}
+						}
 					}
 				}
 			}
+			const PvFieldDef* curField = nullptr;
+			if (auto itF = pvMeta.fields.find(activeFieldId); itF != pvMeta.fields.end())
+				curField = &itF->second;
 
-			// Evaluate Miku skeletal dance motion + twintail/skirt spring physics
-			charaRig.Evaluate(hasCharaMotion ? &charaMotion : nullptr, frame, dt);
+			// Resolve MIKU_DISP visibility from DSC
+			bool mikuVisible = true;
+			for (const auto& dv : dscMikuDispEvents)
+			{
+				if (dv.dscSec > dscSec + 1e-4) break;
+				mikuVisible = dv.visible;
+			}
+
+			// Evaluate Miku skeletal dance motion + stabilized OSAGE hair/cloth physics
+			charaRig.Evaluate(hasCharaMotion ? &charaMotion : nullptr, motFrame, dt);
 
 			renderer.BeginFrame(cam, lighting);
 
-			// 1. Render Stage & animated Stage HRC
+			// 1. Render Stage: static base objects + ALL visible instanced Auth3D objects!
+			std::unordered_map<std::string, const GpuObj*> stageObjByName;
 			for (const auto& stg : stageSets)
+				if (stg.gpu)
+					for (const auto& obj : stg.gpu->objects)
+						stageObjByName[ToLower(obj.name)] = &obj;
+
+			std::unordered_set<std::string> animatedStageObjNames;
+			struct AnimStageDraw { const GpuObj* obj; mat4 world; };
+			std::vector<AnimStageDraw> animStageDraws;
+
+			auto collectAnimDraws = [&](const A3DCFile& anim, f32 af) {
+				if (anim.durationFrames > 1.0f) af = std::fmod(std::max(0.0f, af), anim.durationFrames);
+				for (size_t oi = 0; oi < anim.objects.size(); ++oi)
+				{
+					const auto& ao = anim.objects[oi];
+					if (!ao.transform.valid) continue;
+					std::string key = ToLower(!ao.uidName.empty() ? ao.uidName : ao.name);
+					if (key.rfind("obj_", 0) == 0 && key.size() > 4) key = key.substr(4);
+					animatedStageObjNames.insert(key);
+					if (!ao.transform.SampleVisible(af)) continue;
+					auto itObj = stageObjByName.find(key);
+					if (itObj == stageObjByName.end() && !ao.name.empty())
+					{
+						std::string k2 = ToLower(ao.name);
+						if (k2.rfind("obj_", 0) == 0 && k2.size() > 4) k2 = k2.substr(4);
+						itObj = stageObjByName.find(k2);
+					}
+					if (itObj != stageObjByName.end())
+						animStageDraws.push_back({ itObj->second, anim.SampleObjectWorldMatrix(oi, af) });
+				}
+			};
+			if (curField && !curField->auth3dList.empty())
 			{
-				renderer.DrawObjSet(*stg.gpu, mat4(1.0f), false,
-					stageTransforms.empty() ? nullptr : &stageTransforms,
-					stageVis.empty() ? nullptr : &stageVis,
-					nullptr);
+				for (const std::string& rawAn : curField->auth3dList)
+				{
+					const std::string an = ToLower(rawAn);
+					auto itIdx = stageAnimByName.find(an);
+					if (itIdx == stageAnimByName.end()) continue;
+					const double st = animStartSec.count(an) ? animStartSec[an] : activeFieldStartDsc;
+					const f32 sf = animStartFrame.count(an) ? animStartFrame[an] : 0.0f;
+					collectAnimDraws(stageAnims[itIdx->second], sf + static_cast<f32>(std::max(0.0, dscSec - st) * 60.0));
+				}
+			}
+			else
+			{
+				for (const auto& anim : stageAnims)
+					collectAnimDraws(anim, camFrame);
 			}
 
-			// 2. Render Character Module with animated GPU skinning
-			for (const auto& ch : charaSets)
+			size_t staticStageDrawn = 0;
+			for (const auto& stg : stageSets)
 			{
-				std::vector<std::vector<mat4>> palettes(ch.cpu->Objects.size());
-				for (size_t oi = 0; oi < ch.cpu->Objects.size(); ++oi)
-					charaRig.ComputeSkinPalette(ch.cpu->Objects[oi], palettes[oi]);
-				renderer.DrawObjSet(*ch.gpu, mat4(1.0f), true, nullptr, nullptr, &palettes);
+				if (!stg.gpu) continue;
+				for (const auto& obj : stg.gpu->objects)
+				{
+					const std::string ln = ToLower(obj.name);
+					if (ln.find("_eff_") != std::string::npos) continue;
+					if (animatedStageObjNames.count(ln)) continue;
+					renderer.DrawSingleObj(obj, mat4(1.0f), false);
+					++staticStageDrawn;
+				}
+			}
+			for (const auto& ad : animStageDraws)
+				renderer.DrawSingleObj(*ad.obj, ad.world, false);
+
+			static bool loggedStageOnce = false;
+			if (!loggedStageOnce)
+			{
+				loggedStageOnce = true;
+				std::printf("[PV3D] t=%.1fs field=%d aetFront='%s' mikuVis=%d staticStage=%zu animStageDraws=%zu\n",
+					tSec, activeFieldId, curField ? curField->aetFront.c_str() : "", mikuVisible ? 1 : 0,
+					staticStageDrawn, animStageDraws.size());
+			}
+
+			// 2. Render Character Module with animated GPU skinning (hide 22 comic FX overlays inside <chara>itm000!)
+			if (mikuVisible)
+			{
+				for (const auto& ch : charaSets)
+				{
+					std::vector<std::vector<mat4>> palettes(ch.cpu->Objects.size());
+					for (size_t oi = 0; oi < ch.cpu->Objects.size(); ++oi)
+						charaRig.ComputeSkinPalette(ch.cpu->Objects[oi], palettes[oi]);
+
+					std::unordered_map<std::string, bool> faceVis;
+					const std::string lowName = ToLower(ch.cpu->Name);
+					const bool isHeadFacePack = (lowName.size() >= 6 && lowName.compare(lowName.size() - 6, 6, "itm000") == 0 && ch.cpu->Objects.size() > 1);
+					if (isHeadFacePack)
+					{
+						for (size_t oi = 0; oi < ch.cpu->Objects.size(); ++oi)
+							faceVis[ToLower(ch.cpu->Objects[oi].Name)] = (oi == 0);
+					}
+					renderer.DrawObjSet(*ch.gpu, mat4(1.0f), true, nullptr, isHeadFacePack ? &faceVis : nullptr, &palettes);
+				}
 			}
 
 			renderer.EndFrame();
+
+			// 3. Render 2D PV Infographic / Title / HUD AET overlay on top of the 3D scene!
+			if (curField && !curField->aetFront.empty())
+			{
+				const f32 fieldElapsedFrames = static_cast<f32>(std::max(0.0, dscSec - activeFieldStartDsc) * 60.0);
+				DrawPvAetLayer(curField->aetFront, fieldElapsedFrames);
+			}
 		}
 
 		bool SaveScreenshot(const std::string& path)
@@ -754,6 +1256,7 @@ namespace
 				app->width = std::max(1, static_cast<i32>(LOWORD(lParam)));
 				app->height = std::max(1, static_cast<i32>(HIWORD(lParam)));
 				app->renderer.Resize(app->width, app->height);
+				if (app->glBackend2D) app->glBackend2D->SetViewport(app->width, app->height);
 			}
 			return 0;
 		case WM_KEYDOWN:
@@ -948,6 +1451,14 @@ int main()
 
 	if (!app.renderer.InitGL(app.width, app.height))
 		return 1;
+	app.glBackend2D = std::make_shared<PortableDsc::DesktopGlRender2DBackend>();
+	if (app.glBackend2D->InitGL())
+	{
+		app.glBackend2D->SetViewport(app.width, app.height);
+		app.renderer2D = std::make_unique<Render::Renderer2D>();
+		PortableDsc::SetRenderer2DBackend(*app.renderer2D, app.glBackend2D);
+		app.aetRenderer = std::make_unique<Render::AetRenderer>(*app.renderer2D);
+	}
 	std::printf("[PV3D] OpenGL %s (%s)\n", app.renderer.GlVersion().c_str(), app.renderer.GlRenderer().c_str());
 
 	if (app.audioEnabled)
@@ -968,6 +1479,7 @@ int main()
 		glFinish();
 		const bool saved = app.SaveScreenshot(screenshotPath);
 		app.ClearCurrentPV();
+		if (app.glBackend2D) app.glBackend2D->DestroyGL();
 		app.renderer.DestroyGL();
 		wglMakeCurrent(nullptr, nullptr);
 		wglDeleteContext(app.glrc);

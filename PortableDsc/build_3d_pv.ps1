@@ -61,12 +61,21 @@ $includes = @(
 $sources = @(
     (Join-Path $PSScriptRoot 'src\diva_3d_pv_main.cpp'),
     (Join-Path $PSScriptRoot 'src\Diva3DRenderer.cpp'),
+    (Join-Path $PSScriptRoot 'src\Dsc.cpp'),
     (Join-Path $PSScriptRoot 'src\TextureDecode.cpp'),
     (Join-Path $PSScriptRoot 'src\PortableComfyPlatform.cpp'),
+    (Join-Path $PSScriptRoot 'src\PortableRenderer2D.cpp'),
+    (Join-Path $PSScriptRoot 'src\DesktopGlRender2DBackend.cpp'),
+    (Join-Path $PSScriptRoot 'src\PortableCamera2D.cpp'),
     (Join-Path $PSScriptRoot 'src\ButtonAudio.cpp'),
     (Join-Path $PSScriptRoot 'src\WinMediaPlayer.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth3D\ObjSet.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth3D\ObjSetFile.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Aet\AetSet.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Aet\AetSetFile.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Aet\AetUtil.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\SprSet.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Font\FontMap.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\Graphics\TexSet.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\IO\Archive\FArc.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\IO\Stream\FileSection.cpp'),
@@ -74,7 +83,10 @@ $sources = @(
     (Join-Path $root 'engine\ComfyLib\src\IO\Stream\MemoryWriteStream.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\IO\Stream\Manipulator\StreamReader.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\IO\Stream\Manipulator\StreamWriter.cpp'),
-    (Join-Path $root 'engine\ComfyLib\src\Misc\StringParseHelper.cpp')
+    (Join-Path $root 'engine\ComfyLib\src\Misc\StringParseHelper.cpp'),
+    (Join-Path $root 'engine\ComfyEngine\src\Render\Core\Renderer2D\AetRenderer.cpp'),
+    (Join-Path $root 'engine\ComfyEngine\src\Render\Core\Renderer2D\FontRenderer.cpp'),
+    (Join-Path $root 'engine\ComfyEngine\src\Render\Core\Renderer2D\Detail\SpriteBatchData.cpp')
 )
 
 $outExe = Join-Path $outDir 'diva-3d-pv.exe'

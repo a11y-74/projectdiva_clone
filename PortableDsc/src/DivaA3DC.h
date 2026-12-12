@@ -118,11 +118,111 @@ namespace Comfy::Diva3D
 
 	struct A3DCFile
 	{
+		std::string fileName;
 		f32 beginFrame = 0.0f;
 		f32 durationFrames = 0.0f;
 		f32 fps = 60.0f;
 		std::vector<A3DCameraData> cameras;
 		std::vector<A3DAnimObject> objects;
+
+		static A3DCurve ReadTextCurve(const std::unordered_map<std::string, std::string>& kv, const std::string& prefix)
+		{
+			A3DCurve c {};
+			auto itType = kv.find(prefix + ".type");
+			if (itType == kv.end()) return c;
+			c.type = static_cast<u32>(std::strtoul(itType->second.c_str(), nullptr, 10));
+			if (c.type == 0) return c;
+			if (c.type == 1)
+			{
+				auto itVal = kv.find(prefix + ".value");
+				c.staticValue = (itVal != kv.end()) ? static_cast<f32>(std::atof(itVal->second.c_str())) : 0.0f;
+				return c;
+			}
+			auto itLen = kv.find(prefix + ".key.length");
+			if (itLen == kv.end())
+			{
+				auto itVal = kv.find(prefix + ".value");
+				if (itVal != kv.end())
+				{
+					c.type = 1;
+					c.staticValue = static_cast<f32>(std::atof(itVal->second.c_str()));
+				}
+				return c;
+			}
+			const u32 count = static_cast<u32>(std::strtoul(itLen->second.c_str(), nullptr, 10));
+			if (count == 0 || count > 200000) return c;
+			c.keys.reserve(count);
+			for (u32 i = 0; i < count; ++i)
+			{
+				const std::string kp = prefix + ".key." + std::to_string(i);
+				auto itD = kv.find(kp + ".data");
+				if (itD == kv.end()) continue;
+				const std::string& ds = itD->second;
+				auto itKT = kv.find(kp + ".type");
+				const u32 kt = (itKT != kv.end()) ? static_cast<u32>(std::strtoul(itKT->second.c_str(), nullptr, 10)) : 1;
+
+				A3DKey key {};
+				const char* s = ds.c_str();
+				while (*s == ' ' || *s == '(') ++s;
+				if (kt == 0)
+				{
+					key.frame = static_cast<f32>(std::atof(s));
+				}
+				else
+				{
+					f32 v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+					const int n = std::sscanf(s, "%f,%f,%f,%f", &v0, &v1, &v2, &v3);
+					if (n >= 1) key.frame = v0;
+					if (n >= 2) key.value = v1;
+					if (kt == 2 && n >= 3) { key.inTan = v2; key.outTan = v2; }
+					else if (kt >= 3 && n >= 4) { key.inTan = v2; key.outTan = v3; }
+					else if (n >= 3) { key.inTan = v2; key.outTan = v2; }
+				}
+				c.keys.push_back(key);
+			}
+			if (c.keys.size() > 1)
+			{
+				std::stable_sort(c.keys.begin(), c.keys.end(),
+					[](const A3DKey& a, const A3DKey& b) { return a.frame < b.frame; });
+			}
+			return c;
+		}
+
+		static A3DModelTransform ReadTextTransform(const std::unordered_map<std::string, std::string>& kv, const std::string& prefix)
+		{
+			A3DModelTransform tr {};
+			tr.scale[0] = ReadTextCurve(kv, prefix + "scale.x");
+			tr.scale[1] = ReadTextCurve(kv, prefix + "scale.y");
+			tr.scale[2] = ReadTextCurve(kv, prefix + "scale.z");
+			tr.rot[0] = ReadTextCurve(kv, prefix + "rot.x");
+			tr.rot[1] = ReadTextCurve(kv, prefix + "rot.y");
+			tr.rot[2] = ReadTextCurve(kv, prefix + "rot.z");
+			tr.trans[0] = ReadTextCurve(kv, prefix + "trans.x");
+			tr.trans[1] = ReadTextCurve(kv, prefix + "trans.y");
+			tr.trans[2] = ReadTextCurve(kv, prefix + "trans.z");
+			tr.visibility = ReadTextCurve(kv, prefix + "visibility");
+			tr.valid = tr.scale[0].HasData() || tr.scale[1].HasData() || tr.scale[2].HasData() ||
+				tr.rot[0].HasData() || tr.rot[1].HasData() || tr.rot[2].HasData() ||
+				tr.trans[0].HasData() || tr.trans[1].HasData() || tr.trans[2].HasData() ||
+				tr.visibility.HasData();
+			return tr;
+		}
+
+		mat4 SampleObjectWorldMatrix(size_t index, f32 frame, int depth = 0) const
+		{
+			if (index >= objects.size() || depth > 12) return mat4(1.0f);
+			const auto& obj = objects[index];
+			const mat4 local = obj.transform.valid ? obj.transform.SampleMatrix(frame) : mat4(1.0f);
+			if (!obj.parentName.empty())
+			{
+				for (size_t i = 0; i < objects.size(); ++i)
+				{
+					if (i != index && (objects[i].name == obj.parentName || objects[i].uidName == obj.parentName))
+						return SampleObjectWorldMatrix(i, frame, depth + 1) * local;
+				}
+			}
+			return local;
+		}
 
 		static u32 ReadU32BE(const u8* p)
 		{
@@ -251,6 +351,7 @@ namespace Comfy::Diva3D
 				return it != kv.end() ? static_cast<u32>(std::strtoul(it->second.c_str(), nullptr, 10)) : def;
 			};
 
+			fileName = getStr("_.file_name");
 			beginFrame = getF32("play_control.begin", 0.0f);
 			durationFrames = getF32("play_control.size", 0.0f);
 			fps = getF32("play_control.fps", 60.0f);
@@ -279,6 +380,15 @@ namespace Comfy::Diva3D
 						cam.fov = ReadBinaryCurve(binBase, binSize, getU32(p + "view_point.fov.bin_offset", 0));
 					cam.valid = cam.viewPoint.valid || cam.interest.valid;
 				}
+				else
+				{
+					cam.root = ReadTextTransform(kv, p);
+					cam.viewPoint = ReadTextTransform(kv, p + "view_point.");
+					cam.interest = ReadTextTransform(kv, p + "interest.");
+					cam.roll = ReadTextCurve(kv, p + "view_point.roll");
+					cam.fov = ReadTextCurve(kv, p + "view_point.fov");
+					cam.valid = cam.viewPoint.valid || cam.interest.valid;
+				}
 			}
 
 			// Animated stage objects
@@ -293,6 +403,8 @@ namespace Comfy::Diva3D
 				obj.parentName = getStr(p + "parent_name");
 				if (binBase && kv.count(p + "model_transform.bin_offset"))
 					obj.transform = ReadBinaryTransform(binBase, binSize, getU32(p + "model_transform.bin_offset", 0));
+				else if (!binBase)
+					obj.transform = ReadTextTransform(kv, p);
 				if (!obj.uidName.empty() || !obj.name.empty())
 					objects.push_back(std::move(obj));
 			}

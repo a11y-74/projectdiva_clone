@@ -133,6 +133,11 @@ namespace Comfy::Diva3D
 			const std::unordered_map<std::string, mat4>* perObjTransforms = nullptr,
 			const std::unordered_map<std::string, bool>* perObjVisibility = nullptr,
 			const std::vector<std::vector<mat4>>* perObjSkinPalettes = nullptr);
+		void DrawSingleObj(
+			const GpuObj& obj,
+			const mat4& worldMatrix,
+			bool isCharacter,
+			const std::vector<mat4>* skinPalette = nullptr);
 		void EndFrame();
 
 		bool CaptureRGBA(std::vector<u8>& outRgba, i32& outW, i32& outH) const;

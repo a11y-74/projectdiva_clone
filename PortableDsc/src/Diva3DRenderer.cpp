@@ -516,16 +516,20 @@ void main() {
         float spec = pow(NdotH, 96.0) * 0.95;
         lit = baseColor.rgb * diffTerm + vec3(1.0) * spec;
     } else {
-        // STAGE / BLINN / ITEM / WATER
+        // STAGE / BLINN / ITEM / WATER (Future Tone balanced diffuse + emission without whiteout)
         float diff = max(NdotL, 0.0);
-        vec3 diffTerm = u_LightDiffuse * (diff * 0.80 + 0.20) + (u_LightAmbient * 0.55 + iblDiff * 0.45);
-        float spec = pow(NdotH, shin) * 0.45;
-        vec3 envRefl = iblSpec * specMap * clamp(u_Reflectivity * 0.6 + fresnel * 0.22, 0.0, 0.8);
-        lit = baseColor.rgb * diffTerm + u_LightSpecular * u_SpecularColor.rgb * specMap * spec + envRefl * 0.45;
+        vec3 diffTerm = u_LightDiffuse * (diff * 0.62 + 0.14) + (u_LightAmbient * 0.35 + iblDiff * 0.22);
+        // Material emission lifts shadowed areas up to fullbright pastel without blowing out lit surfaces to >2.5x white
+        vec3 effLight = max(diffTerm, u_EmissionColor.rgb * 0.92);
+        float spec = pow(NdotH, shin) * 0.30;
+        vec3 envRefl = iblSpec * specMap * clamp(u_Reflectivity * 0.45 + fresnel * 0.15, 0.0, 0.6);
+        lit = baseColor.rgb * effLight + u_LightSpecular * u_SpecularColor.rgb * specMap * spec + envRefl * 0.25;
     }
 
-    // Add material emission (stage neon, glowing screens, LED floors)
-    lit += u_EmissionColor.rgb * texCol.rgb * 0.85;
+    // Add material emission gently for non-stage shaders (character glowing LEDs/accessories)
+    if (u_ShaderMode != 0) {
+        lit += u_EmissionColor.rgb * texCol.rgb * 0.35;
+    }
 
     // Distance fog
     if (u_NoFog == 0 && u_FogDensity > 0.0001) {
@@ -1387,6 +1391,44 @@ void main() {
 		glDrawElements(sub.glPrimitive, static_cast<GLsizei>(sub.indexCount), sub.glIndexType, nullptr);
 		glDisable(GL_PRIMITIVE_RESTART);
 		gl.BindVertexArray(0);
+	}
+
+	void Diva3DRenderer::DrawSingleObj(
+		const GpuObj& obj,
+		const mat4& worldMatrix,
+		bool isCharacter,
+		const std::vector<mat4>* skinPalette)
+	{
+		static const GpuMaterial kDefaultMat {};
+		for (const auto& mesh : obj.meshes)
+		{
+			for (const auto& sub : mesh.subMeshes)
+			{
+				const GpuMaterial& mat = (sub.materialIndex < obj.materials.size())
+					? obj.materials[sub.materialIndex] : kDefaultMat;
+				if (sub.transparent)
+				{
+					const vec3 wp = vec3(worldMatrix * vec4(sub.center, 1.0f));
+					const vec3 d = wp - curCam.eye;
+					TransparentDraw td {};
+					td.obj = &obj;
+					td.mesh = &mesh;
+					td.sub = &sub;
+					td.mat = &mat;
+					td.world = worldMatrix;
+					td.isCharacter = isCharacter;
+					if (skinPalette) td.skinPalette = *skinPalette;
+					td.distSq = glm::dot(d, d);
+					transparentQueue.push_back(std::move(td));
+				}
+				else
+				{
+					glDisable(GL_BLEND);
+					glDepthMask(GL_TRUE);
+					DrawSubMeshImmediate(mesh, sub, mat, worldMatrix, isCharacter, skinPalette);
+				}
+			}
+		}
 	}
 
 	void Diva3DRenderer::DrawObjSet(
