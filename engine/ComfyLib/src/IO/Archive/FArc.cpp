@@ -72,8 +72,14 @@ namespace Comfy::IO
 		{
 			stream.Seek(entry.Offset);
 
-			// NOTE: Since the farc file size is only stored in a 32bit integer, decompressing it as a single block should be safe enough (?)
-			const auto paddedSize = Min(FArcEncryption::GetPaddedSize(entry.CompressedSize, alignment) + 16, static_cast<size_t>(stream.GetLength()));
+			const size_t remainingFileBytes = (entry.Offset < stream.GetLength())
+				? static_cast<size_t>(stream.GetLength() - entry.Offset)
+				: 0;
+			size_t paddedSize = Min(FArcEncryption::GetPaddedSize(entry.CompressedSize, Max<size_t>(alignment, 16)) + 16, remainingFileBytes);
+			if (flags & FArcFlags_Encrypted)
+				paddedSize &= ~static_cast<size_t>(15);
+			if (paddedSize <= dataOffset)
+				return;
 
 			std::unique_ptr<u8[]> encryptedData = nullptr;
 			std::unique_ptr<u8[]> compressedData = std::make_unique<u8[]>(paddedSize);
@@ -94,7 +100,7 @@ namespace Comfy::IO
 			zStream.zalloc = Z_NULL;
 			zStream.zfree = Z_NULL;
 			zStream.opaque = Z_NULL;
-			zStream.avail_in = static_cast<uInt>(paddedSize);
+			zStream.avail_in = static_cast<uInt>(paddedSize - dataOffset);
 			zStream.next_in = reinterpret_cast<Bytef*>(compressedData.get() + dataOffset);
 			zStream.avail_out = static_cast<uInt>(entry.OriginalSize);
 			zStream.next_out = reinterpret_cast<Bytef*>(outFileContent);
@@ -220,14 +226,27 @@ namespace Comfy::IO
 				u8* currentHeaderPosition = decryptedHeaderData;
 				const u8* headerEnd = decryptedHeaderData + parsedHeaderSize;
 
-				// NOTE: Example data: 00 00 00 10 | 00 00 00 01 | 00 00 00 01 | 00 00 00 10
-				alignment = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
+				// NOTE: Modern FARC encrypted header:
+				// [0]: headerPaddingSize (0x10 standard, or >= 0x10 e.g. 0x17 with extra padding before entries)
+				// [4]: alignment (e.g. 0x10, or 1 in legacy dumps)
+				// [8]: entryCount
+				// [12]: entryPaddingSize (0x10 standard = 4*u32, or > 0x10 e.g. 0x15 with extra padding per entry)
+				const u32 modernHeaderSize = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
 				currentHeaderPosition += sizeof(u32);
+
+				const u32 modernAlignment = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
 				currentHeaderPosition += sizeof(u32);
+				alignment = (modernAlignment >= 16 && (modernAlignment & (modernAlignment - 1)) == 0) ? modernAlignment : 16;
 
 				const u32 entryCount = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
 				currentHeaderPosition += sizeof(u32);
+
+				const u32 modernEntrySize = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
 				currentHeaderPosition += sizeof(u32);
+
+				if (modernHeaderSize > 16 && (decryptedHeaderData + modernHeaderSize) <= headerEnd)
+					currentHeaderPosition = decryptedHeaderData + modernHeaderSize;
+				modernEntryPadding = (modernEntrySize > 16) ? (modernEntrySize - 16) : 0;
 
 				ParseAllEntriesByCount(currentHeaderPosition, entryCount, headerEnd);
 				assert(entries.size() == entryCount);
@@ -322,6 +341,7 @@ namespace Comfy::IO
 		{
 			const u32 parsedReserved = Util::ByteSwapU32(*reinterpret_cast<const u32*>(headerDataPointer));
 			headerDataPointer += sizeof(u32);
+			headerDataPointer += modernEntryPadding;
 			assert(headerDataPointer <= headerEnd);
 		}
 

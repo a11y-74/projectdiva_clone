@@ -89,6 +89,7 @@ namespace Comfy::IO
 		FArcSignature signature = FArcSignature::UnCompressed;
 		FArcFlags flags = FArcFlags_None;
 		u32 alignment = 0;
+		u32 modernEntryPadding = 0;
 		bool isModern = false;
 
 		std::vector<FArcEntry> entries;
