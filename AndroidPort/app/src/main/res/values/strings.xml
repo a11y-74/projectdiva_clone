@@ -1,0 +1,52 @@
+<resources>
+    <string name="app_name">Project Diva Future Tone</string>
+    <string name="start_rhythm_game">START RHYTHM GAME</string>
+    <string name="files_browser_missing">No file browser available</string>
+    <string name="files_root">Project Diva FT — game files</string>
+    <string name="preparing_song">Preparing song…</string>
+    <string name="audio_lost">Audio stream lost — restart the game</string>
+    <string name="video_prepare_failed">Could not prepare video: %1$s</string>
+    <string name="song_decode_failed">Could not decode song</string>
+    <string name="song_missing">Song chart not found: %1$s</string>
+    <string name="song_open_failed">Could not open song</string>
+    <string name="assets_missing">Original dev_rom assets are missing. Import ProjectDivaFT_Assets.zip in the launcher.</string>
+    <string name="songs_prepare">Preparing song artwork…</string>
+    <string name="songs_shared_unavailable">Shared songs are unavailable</string>
+    <string name="songs_install">Copy the song pack into %1$s (including *_pv_db.txt)</string>
+    <string name="chart_start_failed">Could not start chart</string>
+    <string name="shared_pack_open_failed">Could not open shared song pack</string>
+    <string name="shared_app_outdated">Update the main app to access shared songs</string>
+    <string name="shared_file_missing">Missing file: %1$s</string>
+    <string name="file_save_failed">Could not save: %1$s</string>
+    <string name="chart_import_failed">Could not import DSC</string>
+    <string name="audio_open_failed">Could not open audio: %1$s</string>
+    <string name="usm_missing">USM file not found: %1$s</string>
+    <string name="file_error">File error</string>
+    <string name="native_audio_open_failed">Could not open native AAudio stream</string>
+    <string name="ogg_decode_failed">Could not decode OGG to PCM</string>
+
+    <!-- Material You Launcher -->
+    <string name="launcher_title">Project Diva Future Tone</string>
+    <string name="launcher_assets_title">Game assets (Required)</string>
+    <string name="launcher_assets_desc">No copyrighted SEGA assets are bundled in this APK. Import ProjectDivaFT_Assets.zip — it will be unpacked directly into the game folder.</string>
+    <string name="launcher_assets_ready">Assets ready</string>
+    <string name="launcher_assets_missing">Assets not installed</string>
+    <string name="launcher_btn_import_assets_zip">Import assets ZIP</string>
+    <string name="launcher_mods_title">Mods &amp; song packs</string>
+    <string name="launcher_mods_desc">Install one or multiple mod ZIP archives at once. Tap any mod below to inspect its songs and difficulties.</string>
+    <string name="launcher_mods_summary">%1$d mod(s) • %2$d song(s)</string>
+    <string name="launcher_mods_empty">No mods installed yet</string>
+    <string name="launcher_btn_import_mods_zip">Install mod ZIP(s)</string>
+    <string name="launcher_mod_song_count">%1$d song(s)</string>
+    <string name="launcher_mod_no_songs">No pv_db.txt songs detected in this folder</string>
+    <string name="launcher_mod_delete_confirm">Delete mod \"%1$s\"?</string>
+    <string name="launcher_btn_launch">Launch Project Diva Future Tone</string>
+    <string name="launcher_working_extract">Extracting archive… %1$d files</string>
+    <string name="launcher_working_mods_multi">Installing mod %1$d/%2$d… %3$d files</string>
+    <string name="launcher_import_done">Imported %1$d files into game folder</string>
+    <string name="launcher_mods_import_done">Installed %1$d mod archive(s) (%2$d files)</string>
+    <string name="launcher_import_failed">Import failed: %1$s</string>
+    <string name="launcher_need_assets_toast">Please import ProjectDivaFT_Assets.zip first.</string>
+    <string name="launcher_credits_title">Credits</string>
+    <string name="launcher_credits_body">Game Development, Design &amp; Ports: quwerix\nGameplay Code &amp; Core Mechanics: samyuu\n(based on GPLv3 open-source code)\n\nTelegram: @qwrxw\nYouTube: @qwrxw\nTikTok: @_quwerix\n\nThis project is free and open-source software, licensed under the GNU General Public License v3.0 (GPLv3). No SEGA assets are included.</string>
+</resources>

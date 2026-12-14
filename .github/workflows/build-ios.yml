@@ -1,0 +1,54 @@
+name: iPadOS unsigned IPA
+on:
+  push:
+    branches: [main, ios-port]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build VP9 decoder for USM
+        run: bash iOS/build-libvpx.sh
+      - name: Test USM demultiplexer
+        run: |
+          clang++ -std=c++17 -I iOS iOS/UsmVideo.cpp iOS/tests/usm_test.cpp -o usm-test
+          ./usm-test
+          clang++ -std=c++17 -I iOS iOS/Layout.cpp iOS/tests/layout_test.cpp -o layout-test
+          ./layout-test
+      - name: Test OGG instrumental/vocal split
+        run: |
+          if [ -f AndroidPort/app/src/main/assets/pv_096.ogg ]; then
+            clang++ -std=c++17 -O2 -I iOS -I engine/Dependencies/stb/include \
+              iOS/VorbisDecode.cpp iOS/tests/ogg_test.cpp -o ogg-test
+            ./ogg-test AndroidPort/app/src/main/assets/pv_096.ogg
+          fi
+      - name: Configure
+        run: |
+          cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+      - name: Build unsigned application
+        run: |
+          xcodebuild -project build-ios/ProjectDiva.xcodeproj -scheme ProjectDiva \
+            -configuration Release -sdk iphoneos -arch arm64 build \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+      - name: Package
+        run: |
+          app="$(find build-ios -type d -name ProjectDiva.app -print -quit)"
+          test -n "$app"
+          plutil -lint "$app/Info.plist"
+          test -d "$app/dev_rom"
+          test ! -d "$app/sfx"
+          test ! -f "$app/dev_rom/2d/aet_gam_cmn.bin"
+          xcrun dwarfdump --uuid "$app/ProjectDiva" | grep arm64
+          mkdir -p Payload
+          cp -R "$app" Payload/
+          zip -qr ProjectDivaFT-iOS.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProjectDivaFT-iOS-ipa
+          path: ProjectDivaFT-iOS.ipa
+          if-no-files-found: error

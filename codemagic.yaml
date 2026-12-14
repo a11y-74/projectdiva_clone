@@ -1,0 +1,66 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Project Diva FT — iOS Unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/third_party/libvpx
+    scripts:
+      - name: Ensure CMake is available
+        script: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+          xcodebuild -version
+      - name: Build VP9 decoder (libvpx) for USM
+        script: |
+          set -euo pipefail
+          bash iOS/build-libvpx.sh
+      - name: Run iOS C++ unit tests
+        script: |
+          set -euo pipefail
+          clang++ -std=c++17 -I iOS iOS/UsmVideo.cpp iOS/tests/usm_test.cpp -o usm-test
+          ./usm-test
+          clang++ -std=c++17 -I iOS iOS/Layout.cpp iOS/tests/layout_test.cpp -o layout-test
+          ./layout-test
+      - name: Configure iOS Xcode project
+        script: |
+          set -euo pipefail
+          cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+      - name: Build unsigned iOS Release application
+        script: |
+          set -euo pipefail
+          xcodebuild -project build-ios/ProjectDiva.xcodeproj \
+            -scheme ProjectDiva \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Verify DMCA compliance and package IPA
+        script: |
+          set -euo pipefail
+          app="$(find build-ios -type d -name ProjectDiva.app -print -quit)"
+          test -n "$app"
+          plutil -lint "$app/Info.plist"
+          test -d "$app/dev_rom"
+          test ! -d "$app/sfx"
+          test ! -f "$app/dev_rom/2d/aet_gam_cmn.bin"
+          xcrun dwarfdump --uuid "$app/ProjectDiva" | grep arm64
+          rm -rf Payload ProjectDivaFT-iOS.ipa
+          mkdir -p Payload
+          cp -R "$app" Payload/
+          zip -qr ProjectDivaFT-iOS.ipa Payload
+          ls -lh ProjectDivaFT-iOS.ipa
+    artifacts:
+      - ProjectDivaFT-iOS.ipa

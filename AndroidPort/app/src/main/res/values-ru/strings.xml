@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Project Diva Future Tone</string>
+    <string name="start_rhythm_game">НАЧАТЬ РИТМ-ИГРУ</string>
+    <string name="files_browser_missing">Не найден файловый менеджер</string>
+    <string name="files_root">Project Diva FT — файлы игры</string>
+    <string name="preparing_song">Подготовка песни…</string>
+    <string name="audio_lost">Потерян аудиопоток — перезапустите игру</string>
+    <string name="video_prepare_failed">Не удалось подготовить видео: %1$s</string>
+    <string name="song_decode_failed">Не удалось декодировать музыку</string>
+    <string name="song_missing">Не найден чарт: %1$s</string>
+    <string name="song_open_failed">Не удалось открыть песню</string>
+    <string name="assets_missing">Отсутствуют ассеты dev_rom. Импортируйте ProjectDivaFT_Assets.zip в лаунчере.</string>
+    <string name="songs_prepare">Подготовка оформления песен…</string>
+    <string name="songs_shared_unavailable">Нет доступа к общим песням</string>
+    <string name="songs_install">Скопируйте пакет песен в %1$s (включая *_pv_db.txt)</string>
+    <string name="chart_start_failed">Не удалось запустить чарт</string>
+    <string name="shared_pack_open_failed">Не удалось открыть общий пакет песен</string>
+    <string name="shared_app_outdated">Обновите основное приложение для общего доступа к песням</string>
+    <string name="shared_file_missing">Не найден файл: %1$s</string>
+    <string name="file_save_failed">Не удалось сохранить: %1$s</string>
+    <string name="chart_import_failed">DSC не импортирован</string>
+    <string name="audio_open_failed">Не удалось открыть музыку: %1$s</string>
+    <string name="usm_missing">USM не найден: %1$s</string>
+    <string name="file_error">Ошибка файла</string>
+    <string name="native_audio_open_failed">Не удалось открыть нативный аудиопоток AAudio</string>
+    <string name="ogg_decode_failed">Не удалось декодировать OGG в PCM</string>
+
+    <!-- Material You Лаунчер -->
+</resources>
