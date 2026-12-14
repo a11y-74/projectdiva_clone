@@ -30,7 +30,7 @@ Song charts and music are likewise user-supplied via external mod / song packs (
 
 ## How to Install & Run
 
-### Android (Material You Launcher)
+### Android
 1. Install the **Project Diva FT** APK.
 2. Open launcher
 3. Under **Game assets (Required)**, tap **Import assets ZIP** and choose `ProjectDivaFT_Assets.zip` (or tap **Select assets folder** to point to your extracted folder).
