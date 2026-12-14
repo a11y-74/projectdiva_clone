@@ -1724,8 +1724,8 @@ namespace Comfy::Studio::Editor
 				EnsureCustomUiIcons(renderer);
 				const f32 cx = (screenLeft + screenRight) * 0.5f;
 				const f32 py = hud.TopOffset;
-				const f32 pw = 376.0f;
-				const f32 ph = 112.0f;
+				const f32 pw = 188.0f;
+				const f32 ph = 56.0f;
 				const f32 op = hud.PauseDoubleTapArmed ? 0.85f : 0.48f;
 				if (customPauseTex && !customPauseTex->MipMapsArray.empty() && !customPauseTex->MipMapsArray.front().empty())
 				{
@@ -2815,7 +2815,7 @@ namespace Comfy::Studio::Editor
 					: (point.x >= 755.0f && point.x <= 935.0f) ? 1 : 0;
 				for (int i = 0; i < 7; ++i)
 					visit(frontendFtOptionAet->GetScenes().front()->FindLayer(std::string("main_base_") + rows[i]), [&](const auto& obj) {
-						if (obj.SourceLayer->GetName().find("ps4_option_main_base") == 0) consider(obj, Kind::Option, i, vec2(0.0f), dir);
+						if (obj.SourceLayer->GetName().find("ps4_option_main_base") == 0) consider(obj, Kind::Option, i + (data.rendererOptions && data.optionCursor >= 7 ? 7 : 0), vec2(0.0f), dir);
 					});
 			} else if (data.mode == PortableDsc::FrontendMode::Customization && frontendFtOptionAet) {
 				const char* rows[] = { "sound", "img", "exp", "timing_easy", "timing", "save" };
@@ -3571,15 +3571,25 @@ namespace Comfy::Studio::Editor
 			if (const auto bg = scene->FindLayer(std::string("bg_") + suffix))
 				DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
 			const char* names[] = { "sound", "img", "exp", "timing_easy", "timing", "auto_save", "save" };
-			const char* labels[] = { "Language", "Control mode", "Visual theme", "Bgm volume", "Button sfx", "System sfx", "Timing offset" };
-			const std::string values[] = {
+			std::string labels[] = { "Language", "Control mode", "Visual theme", "Bgm volume", "Button sfx", "System sfx", "Timing offset" };
+			std::string values[] = {
 				data.language == PortableDsc::UiLanguage::Russian ? "Russian" : (data.language == PortableDsc::UiLanguage::Japanese ? "Japanese" : "English"),
 				!data.settings.tapMode ? "Standard" : (data.settings.classicControls ? "Classic" : "Tap mode"),
 				gameTheme == GameTheme::PS4FutureTone ? "Future tone" : gameTheme == GameTheme::PS4FutureSound ? "Future sound" : "Colorful tone",
 				std::to_string(data.settings.bgmVolume), std::to_string(data.settings.buttonVolume),
 				std::to_string(data.settings.seVolume), std::to_string(data.settings.timingCommonMs) + " ms"
 			};
-			const auto timing = scene->FindLayer("main_base_timing");
+			const bool rendererPage = data.rendererOptions && data.optionCursor >= 7;
+            const int selectedRow = data.optionCursor % 7;
+            if (rendererPage) {
+                labels[0] = "3D renderer"; values[0] = data.enable3d ? "On" : "Off";
+                labels[1] = "2D video"; values[1] = data.videoScaling == 0 ? "Fit (16:9)" : data.videoScaling == 1 ? "Fill proportionally" : "Stretch";
+                for (int index=0; index<5; ++index) {
+                    labels[index+2] = "Mod priority " + std::to_string(index+1);
+                    values[index+2] = index < int(data.mountLabels.size()) ? data.mountLabels[index] : "-";
+                }
+            }
+            const auto timing = scene->FindLayer("main_base_timing");
 			const auto comp = timing ? timing->GetCompItem() : nullptr;
 			const auto valueSlot = comp ? comp->FindLayer("p_opt_txt_timing_c") : nullptr;
 			const auto labelSlot = comp ? comp->FindLayer("ps4_option_main_txt_timing.pic") : nullptr;
@@ -3608,7 +3618,7 @@ namespace Comfy::Studio::Editor
 					parent.Origin = vec2(0);
 					Aet::Util::CombineTransforms(parent, offset);
 					rodinAt(values[row], offset, valueSlot && valueSlot->GetVideoItem() ? vec2(valueSlot->GetVideoItem()->Size) : vec2(obj.Video->Size), true);
-					if (row == data.optionCursor && data.showMobileNav) {
+					if (row == selectedRow && data.showMobileNav) {
 						auto leftArrowTf = offset; leftArrowTf.Position.x -= 158.0f;
 						auto rightArrowTf = offset; rightArrowTf.Position.x += 158.0f;
 						rodinAt("<", leftArrowTf, vec2(36.0f, 36.0f), true);
@@ -3616,7 +3626,7 @@ namespace Comfy::Studio::Editor
 					}
 					return true;
 				});
-				draw(std::string("main_base_") + names[row] + (row == data.optionCursor ? "_sel" : ""), row == data.optionCursor);
+				draw(std::string("main_base_") + names[row] + (row == selectedRow ? "_sel" : ""), row == selectedRow);
 			}
 			renderer.Aet().SetObjCallback({});
 			const vec4 hdrCol(0.105f, 0.105f, 0.115f, 0.96f);
@@ -3630,7 +3640,7 @@ namespace Comfy::Studio::Editor
 				// Localize top-left JP header title cleanly on the Future Tone header bar
 				renderer.Draw(Render::RenderCommand2D(vec2(78.0f, data.viewportTop + 4.0f), vec2(468.0f, 46.0f), hdrCol));
 				const char* optTitle = (data.language == PortableDsc::UiLanguage::Russian) ? "Настройки" : "Options";
-				rodinAt(optTitle, Transform2D(vec2(96.0f, data.viewportTop + 10.0f)), vec2(380.0f, 34.0f), false, vec3(1.0f));
+				rodinAt(data.rendererOptions ? (rendererPage ? "Options 2/2 - Up/Down" : "Options 1/2 - Up/Down") : optTitle, Transform2D(vec2(96.0f, data.viewportTop + 10.0f)), vec2(380.0f, 34.0f), false, vec3(1.0f));
 			}
 			// Credits card cleanly placed below Future Tone logo on bottom-right (matching user layout)
 			if (creditsTex && !creditsTex->MipMapsArray.empty() && !creditsTex->MipMapsArray.front().empty()) {

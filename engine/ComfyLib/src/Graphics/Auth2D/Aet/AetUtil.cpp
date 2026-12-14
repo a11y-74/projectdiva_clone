@@ -226,9 +226,11 @@ namespace Comfy::Graphics::Aet
 			const auto& parentLayerVideo = (parent->RenderOverride.LayerVideoNoParentTransform) ? *parent->LayerVideo : GetLayerVideo(*parent);
 
 			const Transform2D parentTransform = GetTransformAt(parentLayerVideo, frame);
-			outTransform.Position += parentTransform.Position - parentTransform.Origin;
-			outTransform.Rotation += parentTransform.Rotation;
-			outTransform.Scale *= parentTransform.Scale;
+			// Transform child anchors around the parent pivot. A parenting link
+			// inherits geometry only, unlike a nested composition.
+			const auto opacity = outTransform.Opacity;
+			CombineTransforms(parentTransform, outTransform);
+			outTransform.Opacity = opacity;
 
 			if (parentParent != nullptr && parentParent != parent)
 				ApplyParentTransform(outTransform, parentParent, frame, recursionCount);
@@ -260,7 +262,7 @@ namespace Comfy::Graphics::Aet
 
 				if (objCache.Video != nullptr && objCache.Video->Sources.size() > 1)
 				{
-					objCache.SpriteFrame = static_cast<i32>(glm::round((frame + layer.StartOffset) * layer.TimeScale * objCache.Video->FilesPerFrame));
+					objCache.SpriteFrame = static_cast<i32>(glm::round(((frame - layer.StartFrame) * layer.TimeScale + layer.StartOffset) * objCache.Video->FilesPerFrame));
 					objCache.SpriteFrame = Clamp(objCache.SpriteFrame, 0, static_cast<int>(objCache.Video->Sources.size()) - 1);
 				}
 				else

@@ -79,6 +79,10 @@ namespace Comfy::PortableDsc
 		i32 mainMenuCursor = 0;
 		i32 songCursor = 0;
 		i32 optionCursor = 0;
+        bool rendererOptions = false;
+        bool enable3d = true;
+        int videoScaling = 0;
+        std::vector<std::string> mountLabels;
 		i32 customCursor = 0;
 		i32 sortMode = 0; // 0 = Name, 1 = Difficulty, 2 = Chart
 		i32 selectedDifficulty = 3;
@@ -177,8 +181,8 @@ namespace Comfy::PortableDsc
 	inline bool HitTestTopCenterPauseButton(const AdaptiveViewport& vp, vec2 worldPt)
 	{
 		const f32 cx = (vp.left + vp.right) * 0.5f;
-		return worldPt.x >= (cx - 204.0f) && worldPt.x <= (cx + 204.0f) &&
-			worldPt.y >= vp.top && worldPt.y <= (vp.top + 130.0f);
+		return worldPt.x >= (cx - 102.0f) && worldPt.x <= (cx + 102.0f) &&
+			worldPt.y >= vp.top && worldPt.y <= (vp.top + 65.0f);
 	}
 
 	inline i32 AlphabetGroupForTitle(std::string_view title)

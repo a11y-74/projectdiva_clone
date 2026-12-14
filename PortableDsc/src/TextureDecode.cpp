@@ -234,25 +234,66 @@ namespace Comfy::PortableDsc
 
 	bool DecodeRGTC2Planes(const Graphics::Tex& tex, DecodedRG8& outYA, DecodedRG8& outCbCr)
 	{
-		if (tex.MipMapsArray.empty() || tex.MipMapsArray[0].size() < 2)
+		if (tex.MipMapsArray.empty() || tex.MipMapsArray[0].empty())
 			return false;
-		const auto& mipYA = tex.MipMapsArray[0][0];
-		const auto& mipCbCr = tex.MipMapsArray[0][1];
-		if (mipYA.Format != Graphics::TextureFormat::RGTC2 || mipCbCr.Format != Graphics::TextureFormat::RGTC2)
+		// Two layouts occur in the DIVA archives: both planes as consecutive mip levels of the
+		// first surface (mip0 = Y+A, mip1 = Cb+Cr), or the chroma plane as a second surface.
+		const Graphics::TexMipMap* mipYA = nullptr;
+		const Graphics::TexMipMap* mipCbCr = nullptr;
+		if (tex.MipMapsArray[0].size() >= 2)
+		{
+			mipYA = &tex.MipMapsArray[0][0];
+			mipCbCr = &tex.MipMapsArray[0][1];
+		}
+		else if (tex.MipMapsArray.size() >= 2 && !tex.MipMapsArray[1].empty())
+		{
+			mipYA = &tex.MipMapsArray[0][0];
+			mipCbCr = &tex.MipMapsArray[1][0];
+		}
+		else
+		{
 			return false;
-		if (!mipYA.Data || !mipCbCr.Data)
+		}
+		if (mipYA->Format != Graphics::TextureFormat::RGTC2 || mipCbCr->Format != Graphics::TextureFormat::RGTC2)
 			return false;
-		outYA.width = mipYA.Size.x;
-		outYA.height = mipYA.Size.y;
-		outCbCr.width = mipCbCr.Size.x;
-		outCbCr.height = mipCbCr.Size.y;
-		return DecodeBC5ToRG8(mipYA.Data.get(), mipYA.DataSize, outYA.width, outYA.height, outYA.rg) &&
-			DecodeBC5ToRG8(mipCbCr.Data.get(), mipCbCr.DataSize, outCbCr.width, outCbCr.height, outCbCr.rg);
+		if (!mipYA->Data || !mipCbCr->Data)
+			return false;
+		outYA.width = mipYA->Size.x;
+		outYA.height = mipYA->Size.y;
+		outCbCr.width = mipCbCr->Size.x;
+		outCbCr.height = mipCbCr->Size.y;
+		return DecodeBC5ToRG8(mipYA->Data.get(), mipYA->DataSize, outYA.width, outYA.height, outYA.rg) &&
+			DecodeBC5ToRG8(mipCbCr->Data.get(), mipCbCr->DataSize, outCbCr.width, outCbCr.height, outCbCr.rg);
+	}
+
+	bool DecodeBC5ToRGBA8(const Graphics::Tex& tex, DecodedRGBA8& out)
+	{
+		if (tex.MipMapsArray.empty() || tex.MipMapsArray[0].empty())
+			return false;
+		const auto& mip0 = tex.MipMapsArray[0][0];
+		if (mip0.Format != Graphics::TextureFormat::RGTC2 || !mip0.Data || mip0.Size.x <= 0 || mip0.Size.y <= 0)
+			return false;
+
+		std::vector<u8> rg;
+		if (!DecodeBC5ToRG8(mip0.Data.get(), mip0.DataSize, mip0.Size.x, mip0.Size.y, rg))
+			return false;
+
+		out.width = mip0.Size.x;
+		out.height = mip0.Size.y;
+		const size_t pixels = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
+		out.rgba.resize(pixels * 4);
+		for (size_t k = 0; k < pixels; ++k)
+		{
+			out.rgba[k * 4 + 0] = rg[k * 2 + 0];
+			out.rgba[k * 4 + 1] = rg[k * 2 + 1];
+			out.rgba[k * 4 + 2] = 255;
+			out.rgba[k * 4 + 3] = 255;
+		}
+		return true;
 	}
 
 	bool DecodeTexToRGBA8(const Graphics::Tex& tex, DecodedRGBA8& out)
-	{
-		using F = Graphics::TextureFormat;
+	{		using F = Graphics::TextureFormat;
 		if (tex.MipMapsArray.empty() || tex.MipMapsArray[0].empty())
 			return false;
 		const auto& mip0 = tex.MipMapsArray[0][0];

@@ -1,6 +1,6 @@
 # Project Diva FT
 
-An open-source multi-platform rhythm game engine and portable client (**Windows PC**, **Android**, and **iOS / iPadOS**) built on top of GPLv3 ComfyEngine / ComfyStudio gameplay mechanics with Future Tone UI support, Tap Mode, Classic Mode, Click Between Frames (CBF) input timing, and full controller support.
+An open-source multi-platform rhythm game engine and portable client (**Windows PC**, **Android**, and **iOS / iPadOS**) built on top of GPLv3 ComfyEngine / ComfyStudio gameplay mechanics with Future Tone UI support, Tap Mode, Classic Mode and full controller support.
 
 ---
 
@@ -24,7 +24,6 @@ Song charts and music are likewise user-supplied via external mod / song packs (
   - **Classic Mode** (dual-cluster gamepad touch layout with independent left/right cluster glow & diagonal combo zones)
   - **Standard Mode** (automatically enabled at startup when a controller is detected, switchable anytime in Options)
 - **Controller & Trigger Mapping**: Full gamepad support on PC, Android, and iOS, including configurable `L1 / R1 / L2 / R2` trigger binds saved in settings.
-- **Click Between Frames (CBF)** sub-frame input timestamping and strict audio-master PV synchronization (MP4 and VP9 `.usm`).
 - **Customization**: Note & tap icon styles, button/slide/chain SFX presets, tap pad opacity, and controller trigger binds — all persisted across restarts.
 
 ---
@@ -33,7 +32,7 @@ Song charts and music are likewise user-supplied via external mod / song packs (
 
 ### Android (Material You Launcher)
 1. Install the **Project Diva FT** APK.
-2. Open the app — the built-in **Material You launcher** will greet you.
+2. Open launcher
 3. Under **Game assets (Required)**, tap **Import assets ZIP** and choose `ProjectDivaFT_Assets.zip` (or tap **Select assets folder** to point to your extracted folder).
 4. Under **Mods & song packs**, tap **Select mods folder** (or **Import mods ZIP**) to add your song packs.
 5. Tap **Launch Project Diva FT**.

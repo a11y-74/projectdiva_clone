@@ -1,3 +1,5 @@
+#include <atomic>
+#include "Diva3DPvPlayer.h"
 #include "PlaySession.h"
 #include "ChartImport.h"
 #include "PortableComfyPlatform.h"
@@ -33,6 +35,11 @@ namespace
     bool vocalActive = true;
 
     std::shared_ptr<Comfy::Android::Gles3Render2DBackend> renderBackend;
+    Comfy::Diva3D::Diva3DPvPlayer pv3d;
+    std::string pv3dRoot, pv3dChart;
+    int pendingPv3d = -1;
+    bool pv3dAttempted = false;
+    std::atomic<bool> pv3dPrepared{true};
     std::unique_ptr<Comfy::Render::Renderer2D> renderer;
     std::unique_ptr<Comfy::Studio::Editor::TargetRenderHelper> renderHelper;
     std::unique_ptr<Comfy::Studio::Editor::TargetRenderHelperEx> renderHelperEx;
@@ -848,6 +855,11 @@ Java_org_comfy_port_MainActivity_loadGame(JNIEnv* env, jobject, jbyteArray input
         std::move(pairs), selected ? selected->displayTitle : nameInfo.title,
         selected ? selected->difficulty : static_cast<i32>(nameInfo.difficulty), duration);
     currentChartSongOffset = imported.songOffset.TotalSeconds();
+    pv3dAttempted = false;
+    pv3dPrepared.store(false);
+    pendingPv3d = selected ? selected->pvId : -1;
+    pv3dRoot = selected ? selected->artworkRoot : std::string();
+    pv3dChart = scriptName;
     pauseTapArmed = false;
     const double installedAudioDur = Comfy::Android::LastInstalledSongDurationSeconds();
     if (installedAudioDur > 0.0)
@@ -1308,6 +1320,7 @@ Java_org_comfy_port_MainActivity_renderSurfaceCreated(JNIEnv*, jobject)
 {
     std::lock_guard<std::mutex> lock(gameMutex);
     FreeClassicIcons();
+    pv3d.DestroyGL();
     if (renderBackend)
         renderBackend->DestroyGL();
 
@@ -1358,6 +1371,7 @@ Java_org_comfy_port_MainActivity_renderSurfaceDestroyed(JNIEnv*, jobject)
     renderHelper.reset();
     renderTarget.reset();
     renderer.reset();
+    pv3d.DestroyGL();
     if (renderBackend)
     {
         renderBackend->DestroyGL();
@@ -1381,7 +1395,28 @@ Java_org_comfy_port_MainActivity_renderDrawFrame(JNIEnv*, jobject, jboolean draw
 
     renderCamera.ProjectionSize = vec2(static_cast<f32>(surfaceWidth), static_cast<f32>(surfaceHeight));
     renderCamera.CenterAndZoomToFit(vec2(1920.0f, 1080.0f));
-    renderTarget->Param.Clear = true;
+    bool rendered3d = false;
+    if ((menuScreen == 4 || menuScreen == 5) && game && !game->Frame().resultMenu.active) {
+        if (!pv3dAttempted) {
+            pv3dAttempted = true;
+            pv3d.UnloadPV();
+            pv3d.SetShaderCacheDirectory(pv3dRoot+"/.shader_cache");
+            pv3d.SetRomRoots({pv3dRoot});
+            if (pendingPv3d >= 0 && pv3d.Has3DPv(pendingPv3d,pv3dRoot,true)) {
+                if (pv3d.IsInitialized() || pv3d.InitGL(surfaceWidth,surfaceHeight,renderBackend,renderer.get())) {
+                    pv3d.SetRomRoots({pv3dRoot});
+                    pv3d.LoadPV(pendingPv3d,pv3dRoot,pv3dChart);
+                }
+            }
+            pv3dPrepared.store(true);
+        }
+        if (menuScreen == 4 && pv3d.IsLoaded()) {
+            pv3d.RenderAtSongTime(game->PlaybackTime()+currentChartSongOffset,surfaceWidth,surfaceHeight);
+            renderBackend->SetViewport(surfaceWidth,surfaceHeight);
+            rendered3d = true;
+        }
+    }
+    renderTarget->Param.Clear = !rendered3d;
     renderTarget->Param.ClearColor = vec4(0.0f, 0.0f, 0.0f, 0.0f);
 
     renderer->Begin(renderCamera, *renderTarget);
@@ -1401,7 +1436,7 @@ Java_org_comfy_port_MainActivity_renderDrawFrame(JNIEnv*, jobject, jboolean draw
             std::chrono::duration<double>(std::chrono::steady_clock::now() - lastPauseTapTime).count() <= 0.45;
         // Pass 1: Background -> Tap/Classic Touch Controls (UNDERNEATH chart notes!) -> Chart Notes/Trails/Buttons
         Comfy::PortableDsc::RenderPlaySessionFrame(
-            *game, *renderer, *renderHelper, *renderHelperEx, drawBackground == JNI_TRUE,
+            *game, *renderer, *renderHelper, *renderHelperEx, !rendered3d && drawBackground == JNI_TRUE,
             [&](Comfy::Render::Renderer2D& target) {
                 if (!game->Frame().resultMenu.active)
                     Comfy::PortableDsc::DrawGameplayTouchControls(target, *renderHelper, hud);
@@ -1418,4 +1453,10 @@ Java_org_comfy_port_MainActivity_renderDrawFrame(JNIEnv*, jobject, jboolean draw
         Comfy::PortableDsc::RenderPlaySessionPauseOverlay(*game, *renderer, *renderHelper, vp);
     }
     renderer->End();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_comfy_port_MainActivity_renderPrepared(JNIEnv*, jobject)
+{
+    return pv3dPrepared.load() ? JNI_TRUE : JNI_FALSE;
 }

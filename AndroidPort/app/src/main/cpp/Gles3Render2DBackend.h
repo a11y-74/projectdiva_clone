@@ -18,7 +18,7 @@ namespace Comfy::Android
 
 		void InitGL();
 		void DestroyGL();
-		void SetViewport(i32 width, i32 height);
+		void SetViewport(i32 width, i32 height) override;
 
 		void UploadTexture(const Graphics::Tex& tex) override;
 		void FreeTexture(const Graphics::Tex* tex) override;

@@ -20,6 +20,7 @@ namespace Comfy::PortableDsc
         std::string music, lyricsAuthor, illustrator;
         double previewStart = -1.0;
         double previewDuration = 25.0;
+        bool isBaseGamePack = false;
         std::array<ModChart, 5> charts;
         std::map<int, std::string> lyrics, lyricsEnglish;
         std::vector<AlternateSong> alternateSongs;

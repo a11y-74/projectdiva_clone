@@ -17,7 +17,7 @@ VideoQuad::~VideoQuad() {
     if (vao_) glDeleteVertexArrays(1, &vao_);
     if (program_) glDeleteProgram(program_);
 }
-void VideoQuad::Draw(GLuint texture, int vw, int vh, int sw, int sh, bool fill) {
+void VideoQuad::Draw(GLuint texture, int vw, int vh, int sw, int sh, int mode) {
     if (!texture || vw <= 0 || vh <= 0 || sw <= 0 || sh <= 0) return;
     if (!program_) {
         GLuint v = Shader(GL_VERTEX_SHADER, R"(#version 300 es
@@ -45,9 +45,9 @@ void VideoQuad::Draw(GLuint texture, int vw, int vh, int sw, int sh, bool fill) 
     }
     const float videoAspect = float(vw) / vh;
     const float screenAspect = float(sw) / sh;
-    const float x = fill ? std::max(1.0f, videoAspect / screenAspect)
+    const float x = mode == 2 ? 1.0f : mode == 1 ? std::max(1.0f, videoAspect / screenAspect)
                          : std::min(1.0f, videoAspect / screenAspect);
-    const float y = fill ? std::max(1.0f, screenAspect / videoAspect)
+    const float y = mode == 2 ? 1.0f : mode == 1 ? std::max(1.0f, screenAspect / videoAspect)
                          : std::min(1.0f, screenAspect / videoAspect);
     // The PV is centred exactly like the 1920x1080 chart stage it sits behind,
     // so notes stay over the video on a 4:3 display.

@@ -1,0 +1,352 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>15.0</VCProjectVersion>
+    <ProjectGuid>{7225CA33-8C76-4169-B50E-537DE61175F2}</ProjectGuid>
+    <RootNamespace>ComfyStudio</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.17763.0</WindowsTargetPlatformVersion>
+    <ProjectName>ComfyStudio</ProjectName>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v141</PlatformToolset>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v141</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <OutDir>$(SolutionDir)$(ProjectName)\bin\$(Platform)-$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)$(ProjectName)\bin-int\$(Platform)-$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <OutDir>$(SolutionDir)$(ProjectName)\bin\$(Platform)-$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)$(ProjectName)\bin-int\$(Platform)-$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>Disabled</Optimization>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(ProjectDir)src;$(SolutionDir)ComfyLib\src;$(SolutionDir)ComfyEngine\src;$(SolutionDir)Dependencies\glm\include;$(SolutionDir)Dependencies\stb\include;$(SolutionDir)Dependencies\rapidjson\include;$(SolutionDir)Dependencies\iconfont\include;$(SolutionDir)Dependencies\discord_game_sdk\include</AdditionalIncludeDirectories>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableParallelCodeGeneration>true</EnableParallelCodeGeneration>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <ForcedIncludeFiles>
+      </ForcedIncludeFiles>
+      <PreprocessorDefinitions>GLM_FORCE_DEPTH_ZERO_TO_ONE;COMFY_D3D11;COMFY_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <RuntimeTypeInfo>false</RuntimeTypeInfo>
+      <OmitFramePointers>false</OmitFramePointers>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+      <BufferSecurityCheck>true</BufferSecurityCheck>
+      <StringPooling>true</StringPooling>
+      <SDLCheck>true</SDLCheck>
+      <ExceptionHandling>false</ExceptionHandling>
+      <AdditionalOptions>-D_HAS_EXCEPTIONS=0 -D_STATIC_CPPLIB %(AdditionalOptions)</AdditionalOptions>
+      <DisableSpecificWarnings>4201;4458;4100</DisableSpecificWarnings>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>dxguid.lib;d3d11.lib;d3dcompiler.lib;dinput8.lib;Shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+    <PreBuildEvent>
+      <Command>$(SolutionDir)ComfyVersion\build\build.bat</Command>
+      <Message>Generating BuildVersion header file...</Message>
+    </PreBuildEvent>
+    <PostBuildEvent>
+      <Command>$(SolutionDir)ComfyData\build\build.bat</Command>
+    </PostBuildEvent>
+    <PostBuildEvent>
+      <Message>Building comfy data archive...</Message>
+    </PostBuildEvent>
+    <FxCompile>
+      <VariableName>%(Filename)_Bytecode</VariableName>
+    </FxCompile>
+    <FxCompile>
+      <HeaderFileOutput>$(ProjectDir)src\Graphics\D3D11\Shader\Bytecode\Intermediate\DXBC-Debug\%(Filename).h</HeaderFileOutput>
+      <ShaderModel>4.0</ShaderModel>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <PreprocessorDefinitions>COMFY_DEBUG=1</PreprocessorDefinitions>
+      <ObjectFileOutput />
+      <EntryPointName>XX_main</EntryPointName>
+      <AdditionalIncludeDirectories>
+      </AdditionalIncludeDirectories>
+    </FxCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(ProjectDir)src;$(SolutionDir)ComfyLib\src;$(SolutionDir)ComfyEngine\src;$(SolutionDir)Dependencies\glm\include;$(SolutionDir)Dependencies\stb\include;$(SolutionDir)Dependencies\rapidjson\include;$(SolutionDir)Dependencies\iconfont\include;$(SolutionDir)Dependencies\discord_game_sdk\include</AdditionalIncludeDirectories>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableParallelCodeGeneration>true</EnableParallelCodeGeneration>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <ForcedIncludeFiles>
+      </ForcedIncludeFiles>
+      <PreprocessorDefinitions>GLM_FORCE_DEPTH_ZERO_TO_ONE;COMFY_D3D11;COMFY_RELEASE;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <StringPooling>true</StringPooling>
+      <RuntimeTypeInfo>false</RuntimeTypeInfo>
+      <OmitFramePointers>true</OmitFramePointers>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <BufferSecurityCheck>false</BufferSecurityCheck>
+      <ExceptionHandling>false</ExceptionHandling>
+      <AdditionalOptions>-D_HAS_EXCEPTIONS=0 -D_STATIC_CPPLIB %(AdditionalOptions)</AdditionalOptions>
+      <DisableSpecificWarnings>4201;4458;4100</DisableSpecificWarnings>
+    </ClCompile>
+    <Link>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+      <AdditionalDependencies>dxguid.lib;d3d11.lib;d3dcompiler.lib;dinput8.lib;Shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalOptions>/pdbaltpath:%_PDB% %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+    <PreBuildEvent>
+      <Command>$(SolutionDir)ComfyVersion\build\build.bat</Command>
+      <Message>Generating BuildVersion header file...</Message>
+    </PreBuildEvent>
+    <PostBuildEvent>
+      <Command>$(SolutionDir)ComfyData\build\build.bat</Command>
+    </PostBuildEvent>
+    <PostBuildEvent>
+      <Message>Building comfy data archive...</Message>
+    </PostBuildEvent>
+    <FxCompile>
+      <VariableName>%(Filename)_Bytecode</VariableName>
+    </FxCompile>
+    <FxCompile>
+      <HeaderFileOutput>$(ProjectDir)src\Graphics\D3D11\Shader\Bytecode\Intermediate\DXBC-Release\%(Filename).h</HeaderFileOutput>
+      <ShaderModel>4.0</ShaderModel>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <PreprocessorDefinitions>COMFY_RELEASE=1</PreprocessorDefinitions>
+      <ObjectFileOutput />
+      <EntryPointName>XX_main</EntryPointName>
+      <AdditionalIncludeDirectories>
+      </AdditionalIncludeDirectories>
+    </FxCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src\Core\ComfyStudioDiscord.cpp" />
+    <ClCompile Include="src\DataTest\MovieTestWindow.cpp" />
+    <ClCompile Include="src\Editor\Aet\AetEditor.cpp" />
+    <ClCompile Include="src\Editor\Aet\Core\AetInspector.cpp" />
+    <ClCompile Include="src\Editor\Aet\Core\AetTreeView.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\AetRenderWindow.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\ObjectMousePicker.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\Tools\AetTool.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\Tools\HandTool.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\Tools\MoveTool.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\Tools\RotateTool.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\Tools\ScaleTool.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\Tools\TransformBox.cpp" />
+    <ClCompile Include="src\Editor\Aet\RenderWindow\Tools\TransformTool.cpp" />
+    <ClCompile Include="src\Editor\Aet\Timeline\AetTimeline.cpp" />
+    <ClCompile Include="src\Editor\Aet\Timeline\AetTimelineController.cpp" />
+    <ClCompile Include="src\Editor\Aet\Timeline\KeyFrameRenderer.cpp" />
+    <ClCompile Include="src\Editor\Chart\BPMCalculatorWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\ChartEditorSettingsWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\ChartMoviePlaybackController.cpp" />
+    <ClCompile Include="src\Editor\Chart\ChartPropertiesWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\ClipboardHelper.cpp" />
+    <ClCompile Include="src\Editor\Chart\FileFormat\ComfyStudioChartFile.cpp" />
+    <ClCompile Include="src\Editor\Chart\FileFormat\PJEFile.cpp" />
+    <ClCompile Include="src\Editor\Chart\Gameplay\PlayTestCore.cpp" />
+    <ClCompile Include="src\Editor\Chart\Gameplay\PlayTestWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\PresetWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\PVScript\PVScriptExportWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\PVScript\PVScriptImportWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\PVScript\PVScriptUtil.cpp" />
+    <ClCompile Include="src\Editor\Chart\RenderWindow\TargetGuiDrawUtil.cpp" />
+    <ClCompile Include="src\Editor\Chart\RenderWindow\TargetRenderHelper.cpp" />
+    <ClCompile Include="src\Editor\Chart\RenderWindow\TargetRenderHelperEx.cpp" />
+    <ClCompile Include="src\Editor\Chart\RenderWindow\Tools\TargetBoxSelectionTool.cpp" />
+    <ClCompile Include="src\Editor\Chart\RenderWindow\Tools\TargetPositionTool.cpp" />
+    <ClCompile Include="src\Editor\Chart\RenderWindow\Tools\TargetPathTool.cpp" />
+    <ClCompile Include="src\Editor\Chart\RenderWindow\Tools\TargetTool.cpp" />
+    <ClCompile Include="src\Editor\Chart\TargetInspector.cpp" />
+    <ClCompile Include="src\Editor\Chart\TargetPropertyPresets.cpp" />
+    <ClCompile Include="src\Editor\Chart\Timeline\TimelineMetronome.cpp" />
+    <ClCompile Include="src\Editor\Chart\Timeline\TimelineRenderHelper.cpp" />
+    <ClCompile Include="src\Editor\Common\AsyncLoadedImageFile.cpp" />
+    <ClCompile Include="src\Editor\Common\CameraController3D.cpp" />
+    <ClCompile Include="src\Editor\Chart\ChartEditor.cpp" />
+    <ClCompile Include="src\Editor\Chart\SyncWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\SortedTargetList.cpp" />
+    <ClCompile Include="src\Editor\Chart\RenderWindow\TargetRenderWindow.cpp" />
+    <ClCompile Include="src\Editor\Chart\SortedTempoMap.cpp" />
+    <ClCompile Include="src\Editor\Chart\Timeline\TargetTimeline.cpp" />
+    <ClCompile Include="src\Editor\Common\ButtonSoundController.cpp" />
+    <ClCompile Include="src\Editor\Common\CameraController2D.cpp" />
+    <ClCompile Include="src\Editor\Common\RecentFilesList.cpp" />
+    <ClCompile Include="src\Editor\Common\SoundEffectManager.cpp" />
+    <ClCompile Include="src\Editor\Common\UndoHistoryWindow.cpp" />
+    <ClCompile Include="src\Editor\Core\EditorManager.cpp" />
+    <ClCompile Include="src\Editor\PV\CameraAxisIndication.cpp" />
+    <ClCompile Include="src\Editor\PV\ExternalProcess.cpp" />
+    <ClCompile Include="src\Editor\PV\MaterialEditor.cpp" />
+    <ClCompile Include="src\Editor\PV\SceneEditor.cpp" />
+    <ClCompile Include="src\Editor\PV\SceneRenderWindow.cpp" />
+    <ClCompile Include="src\Editor\Timeline\FrameTimeline.cpp" />
+    <ClCompile Include="src\Editor\Timeline\TimelineBase.cpp" />
+    <ClCompile Include="src\Editor\Timeline\TimelineScrollbar.cpp" />
+    <ClCompile Include="src\Core\ComfyStudioSettings.cpp" />
+    <ClCompile Include="src\CLI\CommandLine.cpp" />
+    <ClCompile Include="src\CLI\CommandLineOption.cpp" />
+    <ClCompile Include="src\DataTest\IconTestWindow.cpp" />
+    <ClCompile Include="src\License\LicenseWindow.cpp" />
+    <ClCompile Include="src\DataTest\InputTestWindow.cpp" />
+    <ClCompile Include="src\DataTest\AudioTestWindow.cpp" />
+    <ClCompile Include="src\Core\ComfyStudioApplication.cpp" />
+    <ClCompile Include="src\EntryPoint.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Core\ComfyStudioDiscord.h" />
+    <ClInclude Include="src\DataTest\MovieTestWindow.h" />
+    <ClInclude Include="src\Editor\Aet\AetCommands.h" />
+    <ClInclude Include="src\Editor\Aet\AetEditor.h" />
+    <ClInclude Include="src\Editor\Aet\AetIcons.h" />
+    <ClInclude Include="src\Editor\Aet\AetSelection.h" />
+    <ClInclude Include="src\Editor\Aet\Core\AetContentView.h" />
+    <ClInclude Include="src\Editor\Aet\Core\AetInspector.h" />
+    <ClInclude Include="src\Editor\Aet\Core\AetTreeView.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\AetRenderPreviewData.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\AetRenderWindow.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\ObjectMousePicker.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\Tools\AetTool.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\Tools\HandTool.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\Tools\MoveTool.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\Tools\RotateTool.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\Tools\ScaleTool.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\Tools\TransformBox.h" />
+    <ClInclude Include="src\Editor\Aet\RenderWindow\Tools\TransformTool.h" />
+    <ClInclude Include="src\Editor\Aet\Timeline\AetTimeline.h" />
+    <ClInclude Include="src\Editor\Aet\Timeline\AetTimelineController.h" />
+    <ClInclude Include="src\Editor\Aet\Timeline\KeyFrameRenderer.h" />
+    <ClInclude Include="src\Editor\Chart\BPMCalculatorWindow.h" />
+    <ClInclude Include="src\Editor\Chart\BPMTapCalculator.h" />
+    <ClInclude Include="src\Editor\Chart\ChartCommands.h" />
+    <ClInclude Include="src\Editor\Chart\ChartEditorSettingsWindow.h" />
+    <ClInclude Include="src\Editor\Chart\ChartMoviePlaybackController.h" />
+    <ClInclude Include="src\Editor\Chart\ChartPropertiesWindow.h" />
+    <ClInclude Include="src\Editor\Chart\ClipboardHelper.h" />
+    <ClInclude Include="src\Editor\Chart\FileFormat\ComfyStudioChartFile.h" />
+    <ClInclude Include="src\Editor\Chart\FileFormat\PJEFile.h" />
+    <ClInclude Include="src\Editor\Chart\Gameplay\PlayTestWindow.h" />
+    <ClInclude Include="src\Editor\Chart\Gameplay\PlayTestCore.h" />
+    <ClInclude Include="src\Editor\Chart\HitEvaluation.h" />
+    <ClInclude Include="src\Editor\Chart\PresetWindow.h" />
+    <ClInclude Include="src\Editor\Chart\PVScript\PVScriptExportWindow.h" />
+    <ClInclude Include="src\Editor\Chart\PVScript\PVScriptImportWindow.h" />
+    <ClInclude Include="src\Editor\Chart\PVScript\PVScriptUtil.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\TargetGrid.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\TargetGuiDrawUtil.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\TargetRenderHelper.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\TargetRenderHelperEx.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\Tools\CardinalDirection.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\Tools\TargetBoxSelectionTool.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\Tools\TargetPathTool.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\Tools\TargetTool.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\Tools\TargetPositionTool.h" />
+    <ClInclude Include="src\Editor\Chart\TargetInspector.h" />
+    <ClInclude Include="src\Editor\Chart\TargetPropertyPresets.h" />
+    <ClInclude Include="src\Editor\Chart\TargetPropertyRules.h" />
+    <ClInclude Include="src\Editor\Chart\Timeline\TimelineMetronome.h" />
+    <ClInclude Include="src\Editor\Chart\Timeline\TimelineRenderHelper.h" />
+    <ClInclude Include="src\Editor\Common\AsyncLoadedImageFile.h" />
+    <ClInclude Include="src\Editor\Common\CameraController3D.h" />
+    <ClInclude Include="src\Editor\Chart\Chart.h" />
+    <ClInclude Include="src\Editor\Chart\ChartEditor.h" />
+    <ClInclude Include="src\Editor\Chart\SyncWindow.h" />
+    <ClInclude Include="src\Editor\Chart\SortedTargetList.h" />
+    <ClInclude Include="src\Editor\Chart\RenderWindow\TargetRenderWindow.h" />
+    <ClInclude Include="src\Editor\Chart\SortedTempoMap.h" />
+    <ClInclude Include="src\Editor\Chart\Timeline\TargetTimeline.h" />
+    <ClInclude Include="src\Editor\Chart\BeatTick.h" />
+    <ClInclude Include="src\Editor\Common\ButtonSoundController.h" />
+    <ClInclude Include="src\Editor\Common\CameraController2D.h" />
+    <ClInclude Include="src\Editor\Common\CheckerboardGrid.h" />
+    <ClInclude Include="src\Editor\Common\RecentFilesList.h" />
+    <ClInclude Include="src\Editor\Common\SfxArchive.h" />
+    <ClInclude Include="src\Editor\Common\SoundEffectManager.h" />
+    <ClInclude Include="src\Editor\Common\UndoHistoryWindow.h" />
+    <ClInclude Include="src\Editor\Core\EditorManager.h" />
+    <ClInclude Include="src\Editor\Core\IEditorComponent.h" />
+    <ClInclude Include="src\Editor\Core\IFileDropReceiver.h" />
+    <ClInclude Include="src\Editor\Core\Theme.h" />
+    <ClInclude Include="src\Editor\PV\CameraAxisIndication.h" />
+    <ClInclude Include="src\Editor\PV\CharaTest.h" />
+    <ClInclude Include="src\Editor\PV\Debug.h" />
+    <ClInclude Include="src\Editor\PV\ExternalProcess.h" />
+    <ClInclude Include="src\Editor\PV\MaterialEditor.h" />
+    <ClInclude Include="src\Editor\PV\SceneEditor.h" />
+    <ClInclude Include="src\Editor\PV\SceneGraph.h" />
+    <ClInclude Include="src\Editor\PV\SceneRenderWindow.h" />
+    <ClInclude Include="src\Editor\PV\StageTest.h" />
+    <ClInclude Include="src\Editor\Timeline\FrameTimeline.h" />
+    <ClInclude Include="src\Editor\Timeline\TimelineBase.h" />
+    <ClInclude Include="src\Editor\Timeline\TimelineFrame.h" />
+    <ClInclude Include="src\Editor\Timeline\TimelineScrollbar.h" />
+    <ClInclude Include="src\Core\ComfyStudioSettings.h" />
+    <ClInclude Include="src\CLI\CommandLine.h" />
+    <ClInclude Include="src\CLI\CommandLineOption.h" />
+    <ClInclude Include="src\Version\BuildConfiguration.h" />
+    <ClInclude Include="src\Version\BuildVersion.h" />
+    <ClInclude Include="res\resource.h" />
+    <ClInclude Include="src\DataTest\IconTestWindow.h" />
+    <ClInclude Include="src\License\LicenseWindow.h" />
+    <ClInclude Include="src\DataTest\InputTestWindow.h" />
+    <ClInclude Include="src\DataTest\AudioTestWindow.h" />
+    <ClInclude Include="src\Core\BaseWindow.h" />
+    <ClInclude Include="src\Core\ComfyStudioApplication.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="res\ComfyStudio.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="res\ComfyIcon.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ComfyEngine\ComfyEngine.vcxproj">
+      <Project>{d4459561-4b36-48e0-ac0c-e57900ed4782}</Project>
+    </ProjectReference>
+    <ProjectReference Include="..\ComfyLib\ComfyLib.vcxproj">
+      <Project>{48bdf554-973b-4b4c-8da6-bbab03216cba}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>

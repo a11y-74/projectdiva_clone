@@ -14,10 +14,10 @@ namespace Comfy::PortableDsc
 
 		bool InitGL();
 		void DestroyGL();
-		void SetViewport(i32 width, i32 height);
+		void SetViewport(i32 width, i32 height) override;
 
-		void DrawVideoBackground(const Render::Camera2D& camera, const u8* bgraPixels, i32 width, i32 height, bool flipY, bool fresh = true);
-		void DrawVideoBackgroundNv12(const Render::Camera2D& camera, const u8* nv12Bytes, i32 width, i32 height, bool bt709, bool fullRange, bool flipY, bool fresh = true);
+		void DrawVideoBackground(const Render::Camera2D& camera, const u8* bgraPixels, i32 width, i32 height, bool flipY, bool fresh = true, int scaling = 0);
+		void DrawVideoBackgroundNv12(const Render::Camera2D& camera, const u8* nv12Bytes, i32 width, i32 height, bool bt709, bool fullRange, bool flipY, bool fresh = true, int scaling = 0);
 
 		void UploadTexture(const Graphics::Tex& tex) override;
 		void FreeTexture(const Graphics::Tex* tex) override;

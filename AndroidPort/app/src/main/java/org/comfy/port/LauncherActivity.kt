@@ -271,6 +271,20 @@ class LauncherActivity : AppCompatActivity() {
         modsInner.addView(modsHierarchyContainer, LinearLayout.LayoutParams(-1, -2))
 
         // ---- Primary CTA: Launch Project Diva FT ----
+        container.addView(makeTonalButton("Check 3D compatibility") {
+            Thread {
+                val result = runCatching { GraphicsCheck.run() }.getOrElse { "Graphics check failed." }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed)
+                        androidx.appcompat.app.AlertDialog.Builder(this)
+                            .setTitle("3D compatibility")
+                            .setMessage(result)
+                            .setPositiveButton("OK", null)
+                            .show()
+                }
+            }.start()
+        })
+        container.addView(makeTonalButton("Settings") { showLauncherSettings() })
         launchButton = MaterialButton(this).apply {
             text = getString(R.string.launcher_btn_launch)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
@@ -540,6 +554,37 @@ class LauncherActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun showLauncherSettings() {
+        val prefs = getSharedPreferences("project_diva_ft_launcher", MODE_PRIVATE)
+        val modes = arrayOf("Fit (16:9)", "Fill proportionally", "Stretch to screen")
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("2D video scaling")
+            .setSingleChoiceItems(modes, prefs.getInt("video_scale", 0)) { dialog, selected ->
+                prefs.edit().putInt("video_scale", selected).apply()
+                dialog.dismiss()
+            }
+            .setNeutralButton("Mod order") { _, _ -> showModOrder() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showModOrder() {
+        val root = LauncherPrefs.defaultModsDir(this)
+        val order = java.io.File(root, "order.txt")
+        val installed = LauncherPrefs.scanInstalledMods(root).map { it.name }
+        val names = ((if (order.isFile) order.readLines() else emptyList()) + installed)
+            .distinct().filter { it in installed }.toMutableList()
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Mod order (select to move to top)")
+            .setItems(names.toTypedArray()) { _, index ->
+                names.add(0, names.removeAt(index))
+                runCatching { order.writeText(names.joinToString("\n", postfix = "\n")) }
+                    .onFailure { android.widget.Toast.makeText(this, "Could not save mod order", android.widget.Toast.LENGTH_LONG).show() }
+            }
+            .setNegativeButton("Done", null)
+            .show()
     }
 
     private fun onLaunchClicked() {

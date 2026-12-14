@@ -1,0 +1,133 @@
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:28:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   28 |         class StrDB final : public BinaryDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:25:24: note: unimplemented pure virtual method 'Read' in 'StrDB'
+   25 |                 virtual StreamResult Read(StreamReader& reader) = 0;
+      |                                      ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:34:24: note: unimplemented pure virtual method 'Write' in 'StrDB'
+   34 |                 virtual StreamResult Write(StreamWriter& writer) = 0;
+      |                                      ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:29:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   29 |         class ObjDB final : public BinaryDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:25:24: note: unimplemented pure virtual method 'Read' in 'ObjDB'
+   25 |                 virtual StreamResult Read(StreamReader& reader) = 0;
+      |                                      ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:34:24: note: unimplemented pure virtual method 'Write' in 'ObjDB'
+   34 |                 virtual StreamResult Write(StreamWriter& writer) = 0;
+      |                                      ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:30:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   30 |         class BoneDB final : public BinaryDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:25:24: note: unimplemented pure virtual method 'Read' in 'BoneDB'
+   25 |                 virtual StreamResult Read(StreamReader& reader) = 0;
+      |                                      ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:34:24: note: unimplemented pure virtual method 'Write' in 'BoneDB'
+   34 |                 virtual StreamResult Write(StreamWriter& writer) = 0;
+      |                                      ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:31:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   31 |         class StageDB final : public BinaryDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:25:24: note: unimplemented pure virtual method 'Read' in 'StageDB'
+   25 |                 virtual StreamResult Read(StreamReader& reader) = 0;
+      |                                      ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:34:24: note: unimplemented pure virtual method 'Write' in 'StageDB'
+   34 |                 virtual StreamResult Write(StreamWriter& writer) = 0;
+      |                                      ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:32:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   32 |         class Auth3DDB final : public TextDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:44:16: note: unimplemented pure virtual method 'Parse' in 'Auth3DDB'
+   44 |                 virtual void Parse(const u8* buffer, size_t bufferSize) = 0;
+      |                              ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:33:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   33 |         class GmChrItemDB final : public TextDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:44:16: note: unimplemented pure virtual method 'Parse' in 'GmChrItemDB'
+   44 |                 virtual void Parse(const u8* buffer, size_t bufferSize) = 0;
+      |                              ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:34:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   34 |         class GmCstmItemDB final : public TextDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:44:16: note: unimplemented pure virtual method 'Parse' in 'GmCstmItemDB'
+   44 |                 virtual void Parse(const u8* buffer, size_t bufferSize) = 0;
+      |                              ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:35:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   35 |         class GmModuleDB final : public TextDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:44:16: note: unimplemented pure virtual method 'Parse' in 'GmModuleDB'
+   44 |                 virtual void Parse(const u8* buffer, size_t bufferSize) = 0;
+      |                              ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:36:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   36 |         class GmPlateDB final : public TextDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:44:16: note: unimplemented pure virtual method 'Parse' in 'GmPlateDB'
+   44 |                 virtual void Parse(const u8* buffer, size_t bufferSize) = 0;
+      |                              ^
+In file included from PortableDsc/src/Diva3DPvPlayer.cpp:21:
+In file included from PortableDsc/src/PortableRenderer2D.h:2:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/Renderer2D.h:3:
+In file included from engine/ComfyEngine/src/Render/Core/Renderer2D/RenderCommand2D.h:3:
+In file included from engine/ComfyLib/src/Graphics/Auth2D/SprSet.h:5:
+In file included from engine/ComfyLib/src/Database/SprDB.h:2:
+engine/ComfyLib/src/Database/Database.h:37:8: warning: abstract class is marked 'final' [-Wabstract-final-class]
+   37 |         class HandItemDB final : public TextDatabase {};
+      |               ^
+engine/ComfyLib/src/IO/Stream/FileInterfaces.h:44:16: note: unimplemented pure virtual method 'Parse' in 'HandItemDB'
+   44 |                 virtual void Parse(const u8* buffer, size_t bufferSize) = 0;
+      |                              ^
+10 warnings generated.

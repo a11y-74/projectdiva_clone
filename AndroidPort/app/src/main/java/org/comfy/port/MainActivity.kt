@@ -79,6 +79,7 @@ class MainActivity : Activity() {
     private external fun menuTouch(x: Float, y: Float): Int
     private external fun selectedSong(): Array<String>?
     private external fun menuSetPlaying(playing: Boolean)
+    private external fun renderPrepared(): Boolean
     private external fun menuSetLoading()
     private external fun menuSetDefaultStandardForGamepad()
 
@@ -115,6 +116,7 @@ class MainActivity : Activity() {
     private var videoWarmupStartedAt = 0L
     private var lastVideoSync = 0L
     private var largeVideoDriftCount = 0
+    private var lastRenderRequestNanos = 0L
     private var lastFrameTime = Double.NaN
     private var frameLoopActive = false
     private var lastUiFrameNanos = 0L
@@ -181,7 +183,7 @@ class MainActivity : Activity() {
                     }
                 }
             } else {
-                if (menuScreen() == 5 && musicReady &&
+                if (renderPrepared() && menuScreen() == 5 && musicReady &&
                     (movie.currentMediaItem == null || videoFirstFrameReady ||
                         (videoWarmupStartedAt != 0L &&
                             SystemClock.uptimeMillis() - videoWarmupStartedAt >= 2500L))) {
@@ -215,7 +217,11 @@ class MainActivity : Activity() {
                 lastOverlayMode = overlayMode
                 touchOverlay.invalidate()
             }
-            glView.requestRender()
+            if (frameTimeNanos-lastRenderRequestNanos >= 22_222_222L) {
+                lastRenderRequestNanos=if (lastRenderRequestNanos == 0L || frameTimeNanos-lastRenderRequestNanos > 100_000_000L)
+                    frameTimeNanos else lastRenderRequestNanos+22_222_222L
+                glView.requestRender()
+            }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -347,11 +353,23 @@ class MainActivity : Activity() {
             val w = r - l
             val h = b - t
             if (w > 0 && h > 0) {
+                val mode = getSharedPreferences("project_diva_ft_launcher", MODE_PRIVATE).getInt("video_scale", 0)
                 val fit = ViewportFit.calculate(w, h)
+                val videoWidth = when (mode) {
+                    1 -> maxOf(w, (h * 16f / 9f).toInt())
+                    2 -> w
+                    else -> fit.width
+                }
+                val videoHeight = when (mode) {
+                    1 -> maxOf(h, (w * 9f / 16f).toInt())
+                    2 -> h
+                    else -> fit.height
+                }
+                movie.videoScalingMode = if (mode == 1) C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING else C.VIDEO_SCALING_MODE_SCALE_TO_FIT
                 val lp = videoView.layoutParams as FrameLayout.LayoutParams
-                if (lp.width != fit.width || lp.height != fit.height || lp.gravity != android.view.Gravity.CENTER) {
-                    lp.width = fit.width
-                    lp.height = fit.height
+                if (lp.width != videoWidth || lp.height != videoHeight || lp.gravity != android.view.Gravity.CENTER) {
+                    lp.width = videoWidth
+                    lp.height = videoHeight
                     lp.gravity = android.view.Gravity.CENTER
                     videoView.layoutParams = lp
                 }

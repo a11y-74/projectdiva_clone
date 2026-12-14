@@ -25,7 +25,7 @@ android {
     compileSdk = 35
     defaultConfig {
         applicationId = "org.comfy.port"
-        manifestPlaceholders["appLabel"] = "Project Diva FT"
+        manifestPlaceholders["appLabel"] = "Project Diva Future Tone"
         minSdk = 26
         targetSdk = 35
         externalNativeBuild {

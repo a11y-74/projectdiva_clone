@@ -21,6 +21,10 @@ namespace Comfy::PortableDsc
 	// Decodes a BC5 (RGTC2) mipmap into 2-channel RG8 (width * height * 2 bytes).
 	bool DecodeBC5ToRG8(const u8* src, size_t srcSize, i32 width, i32 height, std::vector<u8>& outRG);
 
+	// Decodes a single-plane BC5 (RGTC2) texture into RGBA8 (R, G, 255, 255).
+	// Used for RGTC2 surfaces that are plain two-channel artwork instead of a Y + CbCr pair.
+	bool DecodeBC5ToRGBA8(const Graphics::Tex& tex, DecodedRGBA8& out);
+
 	// Decodes a BC4 (RGTC1) mipmap into 1-channel R8 (width * height bytes).
 	bool DecodeBC4ToR8(const u8* src, size_t srcSize, i32 width, i32 height, std::vector<u8>& outR);
 

@@ -9,11 +9,15 @@ param(
     [string]$Zig,
     [switch]$Run,
     [switch]$UiOnly,
+    [switch]$WinOnly,
     [ValidatePattern('^[a-zA-Z0-9_-]+\.exe$')][string]$WinExeName = 'dsc-win.exe'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+$env:ZIG_GLOBAL_CACHE_DIR = 'C:\Users\Public\zig\cache'
+$env:ZIG_LOCAL_CACHE_DIR = 'C:\Users\Public\zig\local_cache'
+New-Item -ItemType Directory -Force -Path $env:ZIG_GLOBAL_CACHE_DIR, $env:ZIG_LOCAL_CACHE_DIR | Out-Null
 
 if (-not $Zig) { $Zig = $env:ZIG }
 if (-not $Zig) {
@@ -21,8 +25,12 @@ if (-not $Zig) {
     if ($onPath) { $Zig = $onPath.Source }
 }
 if (-not $Zig) {
-    $candidate = Join-Path $env:LOCALAPPDATA 'Temp\opencode\zig-x86_64-windows-0.14.1\zig.exe'
-    if (Test-Path $candidate) { $Zig = $candidate }
+    foreach ($candidate in @(
+        'C:\Users\Public\zig\zig-x86_64-windows-0.14.1\zig.exe',
+        (Join-Path $env:LOCALAPPDATA 'Temp\opencode\zig-x86_64-windows-0.14.1\zig.exe')
+    )) {
+        if (Test-Path $candidate) { $Zig = $candidate; break }
+    }
 }
 if (-not $Zig -or -not (Test-Path $Zig)) {
     throw 'zig.exe was not found. Pass -Zig <path>, set $env:ZIG, or add zig to PATH.'
@@ -93,23 +101,23 @@ $includes = @(
     "-I$(Join-Path $root 'engine\Dependencies\dr_libs')"
 )
 
-$common = @('-std=c++17', '-O2', '-Wno-abstract-final-class') + $includes
+$common = @('-std=c++17', '-O2', '-fms-extensions', '-Wno-abstract-final-class', '-Wno-switch', '-Wno-deprecated-declarations') + $includes
 $outDir = Join-Path $PSScriptRoot 'build-pc'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-$zlibLib = Join-Path $outDir 'libcomfy_zlib.a'
-Write-Host "Building $zlibLib"
-$zlibInc = "-I$(Join-Path $root 'engine\Dependencies\zlib\include')"
-$zlibCArgs = @('-O2', $zlibInc) + ($zlibSources | ForEach-Object { $_ })
-Push-Location $outDir
-try {
-    & $Zig build-lib -static -lc -O ReleaseFast --name comfy_zlib $zlibInc @zlibSources
-    if ($LASTEXITCODE -ne 0) { throw "comfy_zlib build failed ($LASTEXITCODE)" }
-}
-finally {
-    Pop-Location
-}
 $zlibObj = Join-Path $outDir 'comfy_zlib.lib'
+if (-not $WinOnly -or -not (Test-Path $zlibObj)) {
+    Write-Host "Building $zlibObj"
+    $zlibInc = "-I$(Join-Path $root 'engine\Dependencies\zlib\include')"
+    Push-Location $outDir
+    try {
+        & $Zig build-lib -static -lc -O ReleaseFast --name comfy_zlib $zlibInc @zlibSources
+        if ($LASTEXITCODE -ne 0) { throw "comfy_zlib build failed ($LASTEXITCODE)" }
+    }
+    finally {
+        Pop-Location
+    }
+}
 if ($UiOnly) {
     & $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\ui_test.cpp') $zlibObj -o (Join-Path $outDir 'dsc-ui-test.exe')
     if ($LASTEXITCODE -ne 0) { throw "dsc-ui-test build failed ($LASTEXITCODE)" }
@@ -118,34 +126,40 @@ if ($UiOnly) {
     return
 }
 
-$testExe = Join-Path $outDir 'dsc-test.exe'
-Write-Host "Building $testExe"
-& $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\test.cpp') $zlibObj -o $testExe
-if ($LASTEXITCODE -ne 0) { throw "dsc-test build failed ($LASTEXITCODE)" }
-
-$inspectExe = Join-Path $outDir 'dsc-inspect.exe'
-Write-Host "Building $inspectExe"
-& $Zig c++ @common @sources (Join-Path $PSScriptRoot 'src\main.cpp') $zlibObj -o $inspectExe
-if ($LASTEXITCODE -ne 0) { throw "dsc-inspect build failed ($LASTEXITCODE)" }
-
-$playExe = Join-Path $outDir 'dsc-play.exe'
-Write-Host "Building $playExe"
-& $Zig c++ @common @sources (Join-Path $PSScriptRoot 'src\play_harness.cpp') $zlibObj -o $playExe
-if ($LASTEXITCODE -ne 0) { throw "dsc-play build failed ($LASTEXITCODE)" }
-
 $winExe = Join-Path $outDir $WinExeName
-$uiExe = Join-Path $outDir 'dsc-ui-test.exe'
-Write-Host "Building $uiExe"
-& $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\ui_test.cpp') $zlibObj -o $uiExe
-if ($LASTEXITCODE -ne 0) { throw "dsc-ui-test build failed ($LASTEXITCODE)" }
+if (-not $WinOnly) {
+    $testExe = Join-Path $outDir 'dsc-test.exe'
+    Write-Host "Building $testExe"
+    & $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\test.cpp') $zlibObj -o $testExe
+    if ($LASTEXITCODE -ne 0) { throw "dsc-test build failed ($LASTEXITCODE)" }
+
+    $inspectExe = Join-Path $outDir 'dsc-inspect.exe'
+    Write-Host "Building $inspectExe"
+    & $Zig c++ @common @sources (Join-Path $PSScriptRoot 'src\main.cpp') $zlibObj -o $inspectExe
+    if ($LASTEXITCODE -ne 0) { throw "dsc-inspect build failed ($LASTEXITCODE)" }
+
+    $playExe = Join-Path $outDir 'dsc-play.exe'
+    Write-Host "Building $playExe"
+    & $Zig c++ @common @sources (Join-Path $PSScriptRoot 'src\play_harness.cpp') $zlibObj -o $playExe
+    if ($LASTEXITCODE -ne 0) { throw "dsc-play build failed ($LASTEXITCODE)" }
+
+    $uiExe = Join-Path $outDir 'dsc-ui-test.exe'
+    Write-Host "Building $uiExe"
+    & $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\ui_test.cpp') $zlibObj -o $uiExe
+    if ($LASTEXITCODE -ne 0) { throw "dsc-ui-test build failed ($LASTEXITCODE)" }
+}
 
 Write-Host "Building $winExe"
 $winSources = @(
     (Join-Path $PSScriptRoot 'src\DesktopGlRender2DBackend.cpp'),
+    (Join-Path $PSScriptRoot 'src\Diva3DRenderer.cpp'),
+    (Join-Path $PSScriptRoot 'src\Diva3DPvPlayer.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth3D\ObjSet.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth3D\ObjSetFile.cpp'),
     (Join-Path $PSScriptRoot 'src\WinMediaPlayer.cpp'),
     (Join-Path $PSScriptRoot 'src\win_launcher.cpp')
 )
-$winLibs = @('-luser32', '-lgdi32', '-lwinmm', '-lopengl32', '-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lole32', '-lcomdlg32', '-lshell32')
+$winLibs = @('-luser32', '-lgdi32', '-lwinmm', '-lopengl32', '-lbcrypt', '-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lole32', '-lcomdlg32', '-lshell32')
 & $Zig c++ @common @sources @winSources $zlibObj @winLibs -o $winExe
 if ($LASTEXITCODE -ne 0) { throw "dsc-win build failed ($LASTEXITCODE)" }
 

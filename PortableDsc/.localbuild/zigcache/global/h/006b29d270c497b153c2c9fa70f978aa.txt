@@ -1,0 +1,2 @@
+0
+285 9851624185742600 1797092541404003500 78d723f506cce2e4d292b755459365d2 1 libc\mingw\lib-common\api-ms-win-crt-environment-l1-1-0.def

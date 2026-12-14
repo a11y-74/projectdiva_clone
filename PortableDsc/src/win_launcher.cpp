@@ -13,6 +13,7 @@
 #include "Database/Game/GmPvListDB.h"
 #include "IO/File.h"
 #include "DesktopGlRender2DBackend.h"
+#include "Diva3DPvPlayer.h"
 #include "WinMediaPlayer.h"
 #include "WinGamepad.h"
 #include "Editor/Chart/RenderWindow/TargetRenderHelper.h"
@@ -88,6 +89,7 @@ namespace
 		const fs::path cwd = fs::current_path();
 		for (const fs::path& base : { cwd, exe, exe.parent_path(), exe.parent_path().parent_path(), cwd.parent_path() })
 		{
+			candidates.push_back(base / L"assets" / L"dev_rom");
 			candidates.push_back(base / L"dev_rom");
 			candidates.push_back(base / L"AndroidPort" / L"app" / L"src" / L"main" / L"assets" / L"dev_rom");
 		}
@@ -110,6 +112,7 @@ namespace
 		const std::vector<fs::path> bases = { cwd, exe, exe.parent_path(), exe.parent_path().parent_path(), cwd.parent_path() };
 		for (const fs::path& base : bases)
 		{
+			dirs.push_back(base / L"assets" / L"chart");
 			dirs.push_back(base / L"chart");
 			dirs.push_back(base / L"PortableDsc" / L"chart");
 		}
@@ -236,6 +239,7 @@ namespace
 		DevRomSfxBank devRomSfx;
 		WinAudioEngine audioEngine;
 		MfVideoDecoder videoDecoder;
+		Comfy::Diva3D::Diva3DPvPlayer pv3dPlayer;
 		WinGamepad gamepad;
 		std::array<bool, 16> padSlotHeld {};
 		int padActiveSlideDir = 0; // -1 left, 0 none, +1 right
@@ -255,6 +259,25 @@ namespace
 		bool songStarted = false;
 		bool hasSongAudio = false;
 		bool showVideo = true;
+		bool enable3d = true;
+		int videoScaling = 0;
+
+		void LoadRendererSettings()
+		{
+			std::ifstream input(ExeDir() / L"video.cfg");
+			int enabled = 1, scaling = 0;
+			if (input >> enabled >> scaling) {
+				enable3d = enabled != 0;
+				videoScaling = std::clamp(scaling, 0, 2);
+			}
+		}
+
+		void ApplyRendererSettings() const
+		{
+			std::ofstream output(ExeDir() / L"video.cfg");
+			output << int(enable3d) << ' ' << videoScaling << '\n';
+
+		}
 		bool autoplay = false;
 		bool vocalActive = true;
 		bool shouldQuit = false;
@@ -288,6 +311,8 @@ namespace
 			std::vector<ModSong::AlternateSong> alternateSongs;
 			double previewStart = -1.0;
 			double previewDuration = 25.0;
+			bool isBaseGamePack = false;
+			bool allow3dPv = false;
 		};
 		AppScreen appScreen = AppScreen::Title;
 		AppScreen optionsReturnScreen = AppScreen::MainMenu;
@@ -404,6 +429,7 @@ namespace
 		{
 			const int currentId = (!keepCurrentPv || catalog.empty() || songCursor < 0 ||
 				songCursor >= static_cast<i32>(catalog.size())) ? -1 : catalog[songCursor].ui.pvId;
+			const std::string currentRoot = (currentId >= 0) ? catalog[songCursor].ui.artworkRoot : std::string();
 			catalog.clear();
 			for (const auto& row : allCatalog)
 			{
@@ -417,7 +443,7 @@ namespace
 					continue;
 				CatalogSong copy = row;
 				copy.ui.isFavorite = isFav;
-				if (const auto* rec = recordStore.Find(copy.ui.pvId, selectedDifficulty))
+				if (const auto* rec = recordStore.Find(copy.ui.pvId, selectedDifficulty, copy.ui.artworkRoot))
 				{
 					copy.ui.hasRecord = true;
 					copy.ui.bestScore = rec->bestScore;
@@ -430,8 +456,11 @@ namespace
 			SortCatalog();
 			if (currentId >= 0)
 			{
-				const auto found = std::find_if(catalog.begin(), catalog.end(),
-					[&](const CatalogSong& row) { return row.ui.pvId == currentId; });
+				auto found = std::find_if(catalog.begin(), catalog.end(),
+					[&](const CatalogSong& row) { return row.ui.pvId == currentId && row.ui.artworkRoot == currentRoot; });
+				if (found == catalog.end())
+					found = std::find_if(catalog.begin(), catalog.end(),
+						[&](const CatalogSong& row) { return row.ui.pvId == currentId; });
 				songCursor = found == catalog.end() ? 0 : static_cast<i32>(std::distance(catalog.begin(), found));
 			}
 			else
@@ -502,7 +531,6 @@ namespace
 				s.language = lang;
 				session->SetSettings(s);
 			}
-			UpdateWindowTitle();
 		}
 
 		void CycleTheme(int dir = 1)
@@ -521,7 +549,6 @@ namespace
 			if (renderHelper)
 				renderHelper->SetGameTheme(gameTheme);
 			TriggerUiSfx("se_ft_sys_vp_change_01");
-			UpdateWindowTitle();
 		}
 
 		void ScanCatalog(const std::string& extraChartPath = {})
@@ -605,8 +632,10 @@ namespace
 				found->ui.availableDifficulties[d] = true;
 			}
 			catalog = std::move(grouped);
-			// A later mounted pack replaces the entire PV, including disabled
-			// base-game difficulties. Never fall back to another song's media.
+			if (modRoots.size()==1 && fs::is_regular_file(PathFromUtf8(modRoots.front()) / "stage_data.bin",ec)) catalog.clear();
+			// Mount song packs without erasing conflicting PV IDs across different packs:
+			// official rom_steam songs and third-party mod songs that reuse the same PV ID both remain playable,
+			// with isolated artworkRoot, records, favorites, and 3D PV eligibility!
 			for (const auto& root : modRoots) {
 				std::vector<ModSong> songs;
 				std::string error;
@@ -615,11 +644,22 @@ namespace
 					continue;
 				}
 				for (const auto& song : songs) {
+					const std::string packRoot = !song.romRoot.empty() ? song.romRoot : root;
 					catalog.erase(std::remove_if(catalog.begin(), catalog.end(),
-						[&](const auto& row) { return row.ui.pvId == song.id; }), catalog.end());
+						[&](const auto& row) {
+							if (row.ui.pvId != song.id) return false;
+							if (row.ui.artworkRoot == packRoot) return true;
+							// Replace loose default single-file charts only when official base pack supplies the same PV
+							if (song.isBaseGamePack && row.ui.artworkRoot.empty()) return true;
+							return false;
+						}), catalog.end());
 					CatalogSong item;
 					item.ui.pvId = song.id;
-					item.ui.artworkRoot = root;
+					item.ui.artworkRoot = packRoot;
+					item.isBaseGamePack = song.isBaseGamePack;
+					// Official rom_steam songs can use shared 3D PV assets across Mega Mix+ layers;
+					// third-party mod songs only use 3D PV if the mod pack itself supplies auth_3d/CAMPV<id>.farc!
+					item.allow3dPv = pv3dPlayer.Has3DPv(song.id, packRoot, !song.isBaseGamePack);
 					item.titleJapanese = song.title;
 					item.titleEnglish = song.titleEnglish;
 					item.defaultVocalName = song.defaultVocalName;
@@ -685,7 +725,7 @@ namespace
 				row.ui.noteCount = v.notes;
 				row.ui.durationSeconds = v.duration;
 				row.ui.hasOgg = !v.audio.empty();
-				row.ui.hasMp4 = !v.video.empty();
+				row.ui.hasMp4 = !v.video.empty() || row.allow3dPv;
 			}
 		}
 
@@ -805,6 +845,10 @@ namespace
 			data.showDebugOverlay = frontendDebugOverlay;
 			data.modifiers = modifiers;
 			data.settings = globalSettings;
+            data.rendererOptions = true;
+            data.enable3d = enable3d;
+            data.videoScaling = videoScaling;
+            for (const auto& root : modRoots) data.mountLabels.push_back(PathToUtf8(PathFromUtf8(root).filename()));
 			data.animElapsed = frontendAnimElapsed;
 			data.selectionElapsed = frontendSelectionElapsed;
 			data.selectionDirection = frontendSelectionDirection;
@@ -892,6 +936,7 @@ namespace
 			resultBgmActive = false;
 			currentSongBuffer.reset();
 			videoDecoder.Close();
+			pv3dPlayer.UnloadPV();
 			transportPlaying = false;
 			mousePressId = -1;
 			mouseSlideId = -1;
@@ -902,7 +947,6 @@ namespace
 			frontendAnimElapsed = 0.0;
 			frontendSelectionElapsed = 0.0;
 			frontendSelectionDirection = 0;
-			UpdateWindowTitle();
 		}
 
 		void EnterScreen(AppScreen target)
@@ -933,6 +977,7 @@ namespace
 			resultBgmActive = false;
 			currentSongBuffer.reset();
 			videoDecoder.Close();
+			pv3dPlayer.UnloadPV();
 			transportPlaying = false;
 			if (catalogEntry)
 			{
@@ -958,7 +1003,6 @@ namespace
 			frontendAnimElapsed = 0.0;
 			frontendSelectionElapsed = 0.0;
 			frontendSelectionDirection = 0;
-			UpdateWindowTitle();
 		}
 
 		bool StartSelectedCatalogSong(bool afterExit = false)
@@ -999,22 +1043,6 @@ namespace
 			return StartSelectedCatalogSong();
 		}
 
-		void UpdateWindowTitle()
-		{
-			std::string titleName = "No Chart";
-			if (!currentChartPath.empty())
-				titleName = WideToUtf8(fs::path(Utf8ToWide(currentChartPath)).filename().wstring());
-			char titleBuf[512];
-			std::snprintf(titleBuf, sizeof(titleBuf),
-				"ComfyDiva PC Launcher — %s%s%s | WASD/Arrows/IJKL Q/E:Play  Space/Esc:Pause  R:Reset  Backspace:0:00  B:Auto(%s)  V:Video(%s)  Ctrl+O:Open",
-				titleName.c_str(),
-				hasSongAudio ? "" : " [No OGG]",
-				videoDecoder.IsOpen() ? "" : " [No MP4]",
-				autoplay ? "ON" : "OFF",
-				(showVideo && videoDecoder.IsOpen()) ? "ON" : "OFF");
-			SetWindowTextW(hwnd, Utf8ToWide(titleBuf).c_str());
-		}
-
 		bool LoadChartBundle(const std::string& chartPath, const std::string& songOverride = {}, const std::string& videoOverride = {}, const CatalogSong* catalogEntry = nullptr, bool enterPlaying = true)
 		{
 			Chart chart;
@@ -1025,7 +1053,7 @@ namespace
 			    !ImportChart(chart, imported, error) ||
 			    !BuildPlayPairs(imported, pairs, error))
 			{
-				MessageBoxW(hwnd, Utf8ToWide("Failed to load DSC:\n" + chartPath + "\n\n" + error).c_str(), L"ComfyDiva Launcher", MB_ICONERROR);
+				MessageBoxW(hwnd, Utf8ToWide("Failed to load DSC:\n" + chartPath + "\n\n" + error).c_str(), L"Project Diva Future Tone", MB_ICONERROR);
 				return false;
 			}
 
@@ -1055,8 +1083,26 @@ namespace
 			}
 
 			videoDecoder.Close();
+			pv3dPlayer.UnloadPV();
 			videoW = videoH = 0;
-			if (!currentVideoPath.empty())
+			bool loaded3dPv = false;
+			if (enable3d && pv3dPlayer.IsInitialized())
+			{
+				int targetPvId = catalogEntry ? catalogEntry->ui.pvId : -1;
+				if (targetPvId < 0)
+				{
+					const std::string stem = WideToUtf8(fs::path(Utf8ToWide(chartPath)).stem().wstring());
+					int parsedId = -1, consumed = 0;
+					if ((std::sscanf(stem.c_str(), "pv_%d%n", &parsedId, &consumed) == 1 ||
+						std::sscanf(stem.c_str(), "PV_%d%n", &parsedId, &consumed) == 1) && parsedId >= 0)
+						targetPvId = parsedId;
+				}
+				const std::string perSongRoot = catalogEntry ? catalogEntry->ui.artworkRoot : std::string();
+				const bool canUse3d = catalogEntry ? catalogEntry->allow3dPv : (targetPvId >= 0 && pv3dPlayer.Has3DPv(targetPvId, {}, false));
+				if (canUse3d && targetPvId >= 0)
+					loaded3dPv = pv3dPlayer.LoadPV(targetPvId, perSongRoot, chartPath);
+			}
+			if (!loaded3dPv && !currentVideoPath.empty())
 				videoDecoder.Open(currentVideoPath);
 
 			const auto nameInfo = DecomposeScriptFileName(chartPath);
@@ -1123,7 +1169,6 @@ namespace
 			}
 			SyncAudioVolumes();
 			FlushSounds();
-			UpdateWindowTitle();
 			return true;
 		}
 
@@ -1159,6 +1204,7 @@ namespace
 				case SessionCommandType::SeekSong:
 				{
 					chartTime = cmd.time;
+					pv3dPlayer.ResetPhysics();
 					vocalActive = true;
 					audioEngine.SetVocalTargetGain(1.0f);
 					const double songPos = chartTime + songOffset - EffectiveTimingOffsetSeconds();
@@ -1401,7 +1447,6 @@ namespace
 					appScreen = AppScreen::Playing;
 					if (hasSongAudio && songStarted)
 						audioEngine.SetSongPlaying(true);
-					UpdateWindowTitle();
 				}
 			}
 			if (appScreen != AppScreen::Playing)
@@ -1500,7 +1545,7 @@ namespace
 							resultRecorded = true;
 							if (recordStore.Find(-999, 0) == nullptr) {} // ensure loaded
 							recordStore.RecordResult(frame.resultMenu.pvId, frame.resultMenu.difficulty,
-								frame.resultMenu.score, frame.resultMenu.cleared);
+								frame.resultMenu.score, frame.resultMenu.cleared, frame.resultMenu.artworkRoot);
 							RebuildFilteredCatalog(true);
 						}
 					}
@@ -1553,25 +1598,33 @@ namespace
 			bool videoDrawn = false;
 			bool freshVideoFrame = false;
 			bool nv12Bt709 = true, nv12FullRange = false;
-			if (!inResultScreen && showVideo && videoDecoder.IsOpen())
+			if (!inResultScreen && showVideo && pv3dPlayer.IsLoaded())
+			{
+				const double pvSongSec = (chartTime - EffectiveTimingOffsetSeconds()) + songOffset;
+				pv3dPlayer.RenderAtSongTime(pvSongSec, winW, winH);
+				glBackend->SetViewport(winW, winH);
+				videoDrawn = true;
+			}
+			else if (!inResultScreen && showVideo && videoDecoder.IsOpen())
 			{
 				if (videoDecoder.CopyLatestNv12Frame(videoNv12, videoW, videoH, nv12Bt709, nv12FullRange, &freshVideoFrame))
 				{
 					if (freshVideoFrame) ++freshVideoFrames;
-					glBackend->DrawVideoBackgroundNv12(camera, videoNv12.data(), videoW, videoH, nv12Bt709, nv12FullRange, true, freshVideoFrame);
+					glBackend->DrawVideoBackgroundNv12(camera, videoNv12.data(), videoW, videoH, nv12Bt709, nv12FullRange, true, freshVideoFrame, videoScaling);
 					videoDrawn = true;
 				}
 				else if (videoDecoder.CopyLatestFrame(videoBgra, videoW, videoH, &freshVideoFrame))
 				{
 					if (freshVideoFrame) ++freshVideoFrames;
-					glBackend->DrawVideoBackground(camera, videoBgra.data(), videoW, videoH, true, freshVideoFrame);
+					glBackend->DrawVideoBackground(camera, videoBgra.data(), videoW, videoH, true, freshVideoFrame, videoScaling);
 					videoDrawn = true;
 				}
 			}
 
+			const bool hasPvBg = pv3dPlayer.IsLoaded() || videoDecoder.IsOpen();
 			renderTarget->Param.Resolution = ivec2(winW, winH);
 			renderTarget->Param.Clear = !videoDrawn;
-			renderTarget->Param.ClearColor = showVideo && videoDecoder.IsOpen()
+			renderTarget->Param.ClearColor = showVideo && hasPvBg
 				? vec4(0.0f, 0.0f, 0.0f, 1.0f) : vec4(0.06f, 0.07f, 0.09f, 1.0f);
 
 			renderer->Begin(camera, *renderTarget);
@@ -1586,7 +1639,7 @@ namespace
 				hud.PauseDoubleTapArmed = (WallSeconds() - lastPauseTapWall <= 0.45);
 				// Pass 1: Background -> Tap/Classic Touch Controls (STRICTLY UNDERNEATH chart notes!) -> Chart Notes/Trails/Buttons
 				RenderPlaySessionFrame(*session, *renderer, *renderHelper, renderHelperEx,
-					!videoDrawn && (!showVideo || !videoDecoder.IsOpen()),
+					!videoDrawn && (!showVideo || !hasPvBg),
 					[&](Render::Renderer2D& target) {
 						if (!session->Frame().resultMenu.active)
 							DrawGameplayTouchControls(target, *renderHelper, hud);
@@ -1629,6 +1682,22 @@ namespace
 
 		void AdjustFrontendOption(i32 row, i32 dir)
 		{
+            if (row >= 7) {
+                if (row == 7) enable3d = !enable3d;
+                else if (row == 8) videoScaling = (videoScaling + (dir < 0 ? 2 : 1)) % 3;
+                else {
+                    const int index = row - 9;
+                    const int destination = index + (dir < 0 ? -1 : 1);
+                    if (index >= 0 && index < int(modRoots.size()) && destination >= 0 && destination < int(modRoots.size())) {
+                        std::swap(modRoots[index], modRoots[destination]);
+                        std::ofstream mounts(ExeDir() / L"mods" / L"mounts.txt");
+                        for (const auto& root : modRoots) mounts << root << '\n';
+                    }
+                }
+                ApplyRendererSettings();
+                return;
+            }
+
 			switch (row)
 			{
 			case 0: // Language EN <-> JP
@@ -1857,12 +1926,12 @@ namespace
 				switch (vk)
 				{
 				case VK_UP: case 'W':
-					optionCursor = (optionCursor + 6) % 7;
+					optionCursor = (optionCursor + 13) % 14;
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_sys_select_01");
 					break;
 				case VK_DOWN: case 'S':
-					optionCursor = (optionCursor + 1) % 7;
+					optionCursor = (optionCursor + 1) % 14;
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_sys_select_01");
 					break;
@@ -1985,7 +2054,6 @@ namespace
 			case 'B':
 				autoplay = !autoplay;
 				TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
-				UpdateWindowTitle();
 				break;
 			case 'H':
 				modifiers.hiSpeed = !modifiers.hiSpeed;
@@ -2119,7 +2187,6 @@ namespace
 				autoplay = !autoplay;
 				TriggerUiSfx("se_ft_sys_select_01");
 				SaveSettings();
-				UpdateWindowTitle();
 				break;
 			case FrontendHitKind::ModifierNoFail:
 				modifiers.noFail = !modifiers.noFail;
@@ -2413,11 +2480,9 @@ namespace
 			case 'B':
 				app->autoplay = !app->autoplay;
 				app->session->SetAutoplay(app->autoplay);
-				app->UpdateWindowTitle();
 				return 0;
 			case 'V':
 				app->showVideo = !app->showVideo;
-				app->UpdateWindowTitle();
 				return 0;
 			}
 			return 0;
@@ -2658,9 +2723,13 @@ int main(int argc, char**)
 		argUtf8(1) == "--mod-video-soak");
 	const bool menuProbe = (argUtf8(1) == "--menu-nav-probe");
 	const bool menuStabilityProbe = (argUtf8(1) == "--menu-stability-probe");
+	const bool pv3dProbe = (argUtf8(1) == "--pv3d-probe" && wargc >= 5);
+	const int pv3dProbeId = pv3dProbe ? std::atoi(argUtf8(2).c_str()) : -1;
+	const double pv3dProbeTime = pv3dProbe ? std::atof(argUtf8(3).c_str()) : 20.0;
+	const std::string pv3dProbeOut = pv3dProbe ? argUtf8(4) : std::string();
 	const bool longSmoke = (argUtf8(1) == "--smoke-long" || argUtf8(1) == "--mod-smoke-long" ||
 		menuProbe || menuStabilityProbe || videoSoak);
-	const bool smokeGuiOnly = (argUtf8(1) == "--smoke") || modSmokeOnly || longSmoke;
+	const bool smokeGuiOnly = (argUtf8(1) == "--smoke") || modSmokeOnly || longSmoke || pv3dProbe;
 	const bool headlessDiag = selfTestOnly || smokeGuiOnly;
 	std::vector<std::string> positional, modArguments;
 	for (int i = 1; i < wargc; ++i) {
@@ -2676,7 +2745,10 @@ int main(int argc, char**)
 	LauncherApp app;
 	app.bypassLoadingScreen = smokeGuiOnly;
 	app.settingsStore.SetPath(WideToUtf8((ExeDir() / L"settings.cfg").wstring()));
-	for (const auto& config : { ExeDir() / L"mods.txt", ExeDir().parent_path() / L"mods.txt" }) {
+	const auto packagedMounts = ExeDir() / L"mods" / L"mounts.txt";
+	std::vector<fs::path> mountFiles {ExeDir() / L"mods.txt", ExeDir().parent_path() / L"mods.txt"};
+	if (fs::is_regular_file(packagedMounts)) mountFiles = {packagedMounts};
+	for (const auto& config : mountFiles) {
 		std::istringstream lines(IO::File::ReadAllText(WideToUtf8(config.wstring())));
 		std::string line;
 		while (std::getline(lines, line)) {
@@ -2693,7 +2765,7 @@ int main(int argc, char**)
 	if (app.devRomDir.empty())
 	{
 		if (!selfTestOnly)
-			MessageBoxW(nullptr, L"Could not locate dev_rom folder (2d/, sound/, fontmap.farc).", L"ComfyDiva Launcher", MB_ICONERROR);
+			MessageBoxW(nullptr, L"Could not locate dev_rom folder (2d/, sound/, fontmap.farc).", L"Project Diva Future Tone", MB_ICONERROR);
 		else
 			std::fprintf(stderr, "dev_rom not found\n");
 		return 1;
@@ -2723,7 +2795,7 @@ int main(int argc, char**)
 	if (!app.devRomSfx.LoadFromDevRom(app.buttonAudio))
 	{
 		if (!selfTestOnly)
-			MessageBoxW(nullptr, L"Failed to load dev_rom/sound HEVAG SFX archives.", L"ComfyDiva Launcher", MB_ICONERROR);
+			MessageBoxW(nullptr, L"Failed to load dev_rom/sound HEVAG SFX archives.", L"Project Diva Future Tone", MB_ICONERROR);
 		else
 			std::fprintf(stderr, "DevRomSfx load failed\n");
 		return 1;
@@ -2734,7 +2806,7 @@ int main(int argc, char**)
 	if (initialChart.empty())
 	{
 		if (!selfTestOnly)
-			MessageBoxW(nullptr, L"No .dsc chart found in chart/ or AndroidPort/app/src/main/assets/.", L"ComfyDiva Launcher", MB_ICONERROR);
+			MessageBoxW(nullptr, L"No .dsc chart found in chart/ or AndroidPort/app/src/main/assets/.", L"Project Diva Future Tone", MB_ICONERROR);
 		else
 			std::fprintf(stderr, "No default chart found\n");
 		return 1;
@@ -2841,12 +2913,14 @@ int main(int argc, char**)
 	app.hwnd = CreateWindowExW(
 		WS_EX_ACCEPTFILES,
 		wc.lpszClassName,
-		L"ComfyDiva PC Launcher",
+		L"Project Diva Future Tone",
 		WS_OVERLAPPEDWINDOW | WS_VISIBLE,
 		CW_USEDEFAULT, CW_USEDEFAULT,
 		rect.right - rect.left, rect.bottom - rect.top,
 		nullptr, nullptr, hInst, &app);
 	if (!app.hwnd) return 1;
+	app.LoadRendererSettings();
+	app.ApplyRendererSettings();
 
 	app.hdc = GetDC(app.hwnd);
 	PIXELFORMATDESCRIPTOR pfd {};
@@ -2856,10 +2930,39 @@ int main(int argc, char**)
 	pfd.iPixelType = PFD_TYPE_RGBA;
 	pfd.cColorBits = 32;
 	pfd.cAlphaBits = 8;
+	pfd.cDepthBits = 24;
+	pfd.cStencilBits = 8;
 	const int pf = ChoosePixelFormat(app.hdc, &pfd);
 	SetPixelFormat(app.hdc, pf, &pfd);
-	app.glrc = wglCreateContext(app.hdc);
-	wglMakeCurrent(app.hdc, app.glrc);
+	HGLRC legacyGl = wglCreateContext(app.hdc);
+	wglMakeCurrent(app.hdc, legacyGl);
+	app.glrc = legacyGl;
+	{
+		using PFNWGLCREATECONTEXTATTRIBSARBPROC = HGLRC(WINAPI*)(HDC, HGLRC, const int*);
+		constexpr int WGL_CONTEXT_MAJOR_VERSION_ARB = 0x2091;
+		constexpr int WGL_CONTEXT_MINOR_VERSION_ARB = 0x2092;
+		constexpr int WGL_CONTEXT_PROFILE_MASK_ARB = 0x9126;
+		constexpr int WGL_CONTEXT_CORE_PROFILE_BIT_ARB = 0x00000001;
+		if (auto createAttribs = reinterpret_cast<PFNWGLCREATECONTEXTATTRIBSARBPROC>(wglGetProcAddress("wglCreateContextAttribsARB")))
+		{
+			for (int major : { 4, 3 })
+			{
+				const int attribs[] = {
+					WGL_CONTEXT_MAJOR_VERSION_ARB, major,
+					WGL_CONTEXT_MINOR_VERSION_ARB, 3,
+					WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+					0
+				};
+				if (HGLRC core = createAttribs(app.hdc, nullptr, attribs))
+				{
+					wglMakeCurrent(app.hdc, core);
+					wglDeleteContext(legacyGl);
+					app.glrc = core;
+					break;
+				}
+			}
+		}
+	}
 
 	using PFNWGLSWAPINTERVALEXTPROC = BOOL(WINAPI*)(int);
 	if (auto wglSwapInterval = reinterpret_cast<PFNWGLSWAPINTERVALEXTPROC>(wglGetProcAddress("wglSwapIntervalEXT")))
@@ -2868,18 +2971,36 @@ int main(int argc, char**)
 	app.glBackend = std::make_shared<DesktopGlRender2DBackend>();
 	if (!app.glBackend->InitGL())
 	{
-		MessageBoxW(app.hwnd, L"OpenGL 3.3 initialization failed.", L"ComfyDiva Launcher", MB_ICONERROR);
+		MessageBoxW(app.hwnd, L"OpenGL 3.3 initialization failed.", L"Project Diva Future Tone", MB_ICONERROR);
 		return 1;
 	}
 	app.renderer = std::make_unique<Render::Renderer2D>();
 	SetRenderer2DBackend(*app.renderer, app.glBackend);
 	app.renderTarget = Render::Renderer2D::CreateRenderTarget();
 	app.renderHelper = std::make_unique<Studio::Editor::TargetRenderHelper>();
+	if (app.pv3dPlayer.InitGL(1280, 720, app.glBackend, app.renderer.get()))
+	{
+		// Pass only official/base Mega Mix+ ROM roots to baseRomRoots so third-party mods
+		// (like custom song packs reusing official PV IDs) never pollute official 3D PVs.
+		std::vector<std::string> base3dRoots;
+		std::error_code ec;
+		for (const auto& r : app.modRoots)
+		{
+			const fs::path p = PathFromUtf8(r);
+			const bool isOfficial = fs::is_regular_file(p / "stage_data.bin", ec) || fs::is_regular_file(p / "pv_db_switch.txt", ec) ||
+				fs::is_regular_file(p / "rom" / "pv_db_switch.txt", ec) ||
+				fs::is_directory(p / "rom_steam", ec) ||
+				fs::is_directory(p / "rom_ps4", ec);
+			if (isOfficial)
+				base3dRoots.push_back(r);
+		}
+		app.pv3dPlayer.SetRomRoots(base3dRoots);
+	}
 
 	if (!WaitTargetRenderHelperLoaded(*app.renderHelper, *app.renderer))
 	{
 		if (!smokeGuiOnly)
-			MessageBoxW(app.hwnd, L"Failed to load TargetRenderHelper dev_rom assets.", L"ComfyDiva Launcher", MB_ICONERROR);
+			MessageBoxW(app.hwnd, L"Failed to load TargetRenderHelper dev_rom assets.", L"Project Diva Future Tone", MB_ICONERROR);
 		else
 			std::fprintf(stderr, "Failed to load TargetRenderHelper dev_rom assets.\n");
 		return 1;
@@ -2900,26 +3021,62 @@ int main(int argc, char**)
 	app.renderHelper->SetGameTheme(app.gameTheme);
 	app.ScanCatalog(initialChart);
 	std::printf("Catalog: %zu songs; mounted mod roots=%zu\n", app.catalog.size(), app.modRoots.size());
+	if (pv3dProbe)
+	{
+		const auto it = std::find_if(app.catalog.begin(), app.catalog.end(), [&](const auto& row) {
+			return row.ui.pvId == pv3dProbeId && row.isBaseGamePack;
+		});
+		const std::string perRoot = (it != app.catalog.end()) ? it->ui.artworkRoot : std::string();
+		const std::string chartP = (it != app.catalog.end()) ? it->variants[it->ui.difficulty].chart : std::string();
+		if (!app.pv3dPlayer.LoadPV(pv3dProbeId, perRoot, chartP))
+		{
+			std::fprintf(stderr, "pv3d-probe failed to load PV %03d\n", pv3dProbeId);
+			return 1;
+		}
+		RECT bounds {};
+		GetClientRect(app.hwnd, &bounds);
+		const int w = std::max(1, static_cast<int>(bounds.right - bounds.left));
+		const int h = std::max(1, static_cast<int>(bounds.bottom - bounds.top));
+		// Step 20 frames around target time so physics & auto-exposure settle authentically
+		const bool sweep = std::getenv("PV_PROBE_FROM_START")!=nullptr;
+        const int steps = sweep ? std::clamp(int(pv3dProbeTime*60.0),0,36000) : 19;
+        for (int k = steps; k >= 0; --k)
+        {
+            app.pv3dPlayer.RenderAtSongTime(std::max(0.0, pv3dProbeTime - k / 60.0), w, h);
+            if (!sweep || k==0) SwapBuffers(app.hdc);
+		}
+		std::vector<u8> pixels(static_cast<size_t>(w) * h * 3);
+		glReadBuffer(GL_FRONT);
+		glPixelStorei(GL_PACK_ALIGNMENT, 1);
+		glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+		std::ofstream out(PathFromUtf8(pv3dProbeOut), std::ios::binary);
+		out << "P6\n" << w << " " << h << "\n255\n";
+		for (int y = h - 1; y >= 0; --y)
+			out.write(reinterpret_cast<const char*>(pixels.data() + static_cast<size_t>(y) * w * 3), static_cast<std::streamsize>(w) * 3);
+		std::printf("pv3d-probe OK: PV %03d @ %.2fs -> %s (%dx%d)\n", pv3dProbeId, pv3dProbeTime, pv3dProbeOut.c_str(), w, h);
+		app.pv3dPlayer.DestroyGL();
+		app.audioEngine.Stop();
+		app.glBackend->DestroyGL();
+		return 0;
+	}
 	if (modSmokeOnly) {
 		const auto it = std::find_if(app.catalog.begin(), app.catalog.end(), [](const auto& row) { return !row.ui.artworkRoot.empty(); });
 		if (it == app.catalog.end()) { std::fprintf(stderr, "No playable mod songs\n"); return 1; }
 		app.songCursor = static_cast<i32>(std::distance(app.catalog.begin(), it));
 		if (!app.StartSelectedCatalogSong(true)) return 1;
-		std::printf("Mod bundle: %s difficulty=%d ogg=%d video=%d\n", it->ui.displayTitle.c_str(), it->ui.difficulty,
-			app.hasSongAudio, app.videoDecoder.IsOpen());
-		if (!app.hasSongAudio || !app.videoDecoder.IsOpen()) return 1;
+		std::printf("Mod bundle: %s difficulty=%d ogg=%d video=%d pv3d=%d\n", it->ui.displayTitle.c_str(), it->ui.difficulty,
+			app.hasSongAudio, app.videoDecoder.IsOpen(), app.pv3dPlayer.IsLoaded());
+		if (!app.hasSongAudio || (!app.videoDecoder.IsOpen() && !app.pv3dPlayer.IsLoaded())) return 1;
 	}
 	else if (menuProbe)
 	{
 		app.appScreen = LauncherApp::AppScreen::SongSelect;
 		app.frontendAnimElapsed = 1.0;
-		app.UpdateWindowTitle();
 	}
 	else if (menuStabilityProbe)
 	{
 		app.appScreen = LauncherApp::AppScreen::MainMenu;
 		app.frontendAnimElapsed = app.frontendSelectionElapsed = 1.0;
-		app.UpdateWindowTitle();
 	}
 	else if (smokeGuiOnly)
 	{
@@ -2934,7 +3091,6 @@ int main(int argc, char**)
 	else
 	{
 		app.appScreen = LauncherApp::AppScreen::Title;
-		app.UpdateWindowTitle();
 	}
 
 	std::printf("ComfyDiva PC Launcher started:\n  dev_rom: %s\n  chart:   %s\n  ogg:     %s\n  mp4:     %s\n",
@@ -3011,6 +3167,7 @@ int main(int argc, char**)
 		std::fflush(stdout);
 	}
 
+	app.pv3dPlayer.DestroyGL();
 	app.videoDecoder.Close();
 	app.audioEngine.Stop();
 	app.glBackend->DestroyGL();

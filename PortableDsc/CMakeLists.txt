@@ -12,6 +12,10 @@ set_target_properties(comfy_zlib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(comfy_zlib PUBLIC ../engine/Dependencies/zlib/include)
 
 add_library(comfy_dsc STATIC
+    src/Diva3DPvPlayer.cpp
+    src/Diva3DRenderer.cpp
+    ../engine/ComfyLib/src/Graphics/Auth3D/ObjSet.cpp
+    ../engine/ComfyLib/src/Graphics/Auth3D/ObjSetFile.cpp
     src/Dsc.cpp
     src/Gameplay.cpp
     src/ChartImport.cpp

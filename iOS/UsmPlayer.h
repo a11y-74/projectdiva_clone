@@ -20,7 +20,7 @@ public:
     void Resume() { paused_ = false; playing_ = true; }
     void Seek(double seconds);
     bool Frame(double seconds);
-    void Draw(int screenWidth, int screenHeight, bool aspectFill);
+    void Draw(int screenWidth, int screenHeight, int mode);
     bool Ready() const { return ready_; }
     bool Failed() const { return failed_; }
     std::string Error() const { std::lock_guard<std::mutex> lock(mutex_); return error_; }

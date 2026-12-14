@@ -2,10 +2,12 @@
 #include "PlaySession.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -58,14 +60,22 @@ namespace Comfy::PortableDsc
             std::string line;
             while (std::getline(in, line))
             {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty() || line[0] == '#') continue;
-                i32 pvId = -1, diff = 0, rank = 0;
-                long long score = 0;
-                double pct = 0.0;
-                if (std::sscanf(line.c_str(), "%d\t%d\t%lld\t%lf\t%d", &pvId, &diff, &score, &pct, &rank) == 5 && pvId >= 0)
-                {
-                    records[{ pvId, diff }] = { static_cast<i64>(score), pct, std::clamp(rank, 0, 5) };
-                }
+                std::istringstream ss(line);
+                std::string f0, f1, f2, f3, f4, f5;
+                if (!std::getline(ss, f0, '\t') || !std::getline(ss, f1, '\t') ||
+                    !std::getline(ss, f2, '\t') || !std::getline(ss, f3, '\t') ||
+                    !std::getline(ss, f4, '\t'))
+                    continue;
+                std::getline(ss, f5); // optional 6th column: artworkRoot (conflict-free across packs!)
+                const i32 pvId = std::atoi(f0.c_str());
+                const i32 diff = std::atoi(f1.c_str());
+                const i64 score = std::atoll(f2.c_str());
+                const double pct = std::atof(f3.c_str());
+                const i32 rank = std::atoi(f4.c_str());
+                if (pvId >= 0)
+                    records[{ pvId, diff, f5 }] = { score, pct, std::clamp(rank, 0, 5) };
             }
         }
 
@@ -74,21 +84,24 @@ namespace Comfy::PortableDsc
             if (path.empty()) return;
             std::ofstream out(path, std::ios::trunc);
             if (!out) return;
-            out << "# pvId\tdifficulty\tbestScore\tbestPercent\tclearRank\n";
+            out << "# pvId\tdifficulty\tbestScore\tbestPercent\tclearRank\tartworkRoot\n";
             for (const auto& [key, rec] : records)
             {
                 char buf[128] = {};
-                std::snprintf(buf, sizeof(buf), "%d\t%d\t%lld\t%.2f\t%d\n",
-                    key.first, key.second, static_cast<long long>(rec.bestScore), rec.bestPercent, rec.clearRank);
+                std::snprintf(buf, sizeof(buf), "%d\t%d\t%lld\t%.2f\t%d",
+                    std::get<0>(key), std::get<1>(key), static_cast<long long>(rec.bestScore), rec.bestPercent, rec.clearRank);
                 out << buf;
+                if (!std::get<2>(key).empty())
+                    out << '\t' << std::get<2>(key);
+                out << '\n';
             }
         }
 
-        bool RecordResult(i32 pvId, i32 difficulty, const PlayScore& sc, bool cleared)
+        bool RecordResult(i32 pvId, i32 difficulty, const PlayScore& sc, bool cleared, std::string_view artworkRoot = {})
         {
             if (pvId < 0) return false;
             const i32 rank = ComputeClearRank(sc, cleared);
-            auto& rec = records[{ pvId, difficulty }];
+            auto& rec = records[{ pvId, difficulty, std::string(artworkRoot) }];
             bool improved = false;
             if (sc.totalScore > rec.bestScore) { rec.bestScore = sc.totalScore; improved = true; }
             if (sc.completionPercent > rec.bestPercent) { rec.bestPercent = sc.completionPercent; improved = true; }
@@ -98,15 +111,22 @@ namespace Comfy::PortableDsc
             return improved;
         }
 
-        const SongRecord* Find(i32 pvId, i32 difficulty) const
+        const SongRecord* Find(i32 pvId, i32 difficulty, std::string_view artworkRoot = {}) const
         {
-            const auto it = records.find({ pvId, difficulty });
-            return it == records.end() ? nullptr : &it->second;
+            const auto it = records.find({ pvId, difficulty, std::string(artworkRoot) });
+            if (it != records.end()) return &it->second;
+            if (!artworkRoot.empty())
+            {
+                // Backwards compatibility with older 5-column records saved without artworkRoot
+                const auto legacy = records.find({ pvId, difficulty, std::string() });
+                if (legacy != records.end()) return &legacy->second;
+            }
+            return nullptr;
         }
 
     private:
         std::string path;
-        std::map<std::pair<i32, i32>, SongRecord> records;
+        std::map<std::tuple<i32, i32, std::string>, SongRecord> records;
     };
 
     class FavoriteStore

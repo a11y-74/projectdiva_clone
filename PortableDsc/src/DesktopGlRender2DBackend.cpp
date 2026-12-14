@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 
 #ifndef GL_CLAMP_TO_EDGE
 #define GL_CLAMP_TO_EDGE 0x812F
@@ -314,7 +315,8 @@ void main() {
 	} else {
 		outColor = vColor * sampleSpriteRGBA(vTexCoord);
 	}
-	if (uMultiplyBlend != 0) {
+	if (uMultiplyBlend == 2) outColor.rgb *= outColor.a;
+	else if (uMultiplyBlend == 1) {
 		vec4 mask = vec4(1.0, 1.0, 1.0, 0.0);
 		outColor = ((outColor - mask) * outColor.aaaa) + mask;
 	}
@@ -442,7 +444,7 @@ void main() {
 		i32 uViewProj, i32 uTex, i32 uCbCrTex, i32 uIsYCbCr, i32 uVideoBt709, i32 uVideoFullRange,
 		i32 uHasMask, i32 uDrawTextBorder, i32 uMultiplyBlend, i32 uClampBorderU, i32 uClampBorderV, i32 uTexSize,
 		const Render::Camera2D& camera, i32 width, i32 height, bool flipY,
-		i32 yCbCrMode, bool bt709, bool fullRange)
+		i32 yCbCrMode, bool bt709, bool fullRange, int scaling)
 	{
 		const float aspect = static_cast<float>(width) / static_cast<float>(height);
 		float qw = 1920.0f, qh = 1080.0f;
@@ -450,6 +452,15 @@ void main() {
 			qh = 1920.0f / aspect;
 		else
 			qw = 1080.0f * aspect;
+		const float fittedScale = std::min(camera.ProjectionSize.x / 1920.0f, camera.ProjectionSize.y / 1080.0f);
+		if (scaling == 1) {
+			const float coverScale = std::max(camera.ProjectionSize.x / qw, camera.ProjectionSize.y / qh) / fittedScale;
+			qw *= coverScale;
+			qh *= coverScale;
+		} else if (scaling == 2) {
+			qw = camera.ProjectionSize.x / fittedScale;
+			qh = camera.ProjectionSize.y / fittedScale;
+		}
 		const float x0 = (1920.0f - qw) * 0.5f;
 		const float y0 = (1080.0f - qh) * 0.5f;
 		const float x1 = x0 + qw;
@@ -504,7 +515,7 @@ void main() {
 		i32 width,
 		i32 height,
 		bool flipY,
-		bool fresh)
+		bool fresh, int scaling)
 	{
 		if (!glInitialized && !InitGL()) return;
 		if (!bgraPixels || width <= 0 || height <= 0) return;
@@ -544,7 +555,7 @@ void main() {
 			program, vao, vbo, ebo,
 			uViewProj, uTex, uCbCrTex, uIsYCbCr, uVideoBt709, uVideoFullRange,
 			uHasMask, uDrawTextBorder, uMultiplyBlend, uClampBorderU, uClampBorderV, uTexSize,
-			camera, width, height, flipY, 0, true, false);
+			camera, width, height, flipY, 0, true, false, scaling);
 	}
 
 	void DesktopGlRender2DBackend::DrawVideoBackgroundNv12(
@@ -555,7 +566,7 @@ void main() {
 		bool bt709,
 		bool fullRange,
 		bool flipY,
-		bool fresh)
+		bool fresh, int scaling)
 	{
 		if (!glInitialized && !InitGL()) return;
 		if (!nv12Bytes || width <= 0 || height <= 0) return;
@@ -606,7 +617,7 @@ void main() {
 			program, vao, vbo, ebo,
 			uViewProj, uTex, uCbCrTex, uIsYCbCr, uVideoBt709, uVideoFullRange,
 			uHasMask, uDrawTextBorder, uMultiplyBlend, uClampBorderU, uClampBorderV, uTexSize,
-			camera, width, height, flipY, 2, bt709, fullRange);
+			camera, width, height, flipY, 2, bt709, fullRange, scaling);
 	}
 
 	void DesktopGlRender2DBackend::UploadTexture(const Graphics::Tex& tex)
@@ -616,16 +627,34 @@ void main() {
 		entry.size = tex.GetSize();
 		if (tex.GetFormat() == Graphics::TextureFormat::RGTC2)
 		{
+			// RGTC2 is overloaded in the DIVA archives: a two-plane (Y + CbCr) pair for movie
+			// surfaces, or a plain single-plane BC5 texture used as artwork/mask. Only the pair
+			// may take the YCbCr sampler path - treating a lone BC5 plane as chroma either drops
+			// the sprite completely or paints it with garbage rainbow chroma.
 			if (DecodeRGTC2Planes(tex, entry.pendingYA, entry.pendingCbCr))
 			{
 				entry.isYCbCr = true;
 				textures.emplace(&tex, std::move(entry));
+				return;
 			}
+			if (DecodeBC5ToRGBA8(tex, entry.pendingRGBA))
+			{
+				entry.isYCbCr = false;
+				textures.emplace(&tex, std::move(entry));
+				return;
+			}
+			if (std::getenv("PV_TRACE_TEXTURES"))
+				std::fprintf(stderr, "[2DTEX] RGTC2 decode failed (%dx%d)\n", entry.size.x, entry.size.y);
 		}
 		else if (DecodeTexToRGBA8(tex, entry.pendingRGBA))
 		{
 			entry.isYCbCr = false;
 			textures.emplace(&tex, std::move(entry));
+		}
+		else if (std::getenv("PV_TRACE_TEXTURES"))
+		{
+			std::fprintf(stderr, "[2DTEX] unsupported format %d (%dx%d)\n",
+				static_cast<int>(tex.GetFormat()), entry.size.x, entry.size.y);
 		}
 	}
 
@@ -703,8 +732,11 @@ void main() {
 		case Graphics::AetBlendMode::Multiply:
 			g_gl.BlendFuncSeparate(GL_DST_COLOR, GL_ZERO, GL_ZERO, GL_ONE);
 			break;
+		case Graphics::AetBlendMode::Screen:
+			g_gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+			break;
 		case Graphics::AetBlendMode::LinearDodge:
-			g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+			g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
 			break;
 		default:
 			g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -745,7 +777,7 @@ void main() {
 		{
 			const auto& firstItem = items[batch.ItemIndex];
 			SetBlendMode(firstItem.BlendMode);
-			g_gl.Uniform1i(uMultiplyBlend, firstItem.BlendMode == Graphics::AetBlendMode::Multiply ? 1 : 0);
+			g_gl.Uniform1i(uMultiplyBlend, firstItem.BlendMode == Graphics::AetBlendMode::Multiply ? 1 : firstItem.BlendMode == Graphics::AetBlendMode::Screen ? 2 : 0);
 			g_gl.Uniform1i(uDrawTextBorder, firstItem.DrawTextBorder ? 1 : 0);
 
 			if (firstItem.ShapeVertexCount > 0)

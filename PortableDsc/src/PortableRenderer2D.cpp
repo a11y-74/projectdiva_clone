@@ -199,6 +199,8 @@ namespace Comfy::Render
 		{
 			Detail::SpriteBatchItemVertexView pair = InternalCheckFlushAddSpriteQuadAndItem();
 			pair.Item->TexView = (command.TexView) ? command.TexView : WhiteChipTextureView;
+			auto colors=command.CornerColors;
+			for (size_t i=0;i<colors.size();++i) colors[i].a*=commandMask.CornerColors[i].a;
 			pair.Item->MaskTexView = (commandMask.TexView) ? commandMask.TexView : WhiteChipTextureView;
 			pair.Item->Primitive = PrimitiveType::Triangles;
 			pair.Item->BlendMode = command.BlendMode;
@@ -214,7 +216,7 @@ namespace Comfy::Render
 				-commandMask.Origin,
 				commandMask.Rotation,
 				commandMask.Scale,
-				commandMask.CornerColors.data(),
+				colors.data(),
 				commandMask.TexView != nullptr,
 				(commandMask.TexView != nullptr && commandMask.TexView.Texture != nullptr) ? commandMask.TexView.Texture->GPU_FlipY : false);
 

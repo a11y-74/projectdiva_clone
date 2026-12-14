@@ -39,7 +39,9 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     std::unique_ptr<Comfy::IOS::VideoQuad> _videoQuad;
     std::unique_ptr<Comfy::IOS::UsmPlayer> _usmPlayer;
     Comfy::IOS::GameOffsets _offsets;
-    bool _paused, _videoActive, _usmActive, _pvAspectFill;
+    UIButton* _settingsButton;
+    bool _paused, _videoActive, _usmActive;
+    int _videoScaleMode;
     bool _loading;
     bool _loadingPlayable;
     double _loadingElapsed;
@@ -98,7 +100,9 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     fitConfig = [fitConfig stringByAppendingPathComponent:@"config/pv_aspect_fit.txt"];
     NSString* value = [[NSString stringWithContentsOfFile:fitConfig
         encoding:NSUTF8StringEncoding error:nil] lowercaseString];
-    _pvAspectFill = [value hasPrefix:@"fill"];
+    _videoScaleMode = [value hasPrefix:@"fill"] ? 1 : 0;
+    if ([NSUserDefaults.standardUserDefaults objectForKey:@"videoScaleMode"])
+        _videoScaleMode = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"videoScaleMode"];
     _audio.Open();
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioInterrupted:)
         name:AVAudioSessionInterruptionNotification object:nil];
@@ -110,6 +114,16 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         [self configureGamepad:controller];
     [self makeMenu];
     [self restorePausedGame];
+    UIButton* settings = [UIButton buttonWithType:UIButtonTypeSystem];
+    _settingsButton = settings;
+    [settings setTitle:@"Settings" forState:UIControlStateNormal];
+    settings.translatesAutoresizingMaskIntoConstraints = NO;
+    [settings addTarget:self action:@selector(showVideoSettings) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:settings];
+    [NSLayoutConstraint activateConstraints:@[
+        [settings.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        [settings.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8]
+    ]];
 }
 - (void)audioInterrupted:(NSNotification*)notification {
     if ([notification.userInfo[AVAudioSessionInterruptionTypeKey] integerValue] ==
@@ -319,7 +333,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     [self.view addSubview:_menu];
 
     _status = [[UILabel alloc] initWithFrame:CGRectZero];
-    _status.text = @"Loading Project Diva FT…";
+    _status.text = @"Loading Project Diva Future Tone…";
     _status.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
     _status.textColor = UIColor.whiteColor;
     _status.textAlignment = NSTextAlignmentCenter;
@@ -440,6 +454,57 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 - (void)refreshGesture:(UILongPressGestureRecognizer*)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan) [self refreshMods];
 }
+- (void)showVideoSettings {
+    if (_runtime && _runtime->Playing()) return;
+    UIAlertController* panel = [UIAlertController alertControllerWithTitle:@"Settings"
+        message:@"2D video scaling" preferredStyle:UIAlertControllerStyleAlert];
+    NSArray<NSString*>* modes = @[@"Fit (16:9)", @"Fill proportionally", @"Stretch to screen"];
+    for (NSInteger index = 0; index < modes.count; ++index) {
+        [panel addAction:[UIAlertAction actionWithTitle:modes[index] style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction*) {
+                self->_videoScaleMode = (int)index;
+                [NSUserDefaults.standardUserDefaults setInteger:index forKey:@"videoScaleMode"];
+            }]];
+    }
+    [panel addAction:[UIAlertAction actionWithTitle:@"Mod mounting order" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction*) { [self showModOrder]; }]];
+    [panel addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:panel animated:YES completion:nil];
+}
+
+- (void)showModOrder {
+    NSString* root = [NSString stringWithUTF8String:Comfy::IOS::DocumentsPath().c_str()];
+    NSString* mods = [root stringByAppendingPathComponent:@"Mods"];
+    NSFileManager* files = NSFileManager.defaultManager;
+    NSString* order = [mods stringByAppendingPathComponent:@"order.txt"];
+    NSMutableArray<NSString*>* names = [NSMutableArray array];
+    NSArray* discovered = [[files contentsOfDirectoryAtPath:mods error:nil]
+        sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)] ?: @[];
+    NSString* previous = [NSString stringWithContentsOfFile:order encoding:NSUTF8StringEncoding error:nil];
+    NSArray* saved = [previous componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] ?: @[];
+    for (NSString* name in [saved arrayByAddingObjectsFromArray:discovered]) {
+        BOOL directory = NO;
+        if ([discovered containsObject:name] && ![names containsObject:name] &&
+            [files fileExistsAtPath:[mods stringByAppendingPathComponent:name] isDirectory:&directory] && directory)
+            [names addObject:name];
+    }
+    UIAlertController* panel = [UIAlertController alertControllerWithTitle:@"Mod mounting order"
+        message:names.count ? @"Select a mod to move it to the top." : @"No mods installed."
+        preferredStyle:UIAlertControllerStyleAlert];
+    for (NSString* name in [names copy]) {
+        [panel addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction*) {
+                [names removeObject:name];
+                [names insertObject:name atIndex:0];
+                NSString* content = [[names componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+                if ([content writeToFile:order atomically:YES encoding:NSUTF8StringEncoding error:nil])
+                    [self refreshMods];
+            }]];
+    }
+    [panel addAction:[UIAlertAction actionWithTitle:@"Done" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:panel animated:YES completion:nil];
+}
+
 - (void)refreshMods {
     if (_runtime && _runtime->Playing()) return;
     if (![_glView makeCurrent]) return;
@@ -673,7 +738,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     if (@available(iOS 15.0, *)) {
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
     } else {
-        _displayLink.preferredFramesPerSecond = 60;
+        _displayLink.preferredFramesPerSecond = 45;
     }
     [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
@@ -696,6 +761,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     }
 }
 - (void)draw:(CADisplayLink*)link {
+    _settingsButton.hidden = _runtime && _runtime->Playing();
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     if (![_glView makeCurrent] || !_glView.framebufferWidth || !_glView.framebufferHeight) return;
     [self initializeEngine];
@@ -796,14 +862,14 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         if (frame) {
             if (!_videoQuad) _videoQuad = std::make_unique<Comfy::IOS::VideoQuad>();
             _videoQuad->Draw(frame, _videoWidth, _videoHeight, _glView.framebufferWidth,
-                             _glView.framebufferHeight, _pvAspectFill);
+                             _glView.framebufferHeight, _videoScaleMode);
             videoVisible = true;
         }
     }
     if (_usmActive && _runtime && _runtime->Playing() &&
         mediaTime + _offsets.movie >= 0.0 &&
         _usmPlayer->Frame(mediaTime + _offsets.movie)) {
-        _usmPlayer->Draw(_glView.framebufferWidth, _glView.framebufferHeight, _pvAspectFill);
+        _usmPlayer->Draw(_glView.framebufferWidth, _glView.framebufferHeight, _videoScaleMode);
         videoVisible = true;
     }
     if (_usmActive && _usmPlayer->Failed()) {

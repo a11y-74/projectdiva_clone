@@ -1,3 +1,4 @@
+#include "Diva3DPvPlayer.h"
 #include "GameRuntime.h"
 #if !defined(COMFY_PS4)
 #include "FileSystem_iOS.h"
@@ -65,6 +66,10 @@ std::string FavoriteKey(const SongChoice& song) {
 }
 }
 struct GameRuntime::Impl {
+    Diva3D::Diva3DPvPlayer pv3d;
+    SongChoice pv3dChoice;
+    bool pv3dAttempted = false;
+    double pv3dSongOffset = 0;
     std::vector<SongChoice> songs;
     std::vector<std::string> hitSoundNames;
     PortableDsc::RecordStore recordStore;
@@ -283,6 +288,7 @@ GameRuntime::~GameRuntime() {
     chrome.Reset();
     impl_->helperEx.reset(); impl_->helper.reset();
     impl_->target.reset(); impl_->renderer.reset();
+    impl_->pv3d.DestroyGL();
     if (impl_->backend) impl_->backend->DestroyGL();
 }
 bool GameRuntime::Initialize(const std::string& bundle, const std::string& documents, std::string& error) {
@@ -775,6 +781,9 @@ bool GameRuntime::Start(const SongChoice& choice, GameOffsets& offsets, std::str
         !PortableDsc::ImportChart(script, imported, error) ||
         !PortableDsc::BuildPlayPairs(imported, pairs, error)) return false;
     offsets.song = imported.songOffset.TotalSeconds();
+    impl_->pv3dChoice = choice;
+    impl_->pv3dAttempted = false;
+    impl_->pv3dSongOffset = offsets.song;
     offsets.movie = imported.movieOffset.TotalSeconds();
     offsets.duration = imported.duration.TotalSeconds();
     impl_->game = std::make_unique<PortableDsc::PlaySession>(
@@ -877,7 +886,28 @@ void GameRuntime::Draw(bool drawBackground) {
 
     p.camera.ProjectionSize = vec2(static_cast<f32>(p.width), static_cast<f32>(p.height));
     p.camera.CenterAndZoomToFit(vec2(1920.0f, 1080.0f));
-    p.target->Param.Clear = drawBackground;
+    bool rendered3d = false;
+    if (p.game && !p.game->Frame().resultMenu.active) {
+        if (!p.pv3dAttempted) {
+            p.pv3dAttempted = true;
+            p.pv3d.UnloadPV();
+            const auto& song = p.pv3dChoice;
+            p.pv3d.SetShaderCacheDirectory(song.artworkRoot+"/.shader_cache");
+            p.pv3d.SetRomRoots({song.artworkRoot});
+            if (song.pvId >= 0 && p.pv3d.Has3DPv(song.pvId,song.artworkRoot,true)) {
+                if (p.pv3d.IsInitialized() || p.pv3d.InitGL(p.width,p.height,p.backend,p.renderer.get())) {
+                    p.pv3d.SetRomRoots({song.artworkRoot});
+                    p.pv3d.LoadPV(song.pvId,song.artworkRoot,song.chart);
+                }
+            }
+        }
+        if (!frontendMode && p.pv3d.IsLoaded()) {
+            p.pv3d.RenderAtSongTime(p.game->PlaybackTime()+p.pv3dSongOffset,p.width,p.height);
+            p.backend->SetViewport(p.width,p.height);
+            rendered3d = true;
+        }
+    }
+    p.target->Param.Clear = !rendered3d && drawBackground;
     p.target->Param.ClearColor = vec4(0.004f, 0.035f, 0.075f, 1.0f);
     p.renderer->Begin(p.camera, *p.target);
     if (frontendMode) {
@@ -893,7 +923,7 @@ void GameRuntime::Draw(bool drawBackground) {
             std::chrono::duration<double>(std::chrono::steady_clock::now() - p.lastPauseTap).count() <= 0.45;
         // Pass 1: Stage/video -> Tap/Classic Touch Controls (STRICTLY UNDERNEATH chart notes!) -> Chart Notes/Trails/Buttons
         PortableDsc::RenderPlaySessionFrame(*p.game, *p.renderer, *p.helper, *p.helperEx,
-            drawBackground, [&](Render::Renderer2D& target) {
+            !rendered3d && drawBackground, [&](Render::Renderer2D& target) {
                 if (!p.game->Frame().resultMenu.active)
                     PortableDsc::DrawGameplayTouchControls(target, *p.helper, hud);
             }, 1920.0f, bottomExt, false, true);

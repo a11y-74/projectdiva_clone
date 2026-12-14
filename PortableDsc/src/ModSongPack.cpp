@@ -2,10 +2,13 @@
 #include "IO/File.h"
 #include "PortablePath.h"
 #include "Database/SprDB.h"
+#include "Database/Game/GmPvListDB.h"
 #include "Graphics/Auth2D/SprSet.h"
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <filesystem>
+#include <set>
 #include <sstream>
 
 namespace Comfy::PortableDsc
@@ -35,6 +38,263 @@ namespace Comfy::PortableDsc
             for (const auto& part : relative)
                 if (part == "..") return {};
             return PathToUtf8(PathFromUtf8(root) / relative);
+        }
+
+        std::vector<std::filesystem::path> CollectLayeredSteamRoots(const std::filesystem::path& input)
+        {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            std::vector<fs::path> layers;
+            auto addDir = [&](const fs::path& d) {
+                if (!fs::is_directory(d, ec)) return;
+                for (const auto& ex : layers)
+                    if (fs::equivalent(ex, d, ec)) return;
+                layers.push_back(d);
+            };
+            fs::path steamRom = input;
+            if (fs::is_directory(input / "rom", ec))
+                steamRom = input / "rom";
+            const bool hasSwitchDb = fs::is_regular_file(steamRom / "pv_db_switch.txt", ec);
+            const bool hasSongs = fs::is_directory(steamRom / "sound" / "song", ec);
+            if (!hasSwitchDb && !hasSongs)
+                return {};
+            // Check sibling Mega Mix+ unpacked layout (rom_steam, rom_switch, rom_ps4_dlc, rom_ps4_patch, rom_ps4, rom)
+            fs::path container = steamRom.parent_path();
+            if (PathToUtf8(steamRom.filename()) == "rom")
+                container = container.parent_path();
+            if (!hasSwitchDb && !fs::is_directory(container / "rom", ec))
+                return {};
+            addDir(steamRom);
+            addDir(container / "rom_steam" / "rom");
+            addDir(container / "rom_switch" / "rom");
+            addDir(container / "rom_ps4_dlc" / "rom");
+            addDir(container / "rom_ps4_patch" / "rom");
+            addDir(container / "rom_ps4" / "rom");
+            addDir(container / "rom");
+            // Optional PDAFT rom fallback for complete Japanese pv_db.txt metadata (lyrics, sabi, ratings)
+            addDir(PathFromUtf8("e:\\Новая папка (2)\\PDAFT\\SBZV_6.00\\rom"));
+            return layers;
+        }
+
+        std::string FindInLayers(const std::vector<std::filesystem::path>& layers, const std::string& rel)
+        {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            std::string clean = rel;
+            std::replace(clean.begin(), clean.end(), '\\', '/');
+            if (clean.rfind("rom/", 0) == 0) clean.erase(0, 4);
+            const auto relPath = PathFromUtf8(clean);
+            if (relPath.empty() || relPath.is_absolute() || relPath.has_root_name()) return {};
+            for (const auto& layer : layers)
+            {
+                const auto cand = layer / relPath;
+                if (fs::is_regular_file(cand, ec))
+                    return PathToUtf8(cand);
+            }
+            return {};
+        }
+
+        bool LoadLayeredSteamSongPack(const std::vector<std::filesystem::path>& layers, std::vector<ModSong>& songs)
+        {
+            namespace fs = std::filesystem;
+            if (layers.empty()) return false;
+            std::error_code ec;
+            const std::string primaryRoot = PathToUtf8(layers.front());
+
+            // 1. Parse pv_db.txt (metadata, lyrics, sabi, ratings, alt songs) from any layer that has it
+            std::map<int, ModSong> byId;
+            for (auto it = layers.rbegin(); it != layers.rend(); ++it)
+            {
+                for (const char* dbName : { "pv_db.txt", "mod_pv_db.txt" })
+                {
+                    const auto dbPath = *it / dbName;
+                    if (!fs::is_regular_file(dbPath, ec)) continue;
+                    std::vector<ModSong> parsed;
+                    std::string err;
+                    if (ParseModPvDatabase(IO::File::ReadAllText(PathToUtf8(dbPath)), PathToUtf8(*it), parsed, err))
+                    {
+                        for (auto& s : parsed)
+                            byId[s.id] = std::move(s);
+                    }
+                }
+            }
+
+            // 2. Also load gm_pv_list_tbl.farc for official song names (covers Mega Mix+ exclusives too)
+            std::map<int, std::string> pvListNames;
+            for (const auto& layer : layers)
+            {
+                const auto tbl = layer / "gm_pv_list_tbl.farc";
+                if (!fs::is_regular_file(tbl, ec)) continue;
+                if (auto list = IO::File::Load<Database::GmPvListDB>(PathToUtf8(tbl) + "<gm_pv_list.bin>"))
+                {
+                    for (const auto& entry : list->Entries)
+                        if (entry.ID >= 0 && !entry.Name.empty())
+                            pvListNames[entry.ID] = entry.Name;
+                    break;
+                }
+            }
+            if (auto list = IO::File::Load<Database::GmPvListDB>("dev_rom/gm_pv_list_tbl.farc<gm_pv_list.bin>"))
+            {
+                for (const auto& entry : list->Entries)
+                    if (entry.ID >= 0 && !entry.Name.empty() && pvListNames.find(entry.ID) == pvListNames.end())
+                        pvListNames[entry.ID] = entry.Name;
+            }
+
+            // 3. Parse pv_db_switch.txt to collect Mega Mix+ PV IDs & fallback difficulty ratings
+            std::map<int, std::array<float, 5>> switchRatings;
+            if (const auto swPath = layers.front() / "pv_db_switch.txt"; fs::is_regular_file(swPath, ec))
+            {
+                std::istringstream input(IO::File::ReadAllText(PathToUtf8(swPath)));
+                std::string line;
+                while (std::getline(input, line))
+                {
+                    if (line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);
+                    line = Trim(line);
+                    if (line.rfind("pv_", 0) != 0) continue;
+                    const auto dot = line.find('.');
+                    const auto eq = line.find('=');
+                    if (dot == std::string::npos || eq == std::string::npos || dot > eq) continue;
+                    const int id = Integer(std::string_view(line).substr(3, dot - 3));
+                    if (id < 0 || id > 9999) continue;
+                    const std::string key = Trim(std::string_view(line).substr(dot + 1, eq - dot - 1));
+                    const std::string val = Trim(std::string_view(line).substr(eq + 1));
+                    if (key.find(".level") != std::string::npos && val.rfind("PV_LV_", 0) == 0)
+                    {
+                        int d = -1;
+                        if (key.find("easy") != std::string::npos) d = 0;
+                        else if (key.find("normal") != std::string::npos) d = 1;
+                        else if (key.find("hard") != std::string::npos) d = 2;
+                        else if (key.find("extreme") != std::string::npos) d = 3;
+                        const auto split = val.find('_', 6);
+                        if (d >= 0 && split != std::string::npos)
+                        {
+                            const int whole = Integer(std::string_view(val).substr(6, split - 6));
+                            const int half = Integer(std::string_view(val).substr(split + 1));
+                            if (whole >= 0 && whole <= 10 && (half == 0 || half == 5))
+                            {
+                                auto& arr = switchRatings[id];
+                                if (arr[0] == 0.0f && arr[1] == 0.0f && arr[2] == 0.0f && arr[3] == 0.0f && arr[4] == 0.0f)
+                                    arr.fill(-1.0f);
+                                arr[d] = whole + half * 0.1f;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Discover all primary OGG songs in rom_steam/rom/sound/song
+            std::set<int> discoveredIds;
+            const auto songDir = layers.front() / "sound" / "song";
+            if (fs::is_directory(songDir, ec))
+            {
+                for (fs::directory_iterator it(songDir, ec), end; !ec && it != end; it.increment(ec))
+                {
+                    if (!it->is_regular_file(ec)) continue;
+                    const std::string fn = PathToUtf8(it->path().filename());
+                    if (fn.size() < 8 || fn.compare(fn.size() - 4, 4, ".ogg") != 0 || fn.rfind("pv_", 0) != 0) continue;
+                    const std::string mid = fn.substr(3, fn.size() - 7);
+                    const int id = Integer(mid, -1);
+                    if (id >= 0 && id <= 9999)
+                        discoveredIds.insert(id);
+                }
+            }
+            if (discoveredIds.empty()) return false;
+
+            const char* diffSuffix[5] = { "easy", "normal", "hard", "extreme", "extreme_1" };
+            for (int id : discoveredIds)
+            {
+                char audioRel[64];
+                std::snprintf(audioRel, sizeof(audioRel), "sound/song/pv_%03d.ogg", id);
+                const std::string audioPath = FindInLayers(layers, audioRel);
+                if (audioPath.empty()) continue;
+
+                ModSong song;
+                if (auto it = byId.find(id); it != byId.end())
+                    song = std::move(it->second);
+                song.id = id;
+                song.romRoot = primaryRoot;
+                song.audio = audioPath;
+                song.isBaseGamePack = true;
+
+                // Resolve alternate vocal tracks inside the layered ROM stack
+                for (auto& alt : song.alternateSongs)
+                {
+                    if (!alt.audio.empty() && !fs::is_regular_file(PathFromUtf8(alt.audio), ec))
+                    {
+                        const std::string fn = PathToUtf8(PathFromUtf8(alt.audio).filename());
+                        alt.audio = FindInLayers(layers, "sound/song/" + fn);
+                    }
+                }
+
+                // Resolve title fallback from gm_pv_list_tbl.farc
+                if (song.title.empty())
+                {
+                    if (auto itN = pvListNames.find(id); itN != pvListNames.end())
+                        song.title = itN->second;
+                    else
+                    {
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "PV %03d", id);
+                        song.title = buf;
+                    }
+                }
+                if (song.titleEnglish.empty())
+                {
+                    if (auto itN = pvListNames.find(id); itN != pvListNames.end())
+                        song.titleEnglish = itN->second;
+                }
+
+                // Resolve movie fallback (.mp4 or .usm) across layers
+                if (song.movie.empty() || !fs::is_regular_file(PathFromUtf8(song.movie), ec))
+                {
+                    char movMp4[64], movUsm[64];
+                    std::snprintf(movMp4, sizeof(movMp4), "movie/pv_%03d.mp4", id);
+                    std::snprintf(movUsm, sizeof(movUsm), "movie/pv_%03d.usm", id);
+                    std::string foundMov = FindInLayers(layers, movMp4);
+                    if (foundMov.empty()) foundMov = FindInLayers(layers, movUsm);
+                    song.movie = foundMov;
+                }
+
+                // Resolve DSC charts across all Mega Mix+ layers (steam -> switch -> ps4_dlc -> ps4_patch -> ps4 -> base rom)
+                bool anyChart = false;
+                for (int d = 0; d < 5; ++d)
+                {
+                    auto& ch = song.charts[d];
+                    std::string resolved;
+                    if (!ch.path.empty())
+                    {
+                        if (fs::is_regular_file(PathFromUtf8(ch.path), ec))
+                        {
+                            resolved = ch.path;
+                        }
+                        else
+                        {
+                            const std::string fn = PathToUtf8(PathFromUtf8(ch.path).filename());
+                            resolved = FindInLayers(layers, "script/" + fn);
+                        }
+                    }
+                    if (resolved.empty())
+                    {
+                        char scriptRel[64];
+                        std::snprintf(scriptRel, sizeof(scriptRel), "script/pv_%03d_%s.dsc", id, diffSuffix[d]);
+                        resolved = FindInLayers(layers, scriptRel);
+                    }
+                    ch.path = resolved;
+                    ch.enabled = !resolved.empty();
+                    if (ch.enabled)
+                    {
+                        anyChart = true;
+                        if (ch.rating < 0.0f)
+                        {
+                            if (auto itR = switchRatings.find(id); itR != switchRatings.end() && itR->second[d] >= 0.0f)
+                                ch.rating = itR->second[d];
+                        }
+                    }
+                }
+                if (anyChart)
+                    songs.push_back(std::move(song));
+            }
+            return !songs.empty();
         }
     }
 
@@ -155,6 +415,13 @@ namespace Comfy::PortableDsc
     {
         namespace fs = std::filesystem;
         songs.clear();
+        const auto base = PathFromUtf8(root);
+        // Support Mega Mix+ unpacked rom_steam (with sibling rom_switch / rom_ps4* / rom layers)
+        if (const auto steamLayers = CollectLayeredSteamRoots(base); !steamLayers.empty())
+        {
+            if (LoadLayeredSteamSongPack(steamLayers, songs))
+                return true;
+        }
         auto readFolder = [&](const fs::path& folder)
         {
             std::error_code ec;
@@ -178,24 +445,46 @@ namespace Comfy::PortableDsc
                 songs.insert(songs.end(), std::make_move_iterator(parsed.begin()),
                     std::make_move_iterator(parsed.end()));
         };
-        const auto base = PathFromUtf8(root);
         readFolder(base);
+        std::error_code romError;
+        if (fs::is_regular_file(base / "stage_data.bin",romError) && fs::is_regular_file(base / "pv_db.txt",romError)) {
+            for (auto& song : songs) song.isBaseGamePack = true;
+            if (songs.empty()) error = "No arcade PV records";
+            return !songs.empty();
+        }
         auto scanSubdirMods = [&](const fs::path& container)
         {
             std::error_code dirEc;
             if (!fs::is_directory(container, dirEc) || dirEc) return;
             std::error_code ec;
-            for (fs::directory_iterator it(container, ec), end; !ec && it != end; it.increment(ec))
+            std::vector<fs::path> folders;
+            for (fs::directory_iterator it(container, ec), end; !ec && it != end; it.increment(ec)) {
+                std::error_code entryError;
+                if (it->is_directory(entryError)) folders.push_back(it->path());
+            }
+            std::sort(folders.begin(), folders.end());
+            std::vector<fs::path> ordered;
+            std::istringstream order(IO::File::ReadAllText(PathToUtf8(container / "order.txt")));
+            std::string nameFromOrder;
+            while (std::getline(order, nameFromOrder)) {
+                if (!nameFromOrder.empty() && nameFromOrder.back() == '\r') nameFromOrder.pop_back();
+                const auto found = std::find_if(folders.begin(), folders.end(), [&](const auto& folder) {
+                    return PathToUtf8(folder.filename()) == nameFromOrder;
+                });
+                if (found == folders.end()) continue;
+                ordered.push_back(*found);
+                folders.erase(found);
+            }
+            ordered.insert(ordered.end(), folders.begin(), folders.end());
+            for (const auto& folder : ordered)
             {
-                std::error_code entryEc;
-                if (!it->is_directory(entryEc) || entryEc) continue;
-                const auto name = PathToUtf8(it->path().filename());
+                const auto name = PathToUtf8(folder.filename());
                 if (name == "mods" || name == "2d" || name == "script" || name == "sound" ||
                     name == "movie" || name == "Assets" || name == "config" || name == "songs")
                     continue;
-                const auto nestedRom = it->path() / "rom";
+                const auto nestedRom = folder / "rom";
                 std::error_code romEc;
-                readFolder(fs::is_directory(nestedRom, romEc) && !romEc ? nestedRom : it->path());
+                readFolder(fs::is_directory(nestedRom, romEc) && !romEc ? nestedRom : folder);
             }
         };
         scanSubdirMods(base / "mods");
@@ -206,18 +495,49 @@ namespace Comfy::PortableDsc
 
     std::unique_ptr<Graphics::SprSet> LoadModSongArtwork(const std::string& root, int pvId)
     {
+        namespace fs = std::filesystem;
         char stem[64];
         std::snprintf(stem, sizeof(stem), "spr_sel_pv%03d", pvId);
-        const auto base = PathFromUtf8(root) / "2d";
-        const auto archive = PathToUtf8(base / (std::string(stem) + ".farc"));
-        if (!IO::File::Exists(archive)) return nullptr;
+        std::vector<fs::path> twoDDirs;
+        auto add2D = [&](const fs::path& d) {
+            std::error_code ec;
+            if (fs::is_directory(d, ec)) twoDDirs.push_back(d);
+        };
+        const fs::path rootPath = PathFromUtf8(root);
+        add2D(rootPath / "2d");
+        add2D(rootPath / "rom" / "2d");
+        // If this is a Mega Mix+ rom_steam pack, also probe sibling rom_switch/rom/2d (247 song jackets!) & localized 2d dirs
+        fs::path container = rootPath.parent_path();
+        if (PathToUtf8(rootPath.filename()) == "rom")
+            container = container.parent_path();
+        if (fs::exists(rootPath / "pv_db_switch.txt")) {
+        add2D(container / "rom_steam_en" / "rom" / "2d");
+        add2D(container / "rom_switch_en" / "rom" / "2d");
+        add2D(container / "rom_switch" / "rom" / "2d");
+        add2D(container / "rom_ps4" / "rom" / "2d");
+        add2D(container / "rom" / "2d");
+        }
+
+        fs::path base;
+        std::string archive;
+        for (const auto& candDir : twoDDirs)
+        {
+            const auto candArch = PathToUtf8(candDir / (std::string(stem) + ".farc"));
+            if (IO::File::Exists(candArch))
+            {
+                base = candDir;
+                archive = candArch;
+                break;
+            }
+        }
+        if (archive.empty()) return nullptr;
         auto sprites = IO::File::Load<Graphics::SprSet>(archive + "<" + stem + ".bin>");
         if (!sprites) return nullptr;
         std::error_code ec;
         std::vector<std::filesystem::path> paths;
         for (std::filesystem::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
             const auto name = PathToUtf8(it->path().filename());
-            if (name.size() >= 11 && name.compare(name.size() - 11, 11, "_spr_db.bin") == 0)
+            if (name == "spr_db.bin" || (name.size() >= 11 && name.compare(name.size() - 11, 11, "_spr_db.bin") == 0))
                 paths.push_back(it->path());
         }
         std::sort(paths.begin(), paths.end());
