@@ -36,7 +36,7 @@ Song charts and music are likewise user-supplied via external mod / song packs (
 
 ### Android
 
-**Published APK.** The release uses the previous Android build with system OpenGL ES. The ANGLE button runs a compatibility check.
+**Published APK.** The [Android audio sync build](https://github.com/a11y-74/projectdiva_clone/tree/ed0b56f29194270b78ae87ce8858005941a508e9) uses system OpenGL ES. The ANGLE button runs a compatibility check.
 
 **Source builds only.** The current main branch includes [ANGLE from AOSP](https://android.googlesource.com/platform/packages/modules/ANGLE/+/9a0834cc8a5f3427dae2f6e87de4dfae50cb781c/). By default the game tries ANGLE over Vulkan and falls back to system OpenGL ES 3 if it cannot create the ANGLE context or window. Devices with 16 KB memory pages use system GLES because these ANGLE binaries have 4 KB alignment.
 

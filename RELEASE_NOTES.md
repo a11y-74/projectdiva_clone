@@ -6,6 +6,12 @@
 
 ## What's new
 
+### Android audio sync fix
+
+The [updated Android build](https://github.com/a11y-74/projectdiva_clone/tree/ed0b56f29194270b78ae87ce8858005941a508e9) keeps the system OpenGL ES renderer. Notes and input now follow the song samples reaching the audio output, even when the device inserts silence or stops reporting playback timestamps. Seeking and starting a song use the same timing adjustment.
+
+If you installed an earlier APK from this release, download the new APK manually and install it over the existing app. The release tag has stayed the same.
+
 ### 3D rendering
 
 The engine renders 3D scenes during gameplay. This update improves character shaders, lighting, fog, shadows, bloom and color processing. It also fixes character placement in duets and physics for long skirts. On Windows, you can choose the rendering resolution in **Settings**.
@@ -62,6 +68,6 @@ You need the base game assets to play. See the [README](https://github.com/a11y-
 
 ```text
 02dcb7c466659b25f0af62173793f737d01783356f47078a9000911d1a80ef2e  dsc-win.exe
-20cf9c565f7a637edae6eaf37954fad6f4c2c8bec327105041b77bece473c34e  ProjectDivaFT-Android.apk
+3f41361ac7696a71832d0d7bb47988f5c846be0999606619bffb0f58ad4ab01c  ProjectDivaFT-Android.apk
 b02e0e226a4331ff3fb56af002954940ca27185de5acdc377a62adf86cbf8b3a  ProjectDivaFT-iOS.ipa
 ```
