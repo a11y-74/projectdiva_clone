@@ -6,6 +6,8 @@
 #else
 #include <GLES3/gl3.h>
 #endif
+#include <filesystem>
+#include <string>
 #include <unordered_map>
 
 namespace Comfy::Android
@@ -18,6 +20,7 @@ namespace Comfy::Android
 
 		void InitGL();
 		void DestroyGL();
+		void SetTextureCacheDirectory(const std::string& dir) { textureCacheRoot = std::filesystem::u8path(dir); }
 		void SetViewport(i32 width, i32 height) override;
 
 		void UploadTexture(const Graphics::Tex& tex) override;
@@ -40,10 +43,13 @@ namespace Comfy::Android
 			GLuint mainTex = 0;
 			GLuint cbCrTex = 0;
 			bool isYCbCr = false;
+			bool isCompressed = false;
+			GLenum compressedFormat = 0;
 			ivec2 size {};
 			PortableDsc::DecodedRG8 pendingYA;
 			PortableDsc::DecodedRG8 pendingCbCr;
 			PortableDsc::DecodedRGBA8 pendingRGBA;
+			std::vector<u8> pendingCompressed;
 			bool uploaded = false;
 		};
 
@@ -52,9 +58,13 @@ namespace Comfy::Android
 		void BindSamplerParams(GLuint texId, Graphics::TextureAddressMode addrU, Graphics::TextureAddressMode addrV, Graphics::TextureFilter filter);
 		void SetBlendMode(Graphics::AetBlendMode mode);
 
+		static constexpr int kVboRingSlots = 3;
+		static constexpr size_t kMaxStaticQuads = 8192;
 		GLuint program = 0;
 		GLuint vao = 0;
-		GLuint vbo = 0;
+		GLuint vboRing[kVboRingSlots] = {};
+		size_t vboSlotCap[kVboRingSlots] = {};
+		int vboRingSlot = 0;
 		GLuint ebo = 0;
 		GLint uViewProj = -1;
 		GLint uTex = -1;
@@ -74,6 +84,7 @@ namespace Comfy::Android
 		i32 viewportHeight = 1080;
 		bool glInitialized = false;
 
+		std::filesystem::path textureCacheRoot;
 		std::unordered_map<const Graphics::Tex*, GlTexture> textures;
 		std::vector<Render::Detail::SpriteVertex> cpuVerts;
 		std::vector<u16> cpuIndices;

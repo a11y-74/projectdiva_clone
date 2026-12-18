@@ -24,9 +24,12 @@ namespace Comfy::Android
     class NativeAudio
     {
     public:
-        NativeAudio(int rate, int burst);
+        NativeAudio(int rate, int burst, bool captureSafe = true);
         ~NativeAudio();
         bool Open();
+        bool Reopen();
+        void SetCaptureSafe(bool enabled);
+        bool CaptureSafe() const { return captureSafe; }
         NativeSong* Decode(const uint8_t* bytes, size_t size);
         void Install(NativeSong* song); // UI thread; retires previous PCM after callback acknowledgement
         bool Event(int type, int slot, int index, float volume, const std::string& name);
@@ -61,10 +64,16 @@ namespace Comfy::Android
         void Apply(const Command& command);
         void Start(int slot, int sound, float gain, int64_t frame = 0, bool loop = false);
         bool Push(Command command);
+        bool OpenStream();
+        void CloseStream();
         bool LoadSounds();
         int Find(const std::string& name) const;
         AAudioStream* stream = nullptr;
-        int rate, requestedBurst, burst = 0, lastXruns = 0;
+        int requestedRate, rate, requestedBurst, burst = 0, lastXruns = 0;
+        bool captureSafe = true;
+        bool soundsLoaded = false;
+        int reopenAttempts = 0;
+        int64_t lastReopenNs = 0;
         std::atomic<int> error {AAUDIO_OK};
         AudioQueue<Command, 1024> commands;
         AudioTimeline timeline;
@@ -85,6 +94,9 @@ namespace Comfy::Android
         float musicGain = 1, buttonGain = 1, effectGain = 1;
         float vocalGain = 1, vocalTarget = 1;
         int64_t lastService = 0;
+        int64_t lastTsFrame = 0;
+        int64_t lastTsTimeNs = 0;
+        bool hasValidTimestamp = false;
         double lastPosition = 0;
         double pendingSeek = 0;
         std::atomic<uint64_t> seeksApplied {0};

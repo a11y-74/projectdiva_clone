@@ -21,6 +21,9 @@ namespace Comfy::PortableDsc
         double previewStart = -1.0;
         double previewDuration = 25.0;
         bool isBaseGamePack = false;
+        int performerCount = 1;
+        std::array<std::string, 3> performerChara { "MIK", "", "" };
+        std::array<int, 3> performerCostume { 1, 1, 1 };
         std::array<ModChart, 5> charts;
         std::map<int, std::string> lyrics, lyricsEnglish;
         std::vector<AlternateSong> alternateSongs;

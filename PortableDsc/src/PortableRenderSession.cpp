@@ -120,13 +120,12 @@ namespace Comfy::PortableDsc
 			bg.DrawDim = true;
 			bg.PlaybackTime = TimeSpan::FromSeconds(frame.hud.playbackTime);
 			renderHelper.DrawBackground(renderer, bg);
+			// Only draw the dark fallback band below y=1080 when no 3D PV or 2D video is behind it!
+			if (bottomHudOffset > 0.0f)
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(0.0f, 1080.0f), vec2(virtualWidth, bottomHudOffset),
+					vec4(0.004f, 0.035f, 0.075f, 1.0f)));
 		}
-		// The 4:3 extension below the 1080 stage is a themed band, not a
-		// stretched playfield. Bottom HUD elements are anchored inside it.
-		if (bottomHudOffset > 0.0f)
-			renderer.Draw(Render::RenderCommand2D(
-				vec2(0.0f, 1080.0f), vec2(virtualWidth, bottomHudOffset),
-				vec4(0.004f, 0.035f, 0.075f, 1.0f)));
 
 		// Classic pads sit under every flying note and under the pause/result
 		// popups. Draw them before queueing targets so the later flush paints

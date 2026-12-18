@@ -37,15 +37,22 @@ import kotlin.concurrent.thread
 class LauncherActivity : AppCompatActivity() {
 
     private lateinit var rootView: View
+    private lateinit var assetsCard: MaterialCardView
     private lateinit var assetsBadge: TextView
     private lateinit var assetsPathText: TextView
     private lateinit var modsBadge: TextView
     private lateinit var modsHierarchyContainer: LinearLayout
     private lateinit var progressBar: LinearProgressIndicator
     private lateinit var progressText: TextView
+    private lateinit var dmaQueueCard: MaterialCardView
+    private lateinit var dmaQueueTitle: TextView
+    private lateinit var dmaQueueDetail: TextView
+    private lateinit var dmaQueueBar: LinearProgressIndicator
+    private lateinit var dmaQueueClearBtn: TextView
     private lateinit var launchButton: MaterialButton
     private val interactiveButtons = mutableListOf<MaterialButton>()
     private val expandedMods = mutableSetOf<String>()
+    private val dmaQueueListener: () -> Unit = { updateDmaQueueBanner() }
 
     @Volatile
     private var busy = false
@@ -64,11 +71,20 @@ class LauncherActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(buildUi())
         refreshStatus()
+        DmaStoreHelper.addQueueListener(dmaQueueListener)
+        updateDmaQueueBanner()
+        DmaStoreHelper.checkGitHubUpdate(this, silentIfUpToDate = true)
+    }
+
+    override fun onDestroy() {
+        DmaStoreHelper.removeQueueListener(dmaQueueListener)
+        super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
         if (!busy) refreshStatus()
+        updateDmaQueueBanner()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -103,71 +119,158 @@ class LauncherActivity : AppCompatActivity() {
             R.color.md_theme_onSecondaryContainer
         )
 
-        val scroll = NestedScrollView(this).apply {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(surfaceBg)
+        }
+        rootView = root
+
+        val scroll = NestedScrollView(this).apply {
             isFillViewport = true
         }
-        rootView = scroll
-
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(32))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         scroll.addView(container, LinearLayout.LayoutParams(-1, -2))
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        ViewCompat.setOnApplyWindowInsetsListener(scroll) { _, insets ->
+        // Sticky bottom Launch bar (ALWAYS visible on screen!)
+        val bottomDivider = View(this).apply { setBackgroundColor(outlineVariant) }
+        root.addView(bottomDivider, LinearLayout.LayoutParams(-1, dp(1)))
+
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(surfaceBg)
+            setPadding(dp(16), dp(10), dp(16), dp(14))
+        }
+        launchButton = MaterialButton(this).apply {
+            text = getString(R.string.launcher_btn_launch)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            cornerRadius = dp(26)
+            isAllCaps = false
+            minimumHeight = dp(52)
+            setOnClickListener { onLaunchClicked() }
+            interactiveButtons.add(this)
+        }
+        bottomBar.addView(launchButton, LinearLayout.LayoutParams(-1, dp(52)))
+        root.addView(bottomBar, LinearLayout.LayoutParams(-1, -2))
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             container.setPadding(
-                dp(20) + bars.left,
-                dp(20) + bars.top,
-                dp(20) + bars.right,
-                dp(28) + bars.bottom
+                dp(16) + bars.left,
+                dp(10) + bars.top,
+                dp(16) + bars.right,
+                dp(12)
+            )
+            bottomBar.setPadding(
+                dp(16) + bars.left,
+                dp(10),
+                dp(16) + bars.right,
+                dp(12) + bars.bottom
             )
             insets
         }
 
-        // ---- Header with Future Tone Logo + Title ----
+        // ---- Compact Header: Logo + Title on one tight row ----
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(8), dp(8), dp(8), dp(20))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(10))
         }
         val logo = ImageView(this).apply {
             setImageResource(R.drawable.launcher_logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
-            maxHeight = dp(96)
+            maxHeight = dp(38)
+            maxWidth = dp(110)
         }
-        header.addView(logo, LinearLayout.LayoutParams(-1, -2).apply {
-            bottomMargin = dp(10)
+        header.addView(logo, LinearLayout.LayoutParams(-2, dp(38)).apply {
+            marginEnd = dp(10)
         })
         header.addView(TextView(this).apply {
             text = getString(R.string.launcher_title)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(onSurface)
-            gravity = Gravity.CENTER_HORIZONTAL
         })
         container.addView(header)
 
-        // ---- Progress Bar (shown during ZIP extraction) ----
+        // ---- Progress Bar (shown during ZIP extraction / shader compile) ----
         progressBar = LinearProgressIndicator(this).apply {
             isIndeterminate = true
             visibility = View.GONE
             trackCornerRadius = dp(6)
         }
         progressText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(onSurfaceVariant)
-            setPadding(dp(4), dp(6), dp(4), dp(14))
+            setPadding(dp(4), dp(4), dp(4), dp(10))
             visibility = View.GONE
         }
         container.addView(progressBar, LinearLayout.LayoutParams(-1, -2))
         container.addView(progressText, LinearLayout.LayoutParams(-1, -2))
 
+        // ---- Compact Live DMA Download Queue Card (visible while queue is active) ----
+        dmaQueueCard = MaterialCardView(this).apply {
+            radius = dp(16).toFloat()
+            cardElevation = 0f
+            setCardBackgroundColor(surfaceContainer)
+            strokeWidth = dp(1)
+            strokeColor = outlineVariant
+            visibility = View.GONE
+        }
+        val queueInner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        val queueHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        dmaQueueTitle = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(onSurface)
+        }
+        dmaQueueClearBtn = TextView(this).apply {
+            text = "Очистить"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@LauncherActivity, R.color.status_warn))
+            setPadding(dp(10), dp(2), dp(2), dp(2))
+            visibility = View.GONE
+            setOnClickListener {
+                val cleared = DmaStoreHelper.clearPendingQueue()
+                if (cleared > 0) {
+                    Snackbar.make(rootView, "Удалено из очереди: $cleared", Snackbar.LENGTH_SHORT).show()
+                }
+            }
+        }
+        queueHeader.addView(dmaQueueTitle, LinearLayout.LayoutParams(0, -2, 1f))
+        queueHeader.addView(dmaQueueClearBtn, LinearLayout.LayoutParams(-2, -2))
+        dmaQueueDetail = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(onSurfaceVariant)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        dmaQueueBar = LinearProgressIndicator(this).apply {
+            isIndeterminate = true
+            max = 100
+            trackCornerRadius = dp(6)
+        }
+        queueInner.addView(queueHeader, LinearLayout.LayoutParams(-1, -2))
+        queueInner.addView(dmaQueueDetail, LinearLayout.LayoutParams(-1, -2))
+        queueInner.addView(dmaQueueBar, LinearLayout.LayoutParams(-1, -2))
+        dmaQueueCard.addView(queueInner, LinearLayout.LayoutParams(-1, -2))
+        container.addView(dmaQueueCard, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(10)
+        })
+
         fun makeCard(): Pair<MaterialCardView, LinearLayout> {
             val card = MaterialCardView(this).apply {
-                radius = dp(24).toFloat()
+                radius = dp(18).toFloat()
                 cardElevation = 0f
                 setCardBackgroundColor(surfaceContainer)
                 strokeWidth = dp(1)
@@ -176,27 +279,30 @@ class LauncherActivity : AppCompatActivity() {
             }
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(20), dp(18), dp(20), dp(18))
+                setPadding(dp(14), dp(12), dp(14), dp(12))
             }
             card.addView(inner, LinearLayout.LayoutParams(-1, -2))
             container.addView(card, LinearLayout.LayoutParams(-1, -2).apply {
-                bottomMargin = dp(14)
+                bottomMargin = dp(10)
             })
             return card to inner
         }
 
         fun makeBadge(): TextView = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
         }
 
-        fun makeTonalButton(label: String, onClick: () -> Unit): MaterialButton {
+        fun makeTonalButton(label: String, compact: Boolean = false, onClick: () -> Unit): MaterialButton {
             return MaterialButton(this, null, com.google.android.material.R.attr.materialButtonStyle).apply {
                 text = label
-                cornerRadius = dp(22)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 12.5f else 13.5f)
+                cornerRadius = dp(18)
                 isAllCaps = false
-                minimumHeight = dp(48)
+                minimumHeight = dp(if (compact) 40 else 44)
+                insetTop = dp(2)
+                insetBottom = dp(2)
                 backgroundTintList = ColorStateList.valueOf(secondaryContainer)
                 setTextColor(onSecondaryContainer)
                 setOnClickListener { if (!busy) onClick() }
@@ -204,29 +310,34 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
 
-        // ---- Card 1: Game Assets (ZIP import straight into game directory) ----
-        val (_, assetsInner) = makeCard()
-        assetsInner.addView(TextView(this).apply {
+        // ---- Card 1: Game Assets (auto-hidden once assets are installed!) ----
+        val (aCard, assetsInner) = makeCard()
+        assetsCard = aCard
+        val assetsHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        assetsHeaderRow.addView(TextView(this).apply {
             text = getString(R.string.launcher_assets_title)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(onSurface)
-        })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         assetsBadge = makeBadge()
-        assetsInner.addView(assetsBadge, LinearLayout.LayoutParams(-2, -2).apply {
-            topMargin = dp(8)
-            bottomMargin = dp(8)
+        assetsHeaderRow.addView(assetsBadge, LinearLayout.LayoutParams(-2, -2))
+        assetsInner.addView(assetsHeaderRow, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(6)
         })
         assetsInner.addView(TextView(this).apply {
             text = getString(R.string.launcher_assets_desc)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(onSurfaceVariant)
-            setLineSpacing(dp(2).toFloat(), 1.0f)
+            setLineSpacing(dp(1).toFloat(), 1.0f)
         })
         assetsPathText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(onSurfaceVariant)
-            setPadding(0, dp(8), 0, dp(12))
+            setPadding(0, dp(4), 0, dp(8))
         }
         assetsInner.addView(assetsPathText)
         assetsInner.addView(
@@ -236,86 +347,101 @@ class LauncherActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(-1, -2)
         )
 
-        // ---- Card 2: Mods (multi-ZIP installer + hierarchical tree) ----
+        // ---- Card 2: Compact Mods Card ----
         val (_, modsInner) = makeCard()
-        modsInner.addView(TextView(this).apply {
+        val modsHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        modsHeaderRow.addView(TextView(this).apply {
             text = getString(R.string.launcher_mods_title)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(onSurface)
-        })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         modsBadge = makeBadge()
-        modsInner.addView(modsBadge, LinearLayout.LayoutParams(-2, -2).apply {
-            topMargin = dp(8)
+        modsHeaderRow.addView(modsBadge, LinearLayout.LayoutParams(-2, -2))
+        modsInner.addView(modsHeaderRow, LinearLayout.LayoutParams(-1, -2).apply {
             bottomMargin = dp(8)
         })
-        modsInner.addView(TextView(this).apply {
-            text = getString(R.string.launcher_mods_desc)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setTextColor(onSurfaceVariant)
-            setLineSpacing(dp(2).toFloat(), 1.0f)
-            setPadding(0, 0, 0, dp(12))
-        })
-        modsInner.addView(
-            makeTonalButton(getString(R.string.launcher_btn_import_mods_zip)) {
+        val modsBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        modsBtnRow.addView(
+            makeTonalButton(getString(R.string.launcher_btn_import_mods_zip), compact = true) {
                 pickModsZips.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
             },
-            LinearLayout.LayoutParams(-1, -2)
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) }
         )
+        modsBtnRow.addView(
+            makeTonalButton("DMA Song Packs", compact = true) {
+                DmaStoreHelper.showDmaStoreDialog(this, LauncherPrefs.defaultModsDir(this)) {
+                    if (!isFinishing && !isDestroyed) refreshStatus()
+                }
+            },
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        modsInner.addView(modsBtnRow, LinearLayout.LayoutParams(-1, -2))
 
-        // Hierarchical Mods Tree Container (Mod -> Song count -> Songs -> Difficulties)
+        // Hierarchical Mods Tree Container
         modsHierarchyContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(12), 0, 0)
+            setPadding(0, dp(8), 0, 0)
         }
         modsInner.addView(modsHierarchyContainer, LinearLayout.LayoutParams(-1, -2))
 
-        // ---- Primary CTA: Launch Project Diva FT ----
-        container.addView(makeTonalButton("Check 3D compatibility") {
+        // ---- Compact Tools Row (replaces 3 tall stacked buttons!) ----
+        val toolsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        toolsRow.addView(makeTonalButton("3D Shaders", compact = true) {
+            val cacheDir = java.io.File(LauncherPrefs.defaultModsDir(this), ".shader_cache")
+            setBusy(true, "Compiling Future Tone 3D shaders on-device...")
+            thread(name = "ShaderPrecompile") {
+                val count = runCatching { GraphicsCheck.precompileShaders(cacheDir.absolutePath, true) }.getOrDefault(0)
+                runOnUiThread {
+                    setBusy(false)
+                    val msg = if (count > 0) "Compiled and cached $count 3D shaders."
+                        else "Shader precompilation unavailable on this driver."
+                    Snackbar.make(rootView, msg, Snackbar.LENGTH_LONG).show()
+                }
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        toolsRow.addView(makeTonalButton("ANGLE", compact = true) {
             Thread {
-                val result = runCatching { GraphicsCheck.run() }.getOrElse { "Graphics check failed." }
+                val result = runCatching { GraphicsCheck.run(true) }.getOrElse { "Graphics check failed." }
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed)
                         androidx.appcompat.app.AlertDialog.Builder(this)
-                            .setTitle("3D compatibility")
+                            .setTitle("ANGLE / 3D compatibility")
                             .setMessage(result)
                             .setPositiveButton("OK", null)
                             .show()
                 }
             }.start()
-        })
-        container.addView(makeTonalButton("Settings") { showLauncherSettings() })
-        launchButton = MaterialButton(this).apply {
-            text = getString(R.string.launcher_btn_launch)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            cornerRadius = dp(28)
-            isAllCaps = false
-            minimumHeight = dp(56)
-            setOnClickListener { onLaunchClicked() }
-            interactiveButtons.add(this)
-        }
-        container.addView(launchButton, LinearLayout.LayoutParams(-1, dp(56)).apply {
-            topMargin = dp(4)
-            bottomMargin = dp(18)
+        }, LinearLayout.LayoutParams(0, -2, 0.75f).apply { marginEnd = dp(6) })
+        toolsRow.addView(makeTonalButton("Update", compact = true) {
+            DmaStoreHelper.checkGitHubUpdate(this, silentIfUpToDate = false)
+        }, LinearLayout.LayoutParams(0, -2, 0.8f).apply { marginEnd = dp(6) })
+        toolsRow.addView(makeTonalButton("Settings", compact = true) {
+            showLauncherSettings()
+        }, LinearLayout.LayoutParams(0, -2, 0.85f))
+        container.addView(toolsRow, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(8)
         })
 
-        // ---- Card 3: Credits ----
-        val (_, creditsInner) = makeCard()
-        creditsInner.addView(TextView(this).apply {
-            text = getString(R.string.launcher_credits_title)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(onSurface)
-            setPadding(0, 0, 0, dp(8))
-        })
-        creditsInner.addView(TextView(this).apply {
+        // ---- Compact Credits Caption ----
+        container.addView(TextView(this).apply {
             text = getString(R.string.launcher_credits_body)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTextColor(onSurfaceVariant)
-            setLineSpacing(dp(3).toFloat(), 1.0f)
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(8), dp(2), dp(8), dp(4))
         })
 
-        return scroll
+        return root
     }
 
     private fun styleBadge(view: TextView, ok: Boolean, text: String) {
@@ -324,6 +450,31 @@ class LauncherActivity : AppCompatActivity() {
         view.background = GradientDrawable().apply {
             cornerRadius = dp(12).toFloat()
             setColor(ContextCompat.getColor(this@LauncherActivity, if (ok) R.color.status_ok_bg else R.color.status_warn_bg))
+        }
+    }
+
+    private fun updateDmaQueueBanner() {
+        if (isFinishing || isDestroyed) return
+        val snap = DmaStoreHelper.getQueueSnapshot()
+        val active = snap.active
+        if (active == null && snap.pendingCount == 0) {
+            dmaQueueCard.visibility = View.GONE
+            return
+        }
+        dmaQueueCard.visibility = View.VISIBLE
+        dmaQueueClearBtn.visibility = if (snap.pendingCount > 0) View.VISIBLE else View.GONE
+        val pendingSuffix = if (snap.pendingCount > 0) " • В очереди ещё: ${snap.pendingCount}" else ""
+        dmaQueueTitle.text = "Очередь DMA$pendingSuffix"
+        dmaQueueDetail.text = when (active?.state) {
+            DmaQueueItemState.DOWNLOADING -> "Загрузка: ${active.pack.name} (${active.detail})"
+            DmaQueueItemState.EXTRACTING -> "Распаковка: ${active.pack.name} (${active.detail})"
+            else -> "Подготовка следующей загрузки..."
+        }
+        if (active?.state == DmaQueueItemState.DOWNLOADING && active.progress >= 0) {
+            dmaQueueBar.isIndeterminate = false
+            dmaQueueBar.setProgressCompat(active.progress, false)
+        } else {
+            dmaQueueBar.isIndeterminate = true
         }
     }
 
@@ -337,6 +488,8 @@ class LauncherActivity : AppCompatActivity() {
         val modPacks = LauncherPrefs.scanInstalledMods(modsDir)
         val totalSongs = modPacks.sumOf { it.songs.size }
 
+        // Hide the entire Assets setup card automatically once assets are loaded!
+        assetsCard.visibility = if (assetsOk) View.GONE else View.VISIBLE
         styleBadge(
             assetsBadge,
             assetsOk,
@@ -561,29 +714,14 @@ class LauncherActivity : AppCompatActivity() {
         val modes = arrayOf("Fit (16:9)", "Fill proportionally", "Stretch to screen")
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("2D video scaling")
-            .setSingleChoiceItems(modes, prefs.getInt("video_scale", 0)) { dialog, selected ->
+            .setSingleChoiceItems(modes, prefs.getInt("video_scale", 1)) { dialog, selected ->
                 prefs.edit().putInt("video_scale", selected).apply()
                 dialog.dismiss()
             }
-            .setNeutralButton("Mod order") { _, _ -> showModOrder() }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showModOrder() {
-        val root = LauncherPrefs.defaultModsDir(this)
-        val order = java.io.File(root, "order.txt")
-        val installed = LauncherPrefs.scanInstalledMods(root).map { it.name }
-        val names = ((if (order.isFile) order.readLines() else emptyList()) + installed)
-            .distinct().filter { it in installed }.toMutableList()
-        androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("Mod order (select to move to top)")
-            .setItems(names.toTypedArray()) { _, index ->
-                names.add(0, names.removeAt(index))
-                runCatching { order.writeText(names.joinToString("\n", postfix = "\n")) }
-                    .onFailure { android.widget.Toast.makeText(this, "Could not save mod order", android.widget.Toast.LENGTH_LONG).show() }
+            .setPositiveButton("Assets ZIP") { _, _ ->
+                if (!busy) pickAssetsZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
             }
-            .setNegativeButton("Done", null)
+            .setNegativeButton("Cancel", null)
             .show()
     }
 

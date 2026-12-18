@@ -369,6 +369,28 @@ namespace Comfy::PortableDsc
             song.music = get("songinfo.music");
             song.lyricsAuthor = get("songinfo.lyrics");
             song.illustrator = get("songinfo.illustrator");
+            // Parse official per-song recommended performers & costumes (for Song Specific module defaults!)
+            {
+                const int pNum = std::clamp(Integer(get("performer.num"), 1), 1, 3);
+                song.performerCount = pNum;
+                for (int pi = 0; pi < pNum; ++pi) {
+                    const std::string pk = "performer." + std::to_string(pi) + ".";
+                    std::string ch = get(pk + "chara");
+                    for (char& c : ch) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    if (ch == "MIKU") ch = "MIK";
+                    else if (ch == "LUKA") ch = "LUK";
+                    else if (ch == "KAITO") ch = "KAI";
+                    else if (ch == "MEIKO") ch = "MEI";
+                    else if (ch == "SAKINE") ch = "SAK";
+                    else if (ch == "HAKU") ch = "HAK";
+                    else if (ch == "NERU") ch = "NER";
+                    else if (ch == "TETO") ch = "TET";
+                    if (ch.size() > 3) ch.resize(3);
+                    if (!ch.empty()) song.performerChara[pi] = ch;
+                    const int cosVal = Integer(get(pk + "pv_costume"), -1);
+                    if (cosVal > 0) song.performerCostume[pi] = cosVal;
+                }
+            }
             if (const std::string sabiStart = get("sabi.start_time"); !sabiStart.empty())
                 song.previewStart = std::max(0.0, std::strtod(sabiStart.c_str(), nullptr));
             if (const std::string sabiPlay = get("sabi.play_time"); !sabiPlay.empty())
@@ -489,6 +511,110 @@ namespace Comfy::PortableDsc
         };
         scanSubdirMods(base / "mods");
         scanSubdirMods(base);
+
+        // Scan PPD song folders (containing easy/normal/hard/extreme.ppd + data.ini + audio/movie)
+        int nextPpdId = 9000;
+        std::set<std::string> seenPpdDirs;
+        auto tryScanPpdDir = [&](const fs::path& dir) {
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) return;
+            const std::string key = PathToUtf8(dir);
+            if (!seenPpdDirs.insert(key).second) return;
+            static constexpr const char* kPpdNames[4] = { "easy.ppd", "normal.ppd", "hard.ppd", "extreme.ppd" };
+            bool hasAnyPpd = false;
+            std::array<std::string, 5> ppdPaths {};
+            for (const auto& ent : fs::directory_iterator(dir, ec))
+            {
+                if (!ent.is_regular_file(ec)) continue;
+                std::string fn = PathToUtf8(ent.path().filename());
+                std::string low = fn;
+                for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                for (int d = 0; d < 4; ++d)
+                {
+                    if (low == kPpdNames[d])
+                    {
+                        ppdPaths[d] = PathToUtf8(ent.path());
+                        hasAnyPpd = true;
+                    }
+                }
+            }
+            if (!hasAnyPpd) return;
+
+            ModSong song {};
+            song.id = nextPpdId++;
+            song.romRoot = key;
+            song.title = PathToUtf8(dir.filename());
+            song.titleEnglish = song.title;
+
+            // Parse optional data.ini metadata (title, authorname, thumbtimestart/end)
+            double thumbEnd = -1.0;
+            for (const auto& ent : fs::directory_iterator(dir, ec))
+            {
+                if (!ent.is_regular_file(ec)) continue;
+                std::string low = PathToUtf8(ent.path().filename());
+                for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (low == "data.ini")
+                {
+                    std::istringstream ini(IO::File::ReadAllText(PathToUtf8(ent.path())));
+                    std::string line;
+                    while (std::getline(ini, line))
+                    {
+                        if (line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);
+                        line = Trim(line);
+                        const auto eq = line.find('=');
+                        if (eq == std::string::npos) continue;
+                        std::string k = Trim(std::string_view(line).substr(0, eq));
+                        for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        const std::string v = Trim(std::string_view(line).substr(eq + 1));
+                        if (k == "thumbtimestart" && !v.empty()) song.previewStart = std::max(0.0, std::strtod(v.c_str(), nullptr));
+                        else if (k == "thumbtimeend" && !v.empty()) thumbEnd = std::max(0.0, std::strtod(v.c_str(), nullptr));
+                        else if (k == "title" && !v.empty()) { song.title = v; song.titleEnglish = v; }
+                        else if (k == "authorname" && !v.empty()) song.music = v;
+                    }
+                }
+                else if (low.size() > 4)
+                {
+                    const auto ext = low.substr(low.size() - 4);
+                    if (ext == ".ogg" || ext == ".wav" || ext == ".mp3")
+                    {
+                        if (song.audio.empty() || ext == ".ogg") song.audio = PathToUtf8(ent.path());
+                    }
+                    else if (ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".wmv")
+                    {
+                        if (song.movie.empty() || ext == ".mp4") song.movie = PathToUtf8(ent.path());
+                    }
+                }
+            }
+            if (song.previewStart >= 0.0 && thumbEnd > song.previewStart + 1.0)
+                song.previewDuration = thumbEnd - song.previewStart;
+            // Fallback: if PPD folder only ships movie.mp4 (with embedded audio), use it as audio too
+            if (song.audio.empty() && !song.movie.empty()) song.audio = song.movie;
+            if (song.audio.empty()) return;
+
+            for (int d = 0; d < 4; ++d)
+            {
+                if (ppdPaths[d].empty()) continue;
+                song.charts[d].enabled = true;
+                song.charts[d].path = ppdPaths[d];
+                song.charts[d].rating = (d == 0) ? 4.0f : (d == 1) ? 6.0f : (d == 2) ? 7.5f : 9.0f;
+            }
+            songs.push_back(std::move(song));
+        };
+        auto scanPpdTree = [&](const fs::path& parent) {
+            std::error_code ec;
+            if (!fs::is_directory(parent, ec)) return;
+            tryScanPpdDir(parent);
+            for (const auto& entry : fs::directory_iterator(parent, ec))
+            {
+                if (!entry.is_directory(ec)) continue;
+                tryScanPpdDir(entry.path());
+                for (const auto& sub : fs::directory_iterator(entry.path(), ec))
+                    if (sub.is_directory(ec)) tryScanPpdDir(sub.path());
+            }
+        };
+        scanPpdTree(base / "mods");
+        scanPpdTree(base);
+
         if (songs.empty()) { error = "No PV records found in rom or rom/mods/*"; return false; }
         return true;
     }
@@ -541,11 +667,19 @@ namespace Comfy::PortableDsc
                 paths.push_back(it->path());
         }
         std::sort(paths.begin(), paths.end());
+        auto eqIgnoreCase = [](std::string_view a, std::string_view b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i)
+                if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+                    return false;
+            return true;
+        };
+        const std::string targetBin = std::string(stem) + ".bin";
         for (const auto& path : paths) {
             auto db = IO::File::Load<Database::SprDB>(PathToUtf8(path));
             if (!db) continue;
             for (const auto& entry : db->Entries)
-                if (entry.FileName == std::string(stem) + ".bin") {
+                if (eqIgnoreCase(entry.FileName, targetBin)) {
                     // Some mod archives contain extra IMAGE sprites or a
                     // malformed duplicate index. Apply valid DB indices only.
                     bool valid = true;
@@ -569,8 +703,9 @@ namespace Comfy::PortableDsc
         // A number of mod FARCs are copied from another PV and their DB
         // contains no entry for the new archive. Retain the sprite's role,
         // but use the PV ID from the authoritative song database.
+        const std::string pvSuffix = stem + 10;
         for (const char* role : { "SONG_BG", "SONG_JK", "SONG_LOGO" }) {
-            const std::string expected = std::string(role) + (stem + 10);
+            const std::string expected = std::string(role) + pvSuffix;
             if (std::any_of(sprites->Sprites.begin(), sprites->Sprites.end(),
                 [&](const auto& s) { return s.Name == expected; })) continue;
             for (auto& s : sprites->Sprites) {
@@ -582,6 +717,43 @@ namespace Comfy::PortableDsc
                 s.Name = expected;
                 break;
             }
+        }
+        // Final fallback for mod FARCs missing spr_db.bin: classify unnamed/generic
+        // sprites cleanly by pixel aspect ratio so BG and JK are NEVER swapped!
+        const std::string expBg = "SONG_BG" + pvSuffix;
+        const std::string expJk = "SONG_JK" + pvSuffix;
+        const std::string expLogo = "SONG_LOGO" + pvSuffix;
+        auto hasRole = [&](const std::string& nm) {
+            return std::any_of(sprites->Sprites.begin(), sprites->Sprites.end(),
+                [&](const auto& s) { return s.Name == nm; });
+        };
+        if (!hasRole(expBg)) {
+            Graphics::Spr* bestBg = nullptr;
+            float bestArea = 0.0f;
+            for (auto& s : sprites->Sprites) {
+                if (s.Name == expJk || s.Name == expLogo) continue;
+                const vec2 sz = s.GetSize();
+                if (sz.x >= 800.0f && sz.y >= 400.0f && sz.x > sz.y * 1.25f) {
+                    const float area = sz.x * sz.y;
+                    if (area > bestArea) { bestArea = area; bestBg = &s; }
+                }
+            }
+            if (bestBg) bestBg->Name = expBg;
+        }
+        if (!hasRole(expJk)) {
+            Graphics::Spr* bestJk = nullptr;
+            float bestScore = -1.0f;
+            for (auto& s : sprites->Sprites) {
+                if (s.Name == expBg || s.Name == expLogo) continue;
+                const vec2 sz = s.GetSize();
+                const float maxD = std::max(sz.x, sz.y);
+                const float minD = std::min(sz.x, sz.y);
+                if (minD >= 180.0f && (minD / std::max(1.0f, maxD)) >= 0.78f) {
+                    const float sc = sz.x * sz.y;
+                    if (sc > bestScore) { bestScore = sc; bestJk = &s; }
+                }
+            }
+            if (bestJk) bestJk->Name = expJk;
         }
         return sprites;
     }

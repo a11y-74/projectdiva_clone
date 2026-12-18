@@ -109,9 +109,23 @@ GLuint VideoPlayer::Frame(double seconds, int& width, int& height) {
         GL_RGBA, w, h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, 0, &next);
     CFRelease(pixel);
     if (result == kCVReturnSuccess && next) {
-        if (texture_) CFRelease(texture_);
+        if (texture_) {
+            CFRelease(texture_);
+            CVOpenGLESTextureCacheFlush(cache_, 0);
+        }
         texture_ = next;
         width = w; height = h;
+        // CoreVideo creates a 1-level NPOT GL_TEXTURE_2D whose default min filter is
+        // GL_NEAREST_MIPMAP_LINEAR (texture-incomplete in ES 3.0 unless overridden!).
+        // Set LINEAR + CLAMP_TO_EDGE immediately so 3D stage materials sample it cleanly.
+        GLint prevTex = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        glBindTexture(GL_TEXTURE_2D, CVOpenGLESTextureGetName(texture_));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
     }
     return texture_ ? CVOpenGLESTextureGetName(texture_) : 0;
 }

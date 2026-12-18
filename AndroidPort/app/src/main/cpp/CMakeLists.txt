@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
 project(ComfyAndroidDsc LANGUAGES C CXX)
 add_subdirectory(../../../../../PortableDsc "${CMAKE_CURRENT_BINARY_DIR}/portable_dsc")
-add_library(comfy_android SHARED DscJni.cpp GameJni.cpp MobileStageVideo.cpp AssetStore.cpp AudioJni.cpp NativeAudio.cpp Gles3Render2DBackend.cpp)
+add_library(comfy_android SHARED DscJni.cpp GameJni.cpp MobileStageVideo.cpp AssetStore.cpp AudioJni.cpp NativeAudio.cpp Gles3Render2DBackend.cpp AngleEgl.cpp)
 target_link_libraries(comfy_android PRIVATE comfy_dsc android log GLESv3 EGL aaudio)

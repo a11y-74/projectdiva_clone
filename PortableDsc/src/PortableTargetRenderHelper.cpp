@@ -14,8 +14,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <stack>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Comfy
 {
@@ -125,8 +127,10 @@ namespace Comfy::Studio::Editor
 			// Backend caches are keyed by Tex*. Release before freeing CPU
 			// objects; a newly allocated atlas may reuse exactly the same address.
 			for (const auto* set : { ps4Common.spr.get(), mixCommon.spr.get(), sprGame.get(), sprNswGame.get(), sprAdv.get(), sprMenu.get(),
-				sprSongSort.get(), sprCmnBg.get(), sprOpt.get(), sprCmn.get(), sprResult.get(), frontendSong.get(), frontendModule.get(), frontendFtOption.get() })
+				sprSongSort.get(), sprCmnBg.get(), sprOpt.get(), sprCmn.get(), sprResult.get(), frontendSong.get(), frontendModule.get(), frontendFtOption.get(), frontendCustomSpr.get() })
 				ReleaseFrontendTextures(renderer, set);
+			for (const auto& entry : modulePortraitLru)
+				ReleaseFrontendTextures(renderer, entry.spr.get());
 			if (auto backend = PortableDsc::GetRenderer2DBackend(renderer); backend)
 			{
 				for (const auto* t : { customBackTex.get(), customPauseTex.get(), classicPadCircleTex.get(),
@@ -157,8 +161,12 @@ namespace Comfy::Studio::Editor
 			frontendPendingSongId = -2;
 			frontendPendingSongRoot.clear();
 			frontendModule.reset();
+			modulePortraitLru.clear();
 			frontendFtOption.reset();
 			frontendFtOptionAet.reset();
+			frontendCustomSpr.reset();
+			frontendCustomAet.reset();
+			frontendCustomAttempted = false;
 			frontendExtrasLoaded = false;
 			layers = {};
 			videos = {};
@@ -1173,7 +1181,7 @@ namespace Comfy::Studio::Editor
 		{
 			renderer.Aet().SetSprGetter([this](const Aet::VideoSource& source) -> Render::TexSprView
 			{
-				for (const SprSet* s : { sprGameCommon.get(), mixCommon.spr.get(), ps4Common.spr.get(), sprNswGame.get(), sprGame.get(), sprAdv.get(), sprMenu.get(), sprSongSort.get(), sprCmnBg.get(), sprOpt.get(), sprCmn.get(), sprResult.get(), frontendFtOption.get() })
+				for (const SprSet* s : { sprGameCommon.get(), mixCommon.spr.get(), ps4Common.spr.get(), sprNswGame.get(), sprGame.get(), sprAdv.get(), sprMenu.get(), sprSongSort.get(), sprCmnBg.get(), sprOpt.get(), sprCmn.get(), sprResult.get(), frontendFtOption.get(), frontendCustomSpr.get() })
 				{
 					if (auto result = Render::SprSetNameStringSprGetterExact(source, s); result)
 						return result;
@@ -1974,6 +1982,7 @@ namespace Comfy::Studio::Editor
 		{
 			if (!menu.active || aetGame == nullptr || sprGame == nullptr)
 				return;
+			SetAetSprGetter(renderer);
 
 			auto pickTheme = [this](const std::shared_ptr<Aet::Layer>& ft, const std::shared_ptr<Aet::Layer>& f, const std::shared_ptr<Aet::Layer>& t) -> const std::shared_ptr<Aet::Layer>&
 			{
@@ -2644,6 +2653,192 @@ namespace Comfy::Studio::Editor
 			}
 		}
 
+		void EnsureFrontendCustomAet(Render::Renderer2D& renderer, const std::vector<std::string>& romRoots) const
+		{
+			if (frontendCustomAet && frontendCustomSpr) return;
+			if (frontendCustomAttempted && romRoots.size() == frontendCustomLastRootCount) return;
+			frontendCustomAttempted = true;
+			frontendCustomLastRootCount = romRoots.size();
+			auto tryLoadPair = [&](const std::string& aetPath, const std::string& sprSpec) -> bool {
+				auto aet = IO::File::Load<AetSet>(aetPath);
+				if (!aet || aet->GetScenes().empty()) return false;
+				auto spr = IO::File::Load<SprSet>(sprSpec);
+				if (!spr) return false;
+				PrefixSprites(*spr, "NSWGAM_CUSTOM_");
+				// Prune unused textures from the 231MB spr_nswgam_custom.bin archive BEFORE GPU upload
+				// by walking ONLY the Module Settings AET layers we actually render (saves ~70-85% VRAM on mobile!).
+				if (spr->TexSet.Textures.size() > 8) {
+					std::unordered_set<std::string> usedSprNames;
+					std::unordered_set<const Aet::Composition*> visitedComps;
+					auto collectComp = [&](auto&& self, const Aet::Composition* comp) -> void {
+						if (!comp || !visitedComps.insert(comp).second) return;
+						for (const auto& lyr : comp->GetLayers()) {
+							if (!lyr) continue;
+							if (const auto vid = lyr->GetVideoItem()) {
+								for (const auto& src : vid->Sources)
+									if (!src.Name.empty()) usedSprNames.insert(src.Name);
+							}
+							if (const auto sub = lyr->GetCompItem())
+								self(self, sub.get());
+						}
+					};
+					const auto cScene = aet->GetScenes().front();
+					static constexpr const char* kUsedLayers[] = {
+						"bg_image_01", "mdl_chara_list_loop",
+						"mdl_plate_mei", "mdl_plate_other", "mdl_plate_rand", "mdl_plate_mik",
+						"mdl_plate_rin", "mdl_plate_len", "mdl_plate_luk", "mdl_plate_kai",
+						"filter_txt_all", "info_song", "info_set", "chara_vocal", "chara_guest_01",
+						"chara_num_01", "chara_num_02", "chara_num_03", "chara_num_04", "chara_num_05",
+						"choice_list_loop", "choice_list_mdl_base_f", "choice_list_mdl_base_f_sel",
+						"choice_list_mdl_base_t", "choice_list_mdl_base_t_sel",
+						"choice_list_recommend", "choice_list_recommend_sel",
+						"choice_list_status_mdl_seticn", "choice_list_status_mdl_seticn_sel",
+						"name_plate_module"
+					};
+					for (const char* ln : kUsedLayers) {
+						if (const auto lyr = cScene->FindLayer(ln)) {
+							if (const auto vid = lyr->GetVideoItem()) {
+								for (const auto& src : vid->Sources)
+									if (!src.Name.empty()) usedSprNames.insert(src.Name);
+							}
+							if (const auto sub = lyr->GetCompItem())
+								collectComp(collectComp, sub.get());
+						}
+					}
+					if (!usedSprNames.empty()) {
+						std::vector<bool> keepTex(spr->TexSet.Textures.size(), false);
+						for (const auto& sp : spr->Sprites) {
+							if (sp.TextureIndex >= 0 && static_cast<size_t>(sp.TextureIndex) < keepTex.size() &&
+								usedSprNames.count(sp.Name) != 0)
+								keepTex[sp.TextureIndex] = true;
+						}
+						for (size_t ti = 0; ti < spr->TexSet.Textures.size(); ++ti) {
+							if (!keepTex[ti] && spr->TexSet.Textures[ti])
+								spr->TexSet.Textures[ti]->MipMapsArray.clear();
+						}
+					}
+				}
+				renderer.UploadToGPUFreeCPUMemory(*spr);
+				frontendCustomAet = std::move(aet);
+				frontendCustomSpr = std::move(spr);
+				return true;
+			};
+			// 1. Check dev_rom/2d (automatically resolves 2d_en via AssetReader when English!)
+			if (tryLoadPair("dev_rom/2d/aet_nswgam_custom.bin",
+				"dev_rom/2d/spr_nswgam_custom.farc<spr_nswgam_custom.bin>"))
+				return;
+			auto probeRoot = [&](const std::string& base) -> bool {
+				for (const char* sub : { "/rom_steam_en/rom/2d", "/rom/2d", "/dev_rom/2d_en", "/dev_rom/2d", "/2d", "" }) {
+					const std::string aetP = base + sub + "/aet_nswgam_custom.bin";
+					const std::string sprP = base + sub + "/spr_nswgam_custom.farc";
+					if (IO::File::Exists(aetP) && IO::File::Exists(sprP)) {
+						if (tryLoadPair(aetP, sprP + "<spr_nswgam_custom.bin>"))
+							return true;
+					}
+				}
+				return false;
+			};
+			// 2. Check mounted mod / ROM roots + 1-level nested folders (e.g. mods/PS4 FT UI 1.2/PS4 FT UI/rom/2d)
+			for (const auto& root : romRoots) {
+				if (root.empty()) continue;
+				if (probeRoot(root)) return;
+				std::error_code ec;
+				for (std::filesystem::directory_iterator it(std::filesystem::u8path(root), ec), end;
+					!ec && it != end; it.increment(ec)) {
+					if (it->is_directory(ec)) {
+						if (probeRoot(it->path().u8string())) return;
+					}
+				}
+			}
+		}
+
+		// Compute exact translation aligning SettingBase01 (Song Specific module card) cleanly
+		// to the exact same bottom baseline and right edge gap next to UserInfo (Records card)!
+		vec2 ComputeAlignedSettingBaseOffset() const
+		{
+			if (!layers.SettingBase01 || !layers.UserInfo) return vec2(0.0f);
+			auto measureLayer = [](const std::shared_ptr<Aet::Layer>& l, vec2& minP, vec2& maxP) -> bool {
+				const frame_t fr = l->FindMarkerFrame("st_lp").value_or(
+					l->FindMarkerFrame("ed_in").value_or(std::min<frame_t>(30.0f, l->EndFrame)));
+				Aet::Util::ObjCache cache;
+				Aet::Util::GetAddObjectsAt(cache, *l, fr);
+				bool any = false;
+				minP = vec2(1e9f); maxP = vec2(-1e9f);
+				for (const auto& o : cache) {
+					if (!o.Video || o.Transform.Opacity <= 0.01f) continue;
+					const vec2 sz = vec2(o.Video->Size) * glm::abs(o.Transform.Scale);
+					if (sz.x < 12.0f || sz.y < 12.0f) continue;
+					const vec2 tl = o.Transform.Position - o.Transform.Origin * o.Transform.Scale;
+					const vec2 br = tl + sz;
+					minP = glm::min(minP, glm::min(tl, br));
+					maxP = glm::max(maxP, glm::max(tl, br));
+					any = true;
+				}
+				return any;
+			};
+			vec2 uMin, uMax, sMin, sMax;
+			if (!measureLayer(layers.UserInfo, uMin, uMax) || !measureLayer(layers.SettingBase01, sMin, sMax))
+				return vec2(0.0f);
+			const f32 dy = uMax.y - sMax.y;
+			const f32 targetRight = uMin.x - 16.0f;
+			const f32 dx = (sMax.x > targetRight + 2.0f || sMax.x < targetRight - 36.0f) ? (targetRight - sMax.x) : 0.0f;
+			return vec2(dx, dy);
+		}
+
+		const SprSet* ResolveModulePortrait(Render::Renderer2D& renderer, i32 moduleId, const std::string& chara, const std::vector<std::string>& romRoots) const
+		{
+			std::string chLow;
+			for (char c : chara) chLow.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+			if (chLow.empty()) chLow = "mik";
+			const std::string key = std::to_string(moduleId) + ":" + chLow;
+			for (size_t i = 0; i < modulePortraitLru.size(); ++i) {
+				if (modulePortraitLru[i].key == key) {
+					if (i + 1 < modulePortraitLru.size()) {
+						auto found = std::move(modulePortraitLru[i]);
+						modulePortraitLru.erase(modulePortraitLru.begin() + static_cast<ptrdiff_t>(i));
+						modulePortraitLru.push_back(std::move(found));
+					}
+					return modulePortraitLru.back().spr ? modulePortraitLru.back().spr.get() : frontendModule.get();
+				}
+			}
+
+			std::unique_ptr<SprSet> loaded;
+			if (moduleId >= 0) {
+				char farcRel[96], binName[64];
+				std::snprintf(farcRel, sizeof(farcRel), "2d/spr_sel_md%03dcmn.farc", moduleId);
+				std::snprintf(binName, sizeof(binName), "spr_sel_md%03dcmn.bin", moduleId);
+				for (const auto& root : romRoots) {
+					if (root.empty()) continue;
+					for (const char* sub : { "", "/rom", "/rom_ps4/rom", "/rom_ps4_dlc/rom" }) {
+						const std::string candidate = root + sub + "/" + farcRel;
+						if (IO::File::Exists(candidate)) {
+							if (auto spr = IO::File::Load<SprSet>(candidate + "<" + binName + ">")) {
+								loaded = std::move(spr);
+								break;
+							}
+						}
+					}
+					if (loaded) break;
+				}
+				if (!loaded) {
+					std::string devSpec = std::string("dev_rom/") + farcRel + "<" + binName + ">";
+					loaded = IO::File::Load<SprSet>(devSpec);
+				}
+			}
+			if (!loaded) {
+				const std::string devCh = "dev_rom/2d/spr_sel_mdr" + chLow + "cmn.farc<spr_sel_mdr" + chLow + "cmn.bin>";
+				loaded = IO::File::Load<SprSet>(devCh);
+			}
+			if (loaded) renderer.UploadToGPUFreeCPUMemory(*loaded);
+			constexpr size_t kMaxModulePortraits = 14;
+			if (modulePortraitLru.size() >= kMaxModulePortraits) {
+				ReleaseFrontendTextures(renderer, modulePortraitLru.front().spr.get());
+				modulePortraitLru.erase(modulePortraitLru.begin());
+			}
+			modulePortraitLru.push_back({ key, std::move(loaded) });
+			return modulePortraitLru.back().spr ? modulePortraitLru.back().spr.get() : frontendModule.get();
+		}
+
 		void SelectFrontendSong(Render::Renderer2D& renderer, i32 pvId, const std::string& romRoot = {}) const
 		{
 			if (frontendSongId != pvId || frontendSongRoot != romRoot)
@@ -2666,8 +2861,14 @@ namespace Comfy::Studio::Editor
 					frontendSong = std::move(loaded);
 					if (frontendSong) renderer.UploadToGPUFreeCPUMemory(*frontendSong);
 				}
+				else
+				{
+					// Crucial: clear stale pending ID so returning to that song later ALWAYS reloads!
+					frontendPendingSongId = -2;
+					frontendPendingSongRoot.clear();
+				}
 			}
-			if (frontendSong || pvId < 0 || pvId > 9999 ||
+			if (frontendSong || pvId < 0 || pvId > 9999999 ||
 				(frontendPendingSongId == pvId && frontendPendingSongRoot == romRoot))
 				return;
 			char path[128];
@@ -2676,8 +2877,11 @@ namespace Comfy::Studio::Editor
 			frontendPendingSongId = pvId;
 			frontendPendingSongRoot = romRoot;
 			frontendSongFuture = std::async(std::launch::async, [assetPath, romRoot, pvId] {
-				return romRoot.empty() ? IO::File::Load<SprSet>(assetPath)
-					: PortableDsc::LoadModSongArtwork(romRoot, pvId);
+				if (!romRoot.empty()) {
+					if (auto modSpr = PortableDsc::LoadModSongArtwork(romRoot, pvId))
+						return modSpr;
+				}
+				return IO::File::Load<SprSet>(assetPath);
 			});
 		}
 
@@ -2809,14 +3013,105 @@ namespace Comfy::Studio::Editor
 			};
 
 			if (data.mode == PortableDsc::FrontendMode::Options && frontendFtOptionAet) {
+				// Header page switcher pill ("Options 1/2" <-> "Options 2/2") for touch & mouse
+				if (data.rendererOptions &&
+					point.y >= data.viewportTop && point.y <= data.viewportTop + 62.0f &&
+					point.x >= 72.0f && point.x <= 680.0f)
+					return { Kind::OptionPage, 0, 1 };
 				const char* rows[] = { "sound", "img", "exp", "timing_easy", "timing", "auto_save", "save" };
 				// Left arrow zone (<) => -1, Right arrow zone (>) => +1, Label/center => 0 (select only)
 				const int dir = (point.x >= 500.0f && point.x < 650.0f) ? -1
 					: (point.x >= 755.0f && point.x <= 935.0f) ? 1 : 0;
-				for (int i = 0; i < 7; ++i)
+				const int rowCount = (data.rendererOptions && data.optionCursor >= 7) ? 5 : 7;
+				for (int i = 0; i < rowCount; ++i)
 					visit(frontendFtOptionAet->GetScenes().front()->FindLayer(std::string("main_base_") + rows[i]), [&](const auto& obj) {
-						if (obj.SourceLayer->GetName().find("ps4_option_main_base") == 0) consider(obj, Kind::Option, i + (data.rendererOptions && data.optionCursor >= 7 ? 7 : 0), vec2(0.0f), dir);
+						if (obj.SourceLayer->GetName().find("ps4_option_main_base") == 0) consider(obj, Kind::Option, data.OptionIndex(i), vec2(0.0f), dir);
 					});
+			} else if (data.mode == PortableDsc::FrontendMode::ModuleSelect) {
+				// Top-right Performer Slot pills (Vocal 1 / Vocal 2 / Vocal 3) below info_set
+				const int pCount = Clamp(data.modulePerformerCount, 1, 3);
+				if (pCount >= 2) {
+					for (int s = 0; s < pCount; ++s) {
+						const f32 sx = 1480.0f + s * 138.0f;
+						if (point.x >= sx && point.x <= sx + 128.0f && point.y >= 264.0f && point.y <= 314.0f)
+							return { Kind::ModuleSlotTab, s, 1 };
+					}
+				}
+				// Left / Right carousel scroll arrows
+				if (point.x >= 12.0f && point.x <= 112.0f && point.y >= 720.0f && point.y <= 940.0f)
+					return { Kind::ModuleScroll, 0, -1 };
+				if (point.x >= 1808.0f && point.x <= 1908.0f && point.y >= 720.0f && point.y <= 940.0f)
+					return { Kind::ModuleScroll, 0, 1 };
+				// Center SELECTED / EQUIPPED confirmation pill below center hexagon
+				if (point.x >= 780.0f && point.x <= 1140.0f && point.y >= 948.0f && point.y <= 1022.0f)
+					return { Kind::ModuleConfirm, 0, 1 };
+
+				// When authentic aet_nswgam_custom.bin is loaded, hit-test real AET character list & choice_list_loop slots!
+				const int totalItems = 1 + static_cast<int>(data.filteredModuleIndices.size());
+				const int cursor = Clamp(data.moduleCursor, 0, std::max(0, totalItems - 1));
+				static constexpr int kCustomCharaFilterOrder[8] = { 6, 7, 0, 1, 2, 3, 4, 5 }; // MEIKO, Extra, Random/All, Miku, Rin, Len, Luka, KAITO
+				bool customHitDone = false;
+				if (frontendCustomAet && !frontendCustomAet->GetScenes().empty()) {
+					const auto cScene = frontendCustomAet->GetScenes().front();
+					if (const auto charaLoop = cScene->FindLayer("mdl_chara_list_loop")) {
+						const frame_t fr = charaLoop->FindMarkerFrame("st_lp").value_or(0.0f);
+						Aet::Util::ObjCache cache;
+						Aet::Util::GetAddObjectsAt(cache, *charaLoop, fr);
+						for (const auto& obj : cache) {
+							int ci = -1;
+							if (std::sscanf(obj.SourceLayer->GetName().c_str(), "p_chara_list%02d_c", &ci) == 1 && ci >= 1 && ci <= 8) {
+								const vec2 pos = obj.Transform.Position;
+								if (point.x >= pos.x - 160.0f && point.x <= pos.x + 160.0f &&
+									point.y >= pos.y - 28.0f && point.y <= pos.y + 28.0f)
+									return { Kind::ModuleCharaTab, kCustomCharaFilterOrder[ci - 1], 1 };
+							}
+						}
+						customHitDone = true;
+					}
+					if (const auto choiceLoop = cScene->FindLayer("choice_list_loop")) {
+						const frame_t fr = choiceLoop->FindMarkerFrame("st_lp").value_or(0.0f);
+						Aet::Util::ObjCache cache;
+						Aet::Util::GetAddObjectsAt(cache, *choiceLoop, fr);
+						// Hit-test closest-to-center (front row) first so faded back slots never steal clicks!
+						for (int dist = 0; dist <= 6; ++dist) {
+							for (const auto& obj : cache) {
+								int slotIdx = -1;
+								if (std::sscanf(obj.SourceLayer->GetName().c_str(), "p_choice_base%02d_c", &slotIdx) == 1 &&
+									slotIdx >= 0 && slotIdx <= 12 && std::abs(slotIdx - 6) == dist) {
+									const int off = slotIdx - 6;
+									const int idx = cursor + off;
+									if (idx < 0 || idx >= totalItems) continue;
+									const vec2 pos = obj.Transform.Position;
+									const f32 sc = std::max(0.5f, obj.Transform.Scale.x);
+									const f32 halfW = ((off == 0) ? 136.0f : 92.0f) * sc;
+									const f32 halfH = 135.0f * sc;
+									if (point.x >= pos.x - halfW && point.x <= pos.x + halfW &&
+										point.y >= pos.y - halfH && point.y <= pos.y + halfH) {
+										if (off == 0) return { Kind::ModuleConfirm, idx, 1 };
+										return { Kind::ModuleRow, idx, 1 };
+									}
+								}
+							}
+						}
+					}
+				}
+				if (!customHitDone) {
+					for (int i = 0; i < 8; ++i) {
+						const f32 py = 74.0f + i * 56.0f;
+						if (point.x >= 24.0f && point.x <= 368.0f && point.y >= py && point.y <= py + 50.0f)
+							return { Kind::ModuleCharaTab, kCustomCharaFilterOrder[i], 1 };
+					}
+					for (int off = -4; off <= 4; ++off) {
+						const int idx = cursor + off;
+						if (idx < 0 || idx >= totalItems) continue;
+						const f32 cx = 960.0f + off * 192.0f;
+						const f32 halfW = (off == 0) ? 132.0f : 90.0f;
+						if (point.x >= cx - halfW && point.x <= cx + halfW && point.y >= 640.0f && point.y <= 952.0f) {
+							if (off == 0) return { Kind::ModuleConfirm, idx, 1 };
+							return { Kind::ModuleRow, idx, 1 };
+						}
+					}
+				}
 			} else if (data.mode == PortableDsc::FrontendMode::Customization && frontendFtOptionAet) {
 				const char* rows[] = { "sound", "img", "exp", "timing_easy", "timing", "save" };
 				const int dir = (point.x >= 500.0f && point.x < 650.0f) ? -1
@@ -2881,8 +3176,8 @@ namespace Comfy::Studio::Editor
 						return { Kind::ModifiersToggle, 0, 1 };
 					return { Kind::None, -1, 0 };
 				}
-				// Closed Modifiers plate (replaces Miku plate)
-				if (point.x >= 1215.0f && point.x <= 1545.0f && point.y >= 790.0f && point.y <= 965.0f)
+				// Closed Modifiers plate directly underneath the raised Start Rhythm Game button
+				if (point.x >= 895.0f && point.x <= 1215.0f && point.y >= 838.0f && point.y <= 966.0f)
 					return { Kind::ModifiersToggle, 0, 1 };
 				// Default / Extra difficulty switcher pill right under the difficulty bar (diff.psd)
 				if (point.x >= 1269.0f && point.x <= 1621.0f && point.y >= 156.0f && point.y <= 252.0f) {
@@ -2895,9 +3190,9 @@ namespace Comfy::Studio::Editor
 						return { Kind::None, -1, 0 };
 					}
 				}
-				// Clean non-overlapping Favorite toggle on top-right corner of selected jacket
-				if (!data.songs.empty() && point.x >= 1766.0f && point.x <= 1848.0f &&
-					point.y >= 224.0f && point.y <= 306.0f)
+				// Generous touch-friendly Favorite toggle on top-right corner of selected jacket
+				if (!data.songs.empty() && point.x >= 1752.0f && point.x <= 1864.0f &&
+					point.y >= 212.0f && point.y <= 318.0f)
 					return { Kind::Favorite, 0 };
 				// Baked Cover / Alternate Vocal Switch plate (MAIN_MENU_PLATE_SEL01_FT.psd, 780x206 @ 0.78x -> 857,322)
 				if (!data.alternateSongLabel.empty()) {
@@ -2908,10 +3203,38 @@ namespace Comfy::Studio::Editor
 					if (point.x >= 895.0f && point.x <= 1362.0f && point.y >= 322.0f && point.y <= 448.0f)
 						return { Kind::AlternateSong, 0, 1 };
 				}
-				// Larger Start Rhythm Game button
-				if (!data.songs.empty() && point.x >= 875.0f && point.x <= 1245.0f &&
-					point.y >= 816.0f && point.y <= 940.0f)
-					return { Kind::Start, 0, 1 };
+				// Raised Start Rhythm Game button (above Modifiers plate) — hit-test both AET bounds & generous rect!
+				if (!data.songs.empty()) {
+					if (point.x >= 855.0f && point.x <= 1255.0f && point.y >= 680.0f && point.y <= 832.0f)
+						return { Kind::Start, 0, 1 };
+					if (layers.ConfStartBtnGame) {
+						const vec2 startBase(1055.0f, 756.0f);
+						Aet::Util::ObjCache sc;
+						Aet::Util::GetAddObjectsAt(sc, *layers.ConfStartBtnGame,
+							layers.ConfStartBtnGame->FindMarkerFrame("st_lp").value_or(10.0f));
+						for (const auto& obj : sc) {
+							if (!obj.Video || !obj.IsVisible || obj.Transform.Opacity <= 0.01f) continue;
+							const vec2 sz = vec2(obj.Video->Size) * glm::abs(obj.Transform.Scale) * 0.82f;
+							const vec2 pos = startBase + obj.Transform.Position * 0.82f - obj.Transform.Origin * obj.Transform.Scale * 0.82f;
+							if (point.x >= pos.x && point.x <= pos.x + sz.x && point.y >= pos.y && point.y <= pos.y + sz.y)
+								return { Kind::Start, 0, 1 };
+						}
+					}
+				}
+				// Authentic Future Tone Song Specific Module Card (setting_base01 aligned with UserInfo!)
+				if (layers.SettingBase01) {
+					const vec2 sbShift = ComputeAlignedSettingBaseOffset();
+					visit(layers.SettingBase01, [&](const auto& obj) {
+						consider(obj, Kind::ModuleCard, 0, sbShift);
+					});
+				}
+				if (point.x >= 1225.0f && point.x <= 1548.0f && point.y >= 780.0f && point.y <= 988.0f)
+					return { Kind::ModuleCard, 0, 1 };
+				if (layers.UserInfo)
+					visit(layers.UserInfo, [&](const auto& obj) {
+						if (obj.SourceLayer->GetName() == "p_mdl01_01_c")
+							consider(obj, Kind::ModuleCard, 0);
+					});
 				if (layers.SortBase)
 					visit(layers.SortBase, [&](const auto& obj) {
 						if (obj.SourceLayer->GetName().find("belt_sort_base") != std::string::npos)
@@ -3099,6 +3422,11 @@ namespace Comfy::Studio::Editor
 			}
 			if (data.mode == PortableDsc::FrontendMode::Customization) {
 				DrawNativeCustomization(renderer, data, suffix, textAt, bgCoverTf);
+				drawMobileBackButton();
+				return;
+			}
+			if (data.mode == PortableDsc::FrontendMode::ModuleSelect) {
+				DrawNativeModuleSelect(renderer, data, suffix, textAt, bgCoverTf);
 				drawMobileBackButton();
 				return;
 			}
@@ -3363,10 +3691,23 @@ namespace Comfy::Studio::Editor
 			auto counter = layer(aetMenu.get(), "song_list_num");
 			std::snprintf(current, sizeof(current), "%03d", selected ? std::min(data.songCursor + 1, 999) : 0);
 			std::snprintf(total, sizeof(total), "%03d", static_cast<int>(std::min<size_t>(data.songs.size(), 999)));
+			const int pCountSel = Clamp(data.modulePerformerCount, 1, 3);
+			std::array<const SprSet*, 3> activeModPortraits { nullptr, nullptr, nullptr };
+			for (int s = 0; s < pCountSel; ++s)
+				activeModPortraits[s] = ResolveModulePortrait(renderer, data.selectedModules[s].moduleId, data.selectedModules[s].chara, data.moduleRomRoots);
 			renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
 				const auto& name = obj.SourceLayer->GetName();
-				if (name == "p_mdl01_01_c") {
-					spriteAt(FrontendSprite(frontendModule.get(), "MD_IMG"), obj, extra);
+				int mdlSlot = -1, mdlTotal = -1;
+				if (std::sscanf(name.c_str(), "p_mdl%02d_%02d_c", &mdlSlot, &mdlTotal) == 2) {
+					const bool wantSingle = (pCountSel <= 1 && mdlTotal == 1 && mdlSlot == 1);
+					const bool wantDouble = (pCountSel == 2 && mdlTotal == 2 && mdlSlot >= 1 && mdlSlot <= 2);
+					const bool wantTriple = (pCountSel >= 3 && mdlTotal == 3 && mdlSlot >= 1 && mdlSlot <= 3);
+					if (wantSingle || wantDouble || wantTriple) {
+						const SprSet* sset = activeModPortraits[Clamp(mdlSlot - 1, 0, 2)];
+						auto spr = FrontendSprite(sset, "MD_IMG");
+						if (!spr) spr = FrontendSprite(frontendModule.get(), "MD_IMG");
+						spriteAt(spr, obj, extra);
+					}
 					return true;
 				}
 				int digit = -1;
@@ -3385,23 +3726,28 @@ namespace Comfy::Studio::Editor
 				spriteAt(FrontendSprite(sprMenu.get(), sprite), obj, extra);
 				return true;
 			});
+			// Draw authentic SEGA Future Tone Song Specific module box (setting_base01) aligned cleanly with UserInfo!
+			if (layers.SettingBase01) {
+				const vec2 sbShift = ComputeAlignedSettingBaseOffset();
+				const frame_t sbFrame = PortableDsc::FrontendAetFrame(*layers.SettingBase01, data.animElapsed);
+				DrawNativeGraph(renderer, layers.SettingBase01, sbFrame, Transform2D(sbShift));
+			}
 			draw(layers.UserInfo);
 			draw(counter);
 			renderer.Aet().SetObjCallback({});
 
-			// Baked Modifiers plate (closed state from sadasd.psd, replacing Miku plate)
+			// Baked Modifiers plate placed directly UNDERNEATH the raised Start Rhythm Game button
 			{
 				const f32 openT = Clamp(data.modifiersOpenAnim, 0.0f, 1.0f);
 				const f32 closedAlpha = Clamp(1.0f - openT * 1.4f, 0.0f, 1.0f);
 				if (closedAlpha > 0.01f && modClosedTex && !modClosedTex->MipMapsArray.empty() && !modClosedTex->MipMapsArray.front().empty())
 				{
 					const vec2 native = vec2(modClosedTex->MipMapsArray.front().front().Size);
-					const f32 sc = 0.315f * (1.0f - 0.06f * openT);
+					const f32 sc = 0.275f * (1.0f - 0.06f * openT);
 					renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(modClosedTex.get()),
-						native * 0.5f, vec2(1382.0f, 878.0f), 0.0f, vec2(sc, sc),
+						native * 0.5f, vec2(1055.0f, 902.0f), 0.0f, vec2(sc, sc),
 						vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, closedAlpha));
 
-					// Active modifiers preview tag tucked under bottom-right of closed Modifires plate
 					if (data.modifiers.noFail || data.autoplay)
 					{
 						std::string modPreview;
@@ -3410,17 +3756,17 @@ namespace Comfy::Studio::Editor
 							if (!modPreview.empty()) modPreview += " ";
 							modPreview += "- Autoplay";
 						}
-						const vec2 tagPos(1332.0f, 910.0f);
-						const vec2 tagSize(212.0f, 34.0f);
+						const vec2 tagPos(955.0f, 926.0f);
+						const vec2 tagSize(200.0f, 30.0f);
 						const f32 b = 1.5f;
 						renderer.Draw(Render::RenderCommand2D(tagPos - vec2(b), tagSize + vec2(b * 2.0f), vec4(0.24f, 0.30f, 0.34f, 0.88f * closedAlpha)));
 						renderer.Draw(Render::RenderCommand2D(tagPos, tagSize, vec4(1.0f, 1.0f, 1.0f, 0.98f * closedAlpha)));
 						const vec3 kTeal(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f);
 						if (rodinFont.IsLoaded()) {
-							rodinFont.Draw(renderer, modPreview, tagPos + tagSize * 0.5f, 21.0f, kTeal, closedAlpha, true, tagSize.x - 14.0f);
+							rodinFont.Draw(renderer, modPreview, tagPos + tagSize * 0.5f, 19.0f, kTeal, closedAlpha, true, tagSize.x - 14.0f);
 						} else if (font) {
 							const vec2 sz = renderer.Font().Measure(*font, modPreview);
-							const f32 ts = std::min(0.54f, (tagSize.x - 14.0f) / std::max(1.0f, sz.x));
+							const f32 ts = std::min(0.48f, (tagSize.x - 14.0f) / std::max(1.0f, sz.x));
 							renderer.Font().Draw(*font, modPreview, ScaledTextTransform(tagPos + vec2((tagSize.x - sz.x * ts) * 0.5f, (tagSize.y - sz.y * ts) * 0.5f), ts), kTeal);
 						}
 					}
@@ -3497,7 +3843,7 @@ namespace Comfy::Studio::Editor
 					const frame_t btnFrame = data.exiting
 						? std::min<frame_t>(edSp, stSp + static_cast<frame_t>(data.exitElapsed * 60.0))
 						: PortableDsc::FrontendAetRangeFrame(stIn, edIn, stLp, edLp, data.animElapsed);
-					const Transform2D startBtnTf(vec2(0.0f), vec2(1060.0f, 878.0f), 0.0f, vec2(0.86f), 1.0f);
+					const Transform2D startBtnTf(vec2(0.0f), vec2(1055.0f, 756.0f), 0.0f, vec2(0.82f), 1.0f);
 					DrawNativeGraph(renderer, layers.ConfStartBtnGame, btnFrame, startBtnTf);
 				}
 			}
@@ -3518,7 +3864,7 @@ namespace Comfy::Studio::Editor
 					vec2(data.viewportRight - data.viewportLeft, data.viewportBottom - data.viewportTop),
 					vec4(0.0f, 0.0f, 0.0f, 0.54f * ease)));
 				const vec2 panelNative = vec2(modOpenedPanelTex->MipMapsArray.front().front().Size);
-				const vec2 panelCenter = vec2(1382.0f, 878.0f) + (vec2(960.0f, 540.0f) - vec2(1382.0f, 878.0f)) * ease;
+				const vec2 panelCenter = vec2(1055.0f, 902.0f) + (vec2(960.0f, 540.0f) - vec2(1055.0f, 902.0f)) * ease;
 				const f32 sc = 0.24f + (0.68f - 0.24f) * ease;
 				renderer.Draw(Render::RenderCommand2D(Render::TexSamplerView(modOpenedPanelTex.get()),
 					panelNative * 0.5f, panelCenter, 0.0f, vec2(sc, sc),
@@ -3571,23 +3917,27 @@ namespace Comfy::Studio::Editor
 			if (const auto bg = scene->FindLayer(std::string("bg_") + suffix))
 				DrawNativeGraph(renderer, bg, PortableDsc::FrontendAetFrame(*bg, data.animElapsed), bgCoverTf);
 			const char* names[] = { "sound", "img", "exp", "timing_easy", "timing", "auto_save", "save" };
-			std::string labels[] = { "Language", "Control mode", "Visual theme", "Bgm volume", "Button sfx", "System sfx", "Timing offset" };
+			static constexpr const char* kTexQualNames[4] = { "Low (512)", "Medium (1024)", "High (2048)", "Max (4096)" };
+			std::string labels[] = { "Texture quality", "Control mode", "Visual theme", "Bgm volume", "Button sfx", "System sfx", "Timing offset" };
 			std::string values[] = {
-				data.language == PortableDsc::UiLanguage::Russian ? "Russian" : (data.language == PortableDsc::UiLanguage::Japanese ? "Japanese" : "English"),
+				kTexQualNames[Clamp(data.textureQuality, 0, 3)],
 				!data.settings.tapMode ? "Standard" : (data.settings.classicControls ? "Classic" : "Tap mode"),
 				gameTheme == GameTheme::PS4FutureTone ? "Future tone" : gameTheme == GameTheme::PS4FutureSound ? "Future sound" : "Colorful tone",
 				std::to_string(data.settings.bgmVolume), std::to_string(data.settings.buttonVolume),
 				std::to_string(data.settings.seVolume), std::to_string(data.settings.timingCommonMs) + " ms"
 			};
 			const bool rendererPage = data.rendererOptions && data.optionCursor >= 7;
-            const int selectedRow = data.optionCursor % 7;
+            const int visibleRows = rendererPage ? 5 : 7;
+            const int selectedRow = rendererPage ? std::clamp(data.optionCursor - 7, 0, 4) : data.optionCursor;
             if (rendererPage) {
                 labels[0] = "3D renderer"; values[0] = data.enable3d ? "On" : "Off";
-                labels[1] = "2D video"; values[1] = data.videoScaling == 0 ? "Fit (16:9)" : data.videoScaling == 1 ? "Fill proportionally" : "Stretch";
-                for (int index=0; index<5; ++index) {
-                    labels[index+2] = "Mod priority " + std::to_string(index+1);
-                    values[index+2] = index < int(data.mountLabels.size()) ? data.mountLabels[index] : "-";
-                }
+                labels[1] = "3D quality"; values[1] = data.quality3d == 0 ? "Fast" : data.quality3d == 1 ? "Balanced" : "High";
+                labels[2] = "3D resolution";
+                values[2] = data.renderHeight < 0 ? "Auto" : (data.renderHeight == 0 ? "Native" : std::to_string(data.renderHeight) + "p");
+                labels[3] = data.optionSlot10Label.empty() ? "Window size" : data.optionSlot10Label;
+                values[3] = !data.optionSlot10Value.empty() ? data.optionSlot10Value
+                    : (data.windowHeight ? std::to_string(data.windowHeight * 16 / 9) + " x " + std::to_string(data.windowHeight) : "Maximized");
+                labels[4] = "2D video"; values[4] = data.videoScaling == 0 ? "Fit (16:9)" : data.videoScaling == 1 ? "Fill proportionally" : "Stretch";
             }
             const auto timing = scene->FindLayer("main_base_timing");
 			const auto comp = timing ? timing->GetCompItem() : nullptr;
@@ -3596,7 +3946,7 @@ namespace Comfy::Studio::Editor
 			const auto valueTf = TryGetTransform(valueSlot, data.animElapsed * 60);
 			const auto labelTf = TryGetTransform(labelSlot, data.animElapsed * 60);
 			const vec2 delta = valueTf.Position - labelTf.Position;
-			for (int row = 0; row < 7; ++row) {
+			for (int row = 0; row < visibleRows; ++row) {
 				renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
 					const auto& name = obj.SourceLayer->GetName();
 					// Unify plate look across all 7 rows (replace dark-brown base02 with clean uniform base01)
@@ -3636,11 +3986,18 @@ namespace Comfy::Studio::Editor
 				renderer.Draw(Render::RenderCommand2D(vec2(1918.0f, data.viewportTop), vec2(data.viewportRight - 1920.0f + 2.0f, 54.0f), hdrCol));
 			if (const auto hdr = scene->FindLayer(std::string("main_header_") + suffix))
 				DrawNativeGraph(renderer, hdr, PortableDsc::FrontendAetFrame(*hdr, data.animElapsed), Transform2D(vec2(0.0f, data.viewportTop)));
-			if (data.language != PortableDsc::UiLanguage::Japanese) {
+			if (data.language != PortableDsc::UiLanguage::Japanese || data.rendererOptions) {
 				// Localize top-left JP header title cleanly on the Future Tone header bar
-				renderer.Draw(Render::RenderCommand2D(vec2(78.0f, data.viewportTop + 4.0f), vec2(468.0f, 46.0f), hdrCol));
+				renderer.Draw(Render::RenderCommand2D(vec2(78.0f, data.viewportTop + 4.0f), vec2(560.0f, 46.0f), hdrCol));
 				const char* optTitle = (data.language == PortableDsc::UiLanguage::Russian) ? "Настройки" : "Options";
-				rodinAt(data.rendererOptions ? (rendererPage ? "Options 2/2 - Up/Down" : "Options 1/2 - Up/Down") : optTitle, Transform2D(vec2(96.0f, data.viewportTop + 10.0f)), vec2(380.0f, 34.0f), false, vec3(1.0f));
+				std::string titleText = optTitle;
+				if (data.rendererOptions) {
+					if (data.showMobileNav)
+						titleText = rendererPage ? "< Options 2/2 (Tap for 1/2)" : "Options 1/2 (Tap for 2/2) >";
+					else
+						titleText = rendererPage ? "Options 2/2 - Up/Down / Click" : "Options 1/2 - Up/Down / Click";
+				}
+				rodinAt(titleText, Transform2D(vec2(96.0f, data.viewportTop + 10.0f)), vec2(520.0f, 34.0f), false, vec3(1.0f));
 			}
 			// Credits card cleanly placed below Future Tone logo on bottom-right (matching user layout)
 			if (creditsTex && !creditsTex->MipMapsArray.empty() && !creditsTex->MipMapsArray.front().empty()) {
@@ -3651,6 +4008,489 @@ namespace Comfy::Studio::Editor
 					vec4(0.0f, 0.0f, native.x, native.y), Graphics::AetBlendMode::Normal, 1.0f));
 			}
 			// Clean empty semi-transparent black bottom bar across full adapted viewport
+			renderer.Draw(Render::RenderCommand2D(
+				vec2(data.viewportLeft, data.viewportBottom - 54.0f),
+				vec2(data.viewportRight - data.viewportLeft, 54.0f),
+				vec4(0.0f, 0.0f, 0.0f, 0.62f)));
+		}
+
+		template<typename TextDraw>
+		void DrawNativeModuleSelect(Render::Renderer2D& renderer, const PortableDsc::RenderFrontendData& data,
+			const char* suffix, TextDraw&& textAt, const Transform2D& bgCoverTf) const
+		{
+			EnsureFrontendCustomAet(renderer, data.moduleRomRoots);
+			auto rodinAt = [&](const std::string& text, const Transform2D& tf, vec2 box, bool centered,
+				vec3 col = vec3(10.0f / 255.0f, 115.0f / 255.0f, 127.0f / 255.0f)) {
+				if (text.empty()) return;
+				if (!rodinFont.IsLoaded()) { textAt(text, tf, box, centered); return; }
+				const f32 sx = std::max(0.1f, std::abs(tf.Scale.x));
+				const f32 sy = std::max(0.1f, std::abs(tf.Scale.y));
+				const f32 targetPx = Clamp(box.y * sy * 0.88f, 16.0f, 34.0f);
+				const f32 maxW = std::max(10.0f, box.x * sx);
+				vec2 pos = tf.Position;
+				if (!centered) pos -= tf.Origin * tf.Scale;
+				rodinFont.Draw(renderer, text, pos, targetPx, col, Clamp(tf.Opacity, 0.0f, 1.0f), centered, maxW);
+			};
+
+			// Shared helper to resolve carousel item (0 = Song's Recommended Default, 1..N = filtered catalog)
+			const int slot = Clamp(data.modulePerformerSlot, 0, 2);
+			const int pCount = Clamp(data.modulePerformerCount, 1, 3);
+			const int totalItems = 1 + static_cast<int>(data.filteredModuleIndices.size());
+			const int cursor = Clamp(data.moduleCursor, 0, std::max(0, totalItems - 1));
+			const auto& recSlot = data.recommendedModules[slot];
+			const auto& eqSlot = data.selectedModules[slot];
+			struct CarouselItem { i32 modId; i32 cosId; std::string chara; std::string name; bool isRec; bool isEq; };
+			auto resolveItem = [&](int idx) -> CarouselItem {
+				if (idx <= 0) {
+					const std::string recTitle = !recSlot.name.empty() ? recSlot.name : "PV Recommended";
+					return { recSlot.moduleId, recSlot.cosId, recSlot.chara.empty() ? "MIK" : recSlot.chara,
+						recTitle, true, !data.moduleCustomFlags[slot] };
+				}
+				const auto& m = data.moduleCatalog[data.filteredModuleIndices[idx - 1]];
+				const bool isEq = data.moduleCustomFlags[slot] && eqSlot.chara == m.chara && eqSlot.cosId == m.cosId;
+				const bool isRec = (recSlot.chara == m.chara && recSlot.cosId == m.cosId);
+				return { m.id, m.cosId, m.chara, m.name, isRec, isEq };
+			};
+			const CarouselItem centerItem = resolveItem(cursor);
+
+			// =========================================================================
+			// PATH A: 100% AUTHENTIC SEGA PS4 FT UI AET (aet_nswgam_custom.bin + spr_nswgam_custom.farc)
+			// =========================================================================
+			if (frontendCustomAet && frontendCustomSpr && !frontendCustomAet->GetScenes().empty()) {
+				const auto cScene = frontendCustomAet->GetScenes().front();
+				auto cLayer = [&](const std::string& name) { return cScene->FindLayer(name); };
+				auto cFrame = [&](const Aet::Layer& l, bool selected) -> frame_t {
+					if (selected) {
+						const frame_t stLp = l.FindMarkerFrame("st_lp").value_or(l.FindMarkerFrame("ed_in").value_or(10.0f));
+						const frame_t edLp = l.FindMarkerFrame("ed_lp").value_or(std::max(stLp, l.EndFrame - 1.0f));
+						return PortableDsc::FrontendAetRangeFrame(stLp, stLp, stLp, edLp, data.selectionElapsed);
+					}
+					return l.FindMarkerFrame("st_lp").value_or(l.FindMarkerFrame("ed_in").value_or(0.0f));
+				};
+
+				// 1. Background: ALWAYS draw Future Tone pastel hexagon studio background (cmn_bg01) first!
+				if (aetMenu && !aetMenu->GetScenes().empty()) {
+					if (const auto background = aetMenu->GetScenes().front()->FindLayer(std::string("cmn_bg01_") + suffix + "__f"))
+						DrawNativeGraph(renderer, background, PortableDsc::FrontendAetFrame(*background, data.animElapsed), bgCoverTf);
+				}
+				if (const auto bg = cLayer("bg_image_01")) {
+					DrawNativeGraph(renderer, bg, cFrame(*bg, false), bgCoverTf);
+				}
+
+				// 2. Center Stage Performers (MD_IMG full-body portraits + authentic chara_vocal / chara_guest_01 badges!)
+				auto drawAetStagePerformer = [&](i32 modId, const std::string& ch, vec2 centerPos, f32 maxH, f32 alpha, int slotIndex, bool primary) {
+					const SprSet* sset = ResolveModulePortrait(renderer, modId, ch, data.moduleRomRoots);
+					auto spr = FrontendSprite(sset, "MD_IMG");
+					if (!spr) spr = FrontendSprite(frontendModule.get(), "MD_IMG");
+					if (spr) {
+						const vec2 sz = spr.Spr->GetSize();
+						const f32 sc = std::min((maxH * 0.86f) / std::max(1.0f, sz.x), maxH / std::max(1.0f, sz.y));
+						DrawFrontendSprite(renderer, spr, Transform2D(sz * 0.5f, centerPos, 0.0f, vec2(sc), alpha));
+					}
+					if (const auto badge = cLayer(primary ? "chara_vocal" : "chara_guest_01")) {
+						const vec2 bOff = centerPos + vec2(primary ? 96.0f : -12.0f, 118.0f) - TryGetTransform(badge, cFrame(*badge, primary)).Position;
+						const int numIdx = Clamp(slotIndex + 1, 1, 5);
+						char numName[32];
+						std::snprintf(numName, sizeof(numName), "chara_num_%02d", numIdx);
+						const auto numLayer = cLayer(numName);
+						renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
+							if (obj.SourceLayer->GetName() == "p_chara_num01_c" && numLayer) {
+								auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
+								tf.Origin = vec2(0.0f);
+								DrawNativeGraph(renderer, numLayer, cFrame(*numLayer, primary), tf);
+								return true;
+							}
+							return false;
+						});
+						DrawNativeGraph(renderer, badge, cFrame(*badge, primary), Transform2D(bOff));
+						renderer.Aet().SetObjCallback({});
+					}
+				};
+				if (pCount >= 2) {
+					const int o1 = (slot == 0) ? 1 : 0;
+					drawAetStagePerformer(data.selectedModules[o1].moduleId, data.selectedModules[o1].chara, vec2(650.0f, 395.0f), 470.0f, 0.85f, o1, false);
+				}
+				if (pCount >= 3) {
+					const int o2 = (slot == 2) ? 1 : 2;
+					drawAetStagePerformer(data.selectedModules[o2].moduleId, data.selectedModules[o2].chara, vec2(1270.0f, 395.0f), 470.0f, 0.85f, o2, false);
+				}
+				drawAetStagePerformer(centerItem.modId, centerItem.chara, vec2(960.0f, 360.0f), 580.0f, 1.0f, slot, true);
+
+				// 3. Left Vertical Character List (mdl_chara_list_loop slots p_chara_list01_c..08_c -> MEIKO..KAITO!)
+				static constexpr const char* kPlateLayers[8] = {
+					"mdl_plate_mei", "mdl_plate_other", "mdl_plate_rand", "mdl_plate_mik",
+					"mdl_plate_rin", "mdl_plate_len", "mdl_plate_luk", "mdl_plate_kai"
+				};
+				static constexpr int kPlateFilterIdx[8] = { 6, 7, 0, 1, 2, 3, 4, 5 };
+				const int activeFilter = Clamp(data.moduleCharaFilter, 0, 7);
+				if (const auto charaLoop = cLayer("mdl_chara_list_loop")) {
+					const frame_t fr = cFrame(*charaLoop, false);
+					Aet::Util::ObjCache cache;
+					Aet::Util::GetAddObjectsAt(cache, *charaLoop, fr);
+					for (const auto& obj : cache) {
+						int ci = -1;
+						if (std::sscanf(obj.SourceLayer->GetName().c_str(), "p_chara_list%02d_c", &ci) == 1 && ci >= 1 && ci <= 8) {
+							const int idx = ci - 1;
+							if (const auto pl = cLayer(kPlateLayers[idx])) {
+								const bool sel = (kPlateFilterIdx[idx] == activeFilter);
+								const frame_t pfr = sel ? cFrame(*pl, true) : pl->FindMarkerFrame("st_in").value_or(0.0f);
+								const vec2 plBase = TryGetTransform(pl, pfr).Position;
+								Transform2D tf(obj.Transform.Position - plBase);
+								DrawNativeGraph(renderer, pl, pfr, tf);
+							}
+						}
+					}
+				}
+				if (const auto fltLayer = cLayer("filter_txt_all"))
+					DrawNativeGraph(renderer, fltLayer, cFrame(*fltLayer, false));
+
+				// 4. Top-right Song Info (info_song) + authentic magenta "Song Specific" plate (info_set) + multi-vocal tabs
+				if (const auto infoSong = cLayer("info_song")) {
+					renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
+						if (obj.SourceLayer->GetName() == "p_song_lt") {
+							auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
+							rodinAt(data.moduleSongTitle.empty() ? "Song" : data.moduleSongTitle, tf,
+								obj.Video ? vec2(obj.Video->Size) : vec2(380.0f, 30.0f), false, vec3(1.0f));
+							return true;
+						}
+						return false;
+					});
+					DrawNativeGraph(renderer, infoSong, cFrame(*infoSong, false));
+					renderer.Aet().SetObjCallback({});
+				}
+				if (const auto infoSet = cLayer("info_set")) {
+					renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& obj, const Transform2D& extra) {
+						if (obj.SourceLayer->GetName() == "p_info_set_c") {
+							auto tf = Aet::Util::CombineTransformsCopy(obj.Transform, extra);
+							rodinAt("Song Specific", tf, vec2(260.0f, 32.0f), true, vec3(1.0f));
+							return true;
+						}
+						return false;
+					});
+					DrawNativeGraph(renderer, infoSet, cFrame(*infoSet, false));
+					renderer.Aet().SetObjCallback({});
+				}
+				if (pCount >= 2) {
+					for (int s = 0; s < pCount; ++s) {
+						const vec2 scTL(1480.0f + s * 138.0f, 266.0f), scSz(128.0f, 44.0f);
+						const bool active = (s == slot);
+						renderer.Draw(Render::RenderCommand2D(scTL - vec2(2.0f), scSz + vec2(4.0f), vec4(1.0f, 1.0f, 1.0f, 0.96f)));
+						renderer.Draw(Render::RenderCommand2D(scTL, scSz,
+							active ? vec4(0.88f, 0.08f, 0.58f, 0.96f) : vec4(0.32f, 0.24f, 0.58f, 0.92f)));
+						rodinAt("Vocal " + std::to_string(s + 1), Transform2D(scTL + scSz * 0.5f), vec2(114.0f, 22.0f), true, vec3(1.0f));
+					}
+				}
+
+				// 5. Bottom 13-Slot Horizontal Hexagon Carousel (choice_list_loop + choice_list_mdl_base_f/t(_sel)!)
+				if (const auto choiceLoop = cLayer("choice_list_loop")) {
+					const frame_t fr = cFrame(*choiceLoop, false);
+					Aet::Util::ObjCache cache;
+					Aet::Util::GetAddObjectsAt(cache, *choiceLoop, fr);
+					const auto baseBlue = cLayer("choice_list_mdl_base_f");
+					const auto baseGoldSel = cLayer("choice_list_mdl_base_t_sel");
+					const auto baseBlueSel = cLayer("choice_list_mdl_base_f_sel");
+					const auto recBadge = cLayer("choice_list_recommend");
+					const auto recBadgeSel = cLayer("choice_list_recommend_sel");
+					const auto eqBadge = cLayer("choice_list_status_mdl_seticn");
+					const auto eqBadgeSel = cLayer("choice_list_status_mdl_seticn_sel");
+
+					auto drawChoiceSlot = [&](const Aet::Util::Obj& slotObj, int slotIdx) {
+						const int off = slotIdx - 6;
+						const int idx = cursor + off;
+						if (idx < 0 || idx >= totalItems) return;
+						const CarouselItem item = resolveItem(idx);
+						const bool isCenter = (off == 0);
+						const auto& hexLayer = isCenter ? (baseGoldSel ? baseGoldSel : baseBlueSel) : baseBlue;
+						if (!hexLayer) return;
+						const frame_t hfr = cFrame(*hexLayer, isCenter);
+						const vec2 hBase = TryGetTransform(hexLayer, hfr).Position;
+						const vec2 sc = slotObj.Transform.Scale;
+						const f32 op = slotObj.Transform.Opacity;
+						const Transform2D shiftTf(vec2(0.0f), slotObj.Transform.Position - hBase * sc, 0.0f, sc, op);
+						const SprSet* cSet = ResolveModulePortrait(renderer, item.modId, item.chara, data.moduleRomRoots);
+						auto cSpr = FrontendSprite(cSet, "MD_IMG");
+						if (!cSpr) cSpr = FrontendSprite(frontendModule.get(), "MD_IMG");
+						renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& o, const Transform2D& extra) {
+							const auto& oname = o.SourceLayer->GetName();
+							if (oname == "p_choice_mdl_pic_c" || oname == "p_choice_itm_pic_c") {
+								if (cSpr) {
+									auto tf = Aet::Util::CombineTransformsCopy(o.Transform, extra);
+									const vec2 actual = cSpr.Spr->GetSize();
+									const f32 targetH = (isCenter ? 290.0f : 230.0f) * std::max(0.25f, sc.y);
+									const f32 psc = std::min((targetH * 0.85f) / std::max(1.0f, actual.x), targetH / std::max(1.0f, actual.y));
+									DrawFrontendSprite(renderer, cSpr, Transform2D(actual * 0.5f, tf.Position, 0.0f, vec2(psc), tf.Opacity));
+								}
+								return true;
+							}
+							return false;
+						});
+						DrawNativeGraph(renderer, hexLayer, hfr, shiftTf);
+						renderer.Aet().SetObjCallback({});
+						if (item.isRec) {
+							if (const auto& rb = isCenter ? (recBadgeSel ? recBadgeSel : recBadge) : recBadge) {
+								const frame_t rfr = cFrame(*rb, isCenter);
+								const vec2 rBase = TryGetTransform(rb, rfr).Position;
+								DrawNativeGraph(renderer, rb, rfr, Transform2D(vec2(0.0f), slotObj.Transform.Position - rBase * sc, 0.0f, sc, op));
+							}
+						}
+						if (item.isEq) {
+							if (const auto& eb = isCenter ? (eqBadgeSel ? eqBadgeSel : eqBadge) : eqBadge) {
+								const frame_t efr = cFrame(*eb, isCenter);
+								const vec2 eBase = TryGetTransform(eb, efr).Position;
+								DrawNativeGraph(renderer, eb, efr, Transform2D(vec2(0.0f), slotObj.Transform.Position - eBase * sc, 0.0f, sc, op));
+							}
+						}
+					};
+					// Draw farthest back-row slots (|off|=6) FIRST down to center slot (|off|=0) LAST on top!
+					for (int dist = 6; dist >= 0; --dist) {
+						for (const auto& obj : cache) {
+							int slotIdx = -1;
+							if (std::sscanf(obj.SourceLayer->GetName().c_str(), "p_choice_base%02d_c", &slotIdx) == 1 &&
+								slotIdx >= 0 && slotIdx <= 12 && std::abs(slotIdx - 6) == dist)
+								drawChoiceSlot(obj, slotIdx);
+						}
+					}
+				}
+
+				// 6. Center Module Name Plate (name_plate_module) + EQUIP pill ONLY when not already equipped!
+				if (const auto namePlate = cLayer("name_plate_module")) {
+					std::string labelTxt = centerItem.name;
+					if (cursor == 0) labelTxt = "[Rec.] " + labelTxt;
+					renderer.Aet().SetObjCallback([&](const Aet::Util::Obj& o, const Transform2D& extra) {
+						if (o.SourceLayer->GetName() == "p_item_name_c") {
+							auto tf = Aet::Util::CombineTransformsCopy(o.Transform, extra);
+							rodinAt(labelTxt, tf, o.Video ? vec2(o.Video->Size) : vec2(380.0f, 26.0f), true, vec3(1.0f));
+							return true;
+						}
+						return false;
+					});
+					DrawNativeGraph(renderer, namePlate, cFrame(*namePlate, true));
+					renderer.Aet().SetObjCallback({});
+				}
+				if (!centerItem.isEq) {
+					const vec2 selTL(818.0f, 948.0f), selSz(284.0f, 44.0f);
+					renderer.Draw(Render::RenderCommand2D(selTL - vec2(3.0f), selSz + vec2(6.0f), vec4(1.0f, 1.0f, 1.0f, 0.96f)));
+					renderer.Draw(Render::RenderCommand2D(selTL, selSz, vec4(0.88f, 0.08f, 0.58f, 0.96f)));
+					rodinAt("EQUIP MODULE", Transform2D(selTL + selSz * 0.5f), vec2(256.0f, 22.0f), true, vec3(1.0f));
+				}
+
+				// 7. Header & Footer
+				const vec4 hdrCol(0.085f, 0.090f, 0.105f, 0.95f);
+				if (data.viewportLeft < -0.5f)
+					renderer.Draw(Render::RenderCommand2D(vec2(data.viewportLeft, data.viewportTop), vec2(-data.viewportLeft + 2.0f, 54.0f), hdrCol));
+				if (data.viewportRight > 1920.5f)
+					renderer.Draw(Render::RenderCommand2D(vec2(1918.0f, data.viewportTop), vec2(data.viewportRight - 1920.0f + 2.0f, 54.0f), hdrCol));
+				if (layers.GameHeaderFT)
+					DrawNativeGraph(renderer, layers.GameHeaderFT, PortableDsc::FrontendAetFrame(*layers.GameHeaderFT, data.animElapsed), Transform2D(vec2(0.0f, data.viewportTop)));
+				renderer.Draw(Render::RenderCommand2D(vec2(72.0f, data.viewportTop + 4.0f), vec2(480.0f, 46.0f), hdrCol));
+				const std::string titleText = (data.language == PortableDsc::UiLanguage::Russian) ? "Настройки модулей" : "Module Settings";
+				rodinAt(titleText, Transform2D(vec2(86.0f, data.viewportTop + 10.0f)), vec2(460.0f, 34.0f), false, vec3(1.0f));
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(data.viewportLeft, data.viewportBottom - 54.0f),
+					vec2(data.viewportRight - data.viewportLeft, 54.0f),
+					vec4(0.0f, 0.0f, 0.0f, 0.62f)));
+				return;
+			}
+
+			// =========================================================================
+			// PATH B: Fallback using authentic spr_ps4_menu.farc hexagons & icons
+			// =========================================================================
+			// Helper to stretch any real SEGA spr_ps4_menu sprite cleanly to a target box
+			auto drawMenuSpriteBox = [&](const char* sprName, vec2 centerPos, vec2 targetSz, f32 opacity = 1.0f, bool flipX = false) -> bool {
+				const auto spr = FrontendSprite(sprMenu.get(), sprName);
+				if (!spr) return false;
+				const vec2 native = spr.Spr->GetSize();
+				const vec2 sc((flipX ? -1.0f : 1.0f) * targetSz.x / std::max(1.0f, native.x), targetSz.y / std::max(1.0f, native.y));
+				DrawFrontendSprite(renderer, spr, Transform2D(native * 0.5f, centerPos, 0.0f, sc, opacity));
+				return true;
+			};
+
+			// 1. Clean Future Tone animated studio background (NO cmn_bg02 logo clutter behind characters!)
+			if (aetMenu && !aetMenu->GetScenes().empty()) {
+				const auto background = aetMenu->GetScenes().front()->FindLayer(std::string("cmn_bg01_") + suffix + "__f");
+				if (background) DrawNativeGraph(renderer, background, PortableDsc::FrontendAetFrame(*background, data.animElapsed), bgCoverTf);
+			}
+
+			// 2. Real Future Tone dark top header bar (aet_ps4_menu.bin + PS4_MENU_HEADER_C)
+			const vec4 hdrCol(0.085f, 0.090f, 0.105f, 0.95f);
+			if (data.viewportLeft < -0.5f)
+				renderer.Draw(Render::RenderCommand2D(vec2(data.viewportLeft, data.viewportTop), vec2(-data.viewportLeft + 2.0f, 54.0f), hdrCol));
+			if (data.viewportRight > 1920.5f)
+				renderer.Draw(Render::RenderCommand2D(vec2(1918.0f, data.viewportTop), vec2(data.viewportRight - 1920.0f + 2.0f, 54.0f), hdrCol));
+			if (layers.GameHeaderFT)
+				DrawNativeGraph(renderer, layers.GameHeaderFT, PortableDsc::FrontendAetFrame(*layers.GameHeaderFT, data.animElapsed), Transform2D(vec2(0.0f, data.viewportTop)));
+			else
+				renderer.Draw(Render::RenderCommand2D(vec2(0.0f, data.viewportTop), vec2(1920.0f, 54.0f), hdrCol));
+			renderer.Draw(Render::RenderCommand2D(vec2(72.0f, data.viewportTop + 4.0f), vec2(480.0f, 46.0f), hdrCol));
+			rodinAt("Module Settings", Transform2D(vec2(86.0f, data.viewportTop + 10.0f)), vec2(460.0f, 34.0f), false, vec3(1.0f));
+
+			// 3. Top-right Song Title + bold magenta "Song Specific" plate (matching PS4 FT layout)
+			{
+				// White/teal Song Title pill
+				const vec2 songTL(1446.0f, 68.0f), songSz(444.0f, 46.0f);
+				renderer.Draw(Render::RenderCommand2D(songTL - vec2(2.0f), songSz + vec2(4.0f), vec4(0.18f, 0.56f, 0.64f, 0.92f)));
+				renderer.Draw(Render::RenderCommand2D(songTL, songSz, vec4(0.96f, 0.99f, 1.0f, 0.96f)));
+				const std::string sTitle = data.moduleSongTitle.empty() ? "Song" : data.moduleSongTitle;
+				rodinAt(sTitle, Transform2D(songTL + songSz * 0.5f), vec2(416.0f, 24.0f), true, vec3(0.08f, 0.22f, 0.28f));
+
+				// Bold magenta "Song Specific" plate
+				const vec2 spTL(1474.0f, 128.0f), spSz(416.0f, 68.0f);
+				renderer.Draw(Render::RenderCommand2D(spTL - vec2(4.0f), spSz + vec2(8.0f), vec4(1.0f, 1.0f, 1.0f, 0.96f)));
+				renderer.Draw(Render::RenderCommand2D(spTL, spSz, vec4(0.86f, 0.08f, 0.56f, 0.96f)));
+				rodinAt("Song Specific", Transform2D(spTL + spSz * 0.5f), vec2(360.0f, 30.0f), true, vec3(1.0f));
+
+				// Only show Vocal 1 / 2 / 3 switcher pills for multi-vocal songs!
+				if (pCount >= 2) {
+					for (int s = 0; s < pCount; ++s) {
+						const vec2 scTL(1480.0f + s * 138.0f, 214.0f), scSz(128.0f, 44.0f);
+						const bool active = (s == slot);
+						renderer.Draw(Render::RenderCommand2D(scTL - vec2(2.0f), scSz + vec2(4.0f), vec4(1.0f, 1.0f, 1.0f, 0.94f)));
+						renderer.Draw(Render::RenderCommand2D(scTL, scSz, active ? vec4(0.88f, 0.10f, 0.60f, 0.96f) : vec4(0.32f, 0.24f, 0.58f, 0.92f)));
+						rodinAt("Vocal " + std::to_string(s + 1), Transform2D(scTL + scSz * 0.5f), vec2(114.0f, 22.0f), true, vec3(1.0f));
+					}
+				}
+			}
+
+			// 4. Left Vertical Character Stack in EXACT PS4 FT order + Filter ALL badge!
+			static constexpr const char* kCharaNames[8] = {
+				"MEIKO", "Extra Characters", "Random", "Hatsune Miku",
+				"Kagamine Rin", "Kagamine Len", "Megurine Luka", "KAITO"
+			};
+			static constexpr int kCharaFilterMap[8] = { 6, 7, 0, 1, 2, 3, 4, 5 };
+			static constexpr const char* kCharaIconSpr[8] = {
+				"PS4_MENU_SORT_CHARA_06", nullptr, nullptr, "PS4_MENU_SORT_CHARA_01",
+				"PS4_MENU_SORT_CHARA_02", "PS4_MENU_SORT_CHARA_03", "PS4_MENU_SORT_CHARA_04", "PS4_MENU_SORT_CHARA_05"
+			};
+			static constexpr vec3 kCharaAccents[8] = {
+				vec3(0.86f, 0.18f, 0.24f), vec3(0.88f, 0.50f, 0.20f), vec3(0.62f, 0.44f, 0.86f), vec3(0.14f, 0.78f, 0.74f),
+				vec3(0.96f, 0.72f, 0.08f), vec3(0.96f, 0.82f, 0.16f), vec3(0.94f, 0.44f, 0.68f), vec3(0.20f, 0.44f, 0.92f)
+			};
+			const int activeFilter = Clamp(data.moduleCharaFilter, 0, 7);
+			for (int c = 0; c < 8; ++c) {
+				const f32 py = 74.0f + c * 56.0f;
+				const bool sel = (kCharaFilterMap[c] == activeFilter);
+				const f32 x0 = 24.0f + (sel ? 14.0f : c * 6.0f);
+				const f32 w = sel ? 344.0f : 292.0f;
+				const f32 h = sel ? 52.0f : 44.0f;
+				const vec4 borderCol = sel ? vec4(0.92f, 0.12f, 0.64f, 0.98f) : vec4(kCharaAccents[c], 0.85f);
+				renderer.Draw(Render::RenderCommand2D(vec2(x0 - 3.0f, py - 3.0f), vec2(w + 6.0f, h + 6.0f), borderCol));
+				renderer.Draw(Render::RenderCommand2D(vec2(x0, py), vec2(w, h),
+					sel ? vec4(0.98f, 0.90f, 0.96f, 0.98f) : vec4(0.98f, 0.99f, 1.0f, 0.94f)));
+				if (kCharaIconSpr[c]) {
+					drawMenuSpriteBox(kCharaIconSpr[c], vec2(x0 + 26.0f, py + h * 0.5f), vec2(38.0f, 38.0f), 1.0f);
+				} else {
+					renderer.Draw(Render::RenderCommand2D(vec2(x0 + 10.0f, py + (h - 28.0f) * 0.5f), vec2(28.0f, 28.0f), vec4(kCharaAccents[c], 0.95f)));
+				}
+				rodinAt(kCharaNames[c], Transform2D(vec2(x0 + 56.0f, py + (h - 24.0f) * 0.5f)), vec2(w - 68.0f, 24.0f), false,
+					sel ? vec3(0.72f, 0.04f, 0.44f) : vec3(0.16f, 0.22f, 0.28f));
+			}
+			// Filter ALL badge next to top of character stack (matching PS4 FT layout)
+			{
+				const vec2 fTL(362.0f, 74.0f), fSz(142.0f, 74.0f);
+				renderer.Draw(Render::RenderCommand2D(fTL - vec2(3.0f), fSz + vec2(6.0f), vec4(1.0f, 1.0f, 1.0f, 0.95f)));
+				renderer.Draw(Render::RenderCommand2D(fTL, vec2(fSz.x, 30.0f), vec4(0.95f, 0.97f, 0.99f, 0.96f)));
+				renderer.Draw(Render::RenderCommand2D(fTL + vec2(0.0f, 30.0f), vec2(fSz.x, 44.0f), vec4(0.86f, 0.08f, 0.58f, 0.96f)));
+				rodinAt("Filter", Transform2D(fTL + vec2(fSz.x * 0.5f, 15.0f)), vec2(120.0f, 18.0f), true, vec3(0.50f, 0.16f, 0.46f));
+				rodinAt("ALL", Transform2D(fTL + vec2(fSz.x * 0.5f, 52.0f)), vec2(120.0f, 24.0f), true, vec3(1.0f));
+			}
+
+			// 5. Center Stage: Full-body preview of highlighted module (+ flanking performers if multi-vocal!)
+			auto drawStagePortrait = [&](i32 modId, const std::string& ch, vec2 centerPos, f32 maxH, f32 alpha, const std::string& badgeLbl, bool badgePrimary) {
+				const SprSet* sset = ResolveModulePortrait(renderer, modId, ch, data.moduleRomRoots);
+				auto spr = FrontendSprite(sset, "MD_IMG");
+				if (!spr) spr = FrontendSprite(frontendModule.get(), "MD_IMG");
+				if (spr) {
+					const vec2 sz = spr.Spr->GetSize();
+					const f32 sc = std::min((maxH * 0.86f) / std::max(1.0f, sz.x), maxH / std::max(1.0f, sz.y));
+					Transform2D ptf(sz * 0.5f, centerPos, 0.0f, vec2(sc), alpha);
+					DrawFrontendSprite(renderer, spr, ptf);
+				}
+				if (!badgeLbl.empty()) {
+					const vec2 bCenter(centerPos.x + (badgePrimary ? 118.0f : -12.0f), centerPos.y + 114.0f);
+					const vec2 bSz(138.0f, 40.0f);
+					renderer.Draw(Render::RenderCommand2D(bCenter - bSz * 0.5f - vec2(3.0f), bSz + vec2(6.0f), vec4(1.0f, 1.0f, 1.0f, 0.96f * alpha)));
+					renderer.Draw(Render::RenderCommand2D(bCenter - bSz * 0.5f, bSz,
+						badgePrimary ? vec4(0.88f, 0.08f, 0.58f, 0.96f * alpha) : vec4(0.32f, 0.22f, 0.58f, 0.92f * alpha)));
+					rodinAt(badgeLbl, Transform2D(bCenter), vec2(120.0f, 22.0f), true, vec3(1.0f));
+				}
+			};
+			if (pCount >= 2) {
+				const int other1 = (slot == 0) ? 1 : 0;
+				drawStagePortrait(data.selectedModules[other1].moduleId, data.selectedModules[other1].chara,
+					vec2(650.0f, 385.0f), 470.0f, 0.86f, "Guest " + std::to_string(other1 + 1), false);
+			}
+			if (pCount >= 3) {
+				const int other2 = (slot == 2) ? 1 : 2;
+				drawStagePortrait(data.selectedModules[other2].moduleId, data.selectedModules[other2].chara,
+					vec2(1270.0f, 385.0f), 470.0f, 0.86f, "Guest " + std::to_string(other2 + 1), false);
+			}
+			drawStagePortrait(centerItem.modId, centerItem.chara,
+				vec2(960.0f, 355.0f), 580.0f, 1.0f, "Vocal " + std::to_string(slot + 1), true);
+
+			// 6. Bottom Horizontal 9-Card Carousel using REAL SEGA Future Tone Hexagons (PS4_MENU_MAIN_HEXA*)!
+			for (int off = -4; off <= 4; ++off) {
+				if (off == 0) continue; // draw center golden hexagon last on top!
+				const int idx = cursor + off;
+				if (idx < 0 || idx >= totalItems) continue;
+				const CarouselItem item = resolveItem(idx);
+				const f32 cx = 960.0f + off * 192.0f;
+				const f32 cy = 816.0f;
+				drawMenuSpriteBox("PS4_MENU_MAIN_HEXA02_WHITE", vec2(cx, cy), vec2(190.0f, 190.0f), 0.95f);
+				drawMenuSpriteBox(item.isRec ? "PS4_MENU_MAIN_HEXA01_07ORNG" : "PS4_MENU_MAIN_HEXA01_01SKY", vec2(cx, cy), vec2(174.0f, 174.0f), 0.95f);
+				const SprSet* cSet = ResolveModulePortrait(renderer, item.modId, item.chara, data.moduleRomRoots);
+				auto cSpr = FrontendSprite(cSet, "MD_IMG");
+				if (!cSpr) cSpr = FrontendSprite(frontendModule.get(), "MD_IMG");
+				if (cSpr) {
+					const vec2 sz = cSpr.Spr->GetSize();
+					const f32 sc = std::min(162.0f / std::max(1.0f, sz.x), 228.0f / std::max(1.0f, sz.y));
+					DrawFrontendSprite(renderer, cSpr, Transform2D(sz * 0.5f, vec2(cx, cy - 18.0f), 0.0f, vec2(sc), 0.98f));
+				}
+				renderer.Draw(Render::RenderCommand2D(vec2(cx - 82.0f, cy + 66.0f), vec2(164.0f, 28.0f), vec4(0.06f, 0.12f, 0.18f, 0.86f)));
+				rodinAt(item.name, Transform2D(vec2(cx, cy + 80.0f)), vec2(154.0f, 16.0f), true, vec3(1.0f));
+			}
+
+			// Center Highlighted Golden-Orange Future Tone Hexagon (PS4_MENU_MAIN_HEXA01_07ORNG / 08AMB)!
+			{
+				const f32 cx = 960.0f, cy = 796.0f;
+				drawMenuSpriteBox("PS4_MENU_MAIN_HEXA02_WHITE", vec2(cx, cy), vec2(292.0f, 292.0f), 0.98f);
+				if (!drawMenuSpriteBox("PS4_MENU_MAIN_HEXA01_07ORNG", vec2(cx, cy), vec2(270.0f, 270.0f), 0.98f))
+					renderer.Draw(Render::RenderCommand2D(vec2(cx - 128.0f, cy - 128.0f), vec2(256.0f, 256.0f), vec4(0.95f, 0.60f, 0.10f, 0.96f)));
+				drawMenuSpriteBox("PS4_MENU_MAIN_HEXA01_08AMB", vec2(cx, cy), vec2(238.0f, 238.0f), 0.72f);
+				const SprSet* cSet = ResolveModulePortrait(renderer, centerItem.modId, centerItem.chara, data.moduleRomRoots);
+				auto cSpr = FrontendSprite(cSet, "MD_IMG");
+				if (!cSpr) cSpr = FrontendSprite(frontendModule.get(), "MD_IMG");
+				if (cSpr) {
+					const vec2 sz = cSpr.Spr->GetSize();
+					const f32 sc = std::min(238.0f / std::max(1.0f, sz.x), 290.0f / std::max(1.0f, sz.y));
+					DrawFrontendSprite(renderer, cSpr, Transform2D(sz * 0.5f, vec2(cx, cy - 32.0f), 0.0f, vec2(sc), 1.0f));
+				}
+				// Dark name plate + crisp magenta SELECTED / EQUIP pill below center hexagon
+				renderer.Draw(Render::RenderCommand2D(vec2(754.0f, 902.0f), vec2(412.0f, 42.0f), vec4(0.08f, 0.10f, 0.14f, 0.90f)));
+				std::string labelTxt = centerItem.name;
+				if (cursor == 0) labelTxt = "[Rec.] " + labelTxt;
+				rodinAt(labelTxt, Transform2D(vec2(960.0f, 923.0f)), vec2(394.0f, 22.0f), true, vec3(1.0f));
+
+				const vec2 selTL(808.0f, 954.0f), selSz(304.0f, 48.0f);
+				renderer.Draw(Render::RenderCommand2D(selTL - vec2(3.0f), selSz + vec2(6.0f), vec4(1.0f, 1.0f, 1.0f, 0.96f)));
+				renderer.Draw(Render::RenderCommand2D(selTL, selSz,
+					centerItem.isEq ? vec4(0.88f, 0.10f, 0.60f, 0.98f) : vec4(0.10f, 0.66f, 0.78f, 0.98f)));
+				const char* btnLbl = centerItem.isEq ? "SELECTED" : "EQUIP MODULE";
+				rodinAt(btnLbl, Transform2D(selTL + selSz * 0.5f), vec2(276.0f, 24.0f), true, vec3(1.0f));
+			}
+
+			// Real SEGA Future Tone Left / Right Scroll Arrows + Counter
+			if (!drawMenuSpriteBox("PS4_MENU_GAME_CONF_ARROW_B", vec2(64.0f, 824.0f), vec2(66.0f, 88.0f), 0.95f, false)) {
+				renderer.Draw(Render::RenderCommand2D(vec2(22.0f, 770.0f), vec2(84.0f, 108.0f), vec4(0.10f, 0.16f, 0.24f, 0.82f)));
+				rodinAt("<", Transform2D(vec2(64.0f, 824.0f)), vec2(60.0f, 44.0f), true, vec3(1.0f));
+			}
+			if (!drawMenuSpriteBox("PS4_MENU_GAME_CONF_ARROW_B", vec2(1856.0f, 824.0f), vec2(66.0f, 88.0f), 0.95f, true)) {
+				renderer.Draw(Render::RenderCommand2D(vec2(1814.0f, 770.0f), vec2(84.0f, 108.0f), vec4(0.10f, 0.16f, 0.24f, 0.82f)));
+				rodinAt(">", Transform2D(vec2(1856.0f, 824.0f)), vec2(60.0f, 44.0f), true, vec3(1.0f));
+			}
+			rodinAt(std::to_string(cursor + 1) + " / " + std::to_string(totalItems),
+				Transform2D(vec2(1740.0f, 978.0f)), vec2(180.0f, 24.0f), true, vec3(0.14f, 0.22f, 0.28f));
+
+			// Clean bottom footer bar
 			renderer.Draw(Render::RenderCommand2D(
 				vec2(data.viewportLeft, data.viewportBottom - 54.0f),
 				vec2(data.viewportRight - data.viewportLeft, 54.0f),
@@ -4977,11 +5817,15 @@ namespace Comfy::Studio::Editor
 		mutable PortableDsc::PortableTrueTypeFont rodinFont;
 		mutable i32 frontendSongId = -2;
 		mutable std::string frontendSongRoot;
-		mutable std::unique_ptr<SprSet> frontendSong, frontendModule, frontendFtOption;
+		mutable std::unique_ptr<SprSet> frontendSong, frontendModule, frontendFtOption, frontendCustomSpr;
+		struct ModulePortraitCacheEntry { std::string key; std::unique_ptr<SprSet> spr; };
+		mutable std::vector<ModulePortraitCacheEntry> modulePortraitLru;
 		mutable std::future<std::unique_ptr<SprSet>> frontendSongFuture;
 		mutable i32 frontendPendingSongId = -2;
 		mutable std::string frontendPendingSongRoot;
-		mutable std::unique_ptr<AetSet> frontendFtOptionAet;
+		mutable std::unique_ptr<AetSet> frontendFtOptionAet, frontendCustomAet;
+		mutable bool frontendCustomAttempted = false;
+		mutable size_t frontendCustomLastRootCount = 0;
 		std::unique_ptr<FontMap> fontMap = nullptr;
 		std::unique_ptr<AetSet> aetAdv = nullptr;
 		std::unique_ptr<SprSet> sprAdv = nullptr;

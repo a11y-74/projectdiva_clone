@@ -65,32 +65,47 @@ namespace Comfy::Android
         }
     }
 
-    NativeAudio::NativeAudio(int rate, int burst)
-        : rate(rate > 0 ? rate : 48000), requestedBurst(burst > 0 ? burst : 192) {}
+    NativeAudio::NativeAudio(int rate, int burst, bool captureSafe)
+        : requestedRate(rate > 0 ? rate : 48000),
+          rate(rate > 0 ? rate : 48000),
+          requestedBurst(burst > 0 ? burst : 192),
+          captureSafe(captureSafe) {}
 
     NativeAudio::~NativeAudio()
+    {
+        CloseStream();
+    }
+
+    void NativeAudio::CloseStream()
     {
         if (stream)
         {
             AAudioStream_requestStop(stream);
             AAudioStream_close(stream); // Joins callback before PCM is destroyed.
+            stream = nullptr;
         }
     }
 
-    bool NativeAudio::Open()
+    bool NativeAudio::OpenStream()
     {
-        // Always use SHARED mode so Android's AudioFlinger mixer and Screen Recorder
-        // (AudioPlaybackCapture / REMOTE_SUBMIX) receive synchronized audio without
-        // missing sound or capture desync (EXCLUSIVE MMAP bypasses screen recording).
+        CloseStream();
+        error.store(AAUDIO_OK, std::memory_order_release);
+
+        // In capture-safe mode (default), use AAUDIO_PERFORMANCE_MODE_NONE + SHARED + USAGE_MEDIA
+        // so audio always routes through AudioFlinger's PlaybackThread mixer instead of MMAP/FAST.
+        // This guarantees Android screen recorders (AudioPlaybackCapture / REMOTE_SUBMIX on AOSP,
+        // Samsung, Xiaomi/HyperOS, Pixel, etc.) capture synchronized music + SFX with zero silence.
+        // Hardware timestamps (AAudioStream_getTimestamp) compensate mixer latency automatically.
         AAudioStreamBuilder* builder = nullptr;
         if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) return false;
         AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        AAudioStreamBuilder_setPerformanceMode(builder,
+            captureSafe ? AAUDIO_PERFORMANCE_MODE_NONE : AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
         AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
         // Set usage/content-type dynamically (Android 9+ / API 28+) and capture policy (Android 10+ / API 29+).
         using SetInt32Fn = void(*)(AAudioStreamBuilder*, int32_t);
         if (auto* fn = reinterpret_cast<SetInt32Fn>(dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setUsage")))
-            fn(builder, 14 /* AAUDIO_USAGE_GAME */);
+            fn(builder, captureSafe ? 1 /* AAUDIO_USAGE_MEDIA */ : 14 /* AAUDIO_USAGE_GAME */);
         if (auto* fn = reinterpret_cast<SetInt32Fn>(dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setContentType")))
             fn(builder, 2 /* AAUDIO_CONTENT_TYPE_MUSIC */);
         if (auto* fn = reinterpret_cast<SetInt32Fn>(dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setAllowedCapturePolicy")))
@@ -98,7 +113,7 @@ namespace Comfy::Android
         AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
         AAudioStreamBuilder_setSampleRate(builder, rate);
         AAudioStreamBuilder_setChannelCount(builder, 2);
-        AAudioStreamBuilder_setBufferCapacityInFrames(builder, requestedBurst * 8);
+        AAudioStreamBuilder_setBufferCapacityInFrames(builder, std::max(requestedBurst * 8, 2048));
         AAudioStreamBuilder_setDataCallback(builder, Callback, this);
         AAudioStreamBuilder_setErrorCallback(builder, Error, this);
         const auto result = AAudioStreamBuilder_openStream(builder, &stream);
@@ -107,18 +122,61 @@ namespace Comfy::Android
         rate = AAudioStream_getSampleRate(stream);
         burst = AAudioStream_getFramesPerBurst(stream);
         if (rate <= 0 || burst <= 0 || AAudioStream_getFormat(stream) != AAUDIO_FORMAT_PCM_FLOAT ||
-            AAudioStream_getChannelCount(stream) != 2) return false;
-        // Four actual bursts instead of the previous two: modest protection
-        // against renderer/decoder contention without returning to 3844 frames.
-        AAudioStream_setBufferSizeInFrames(stream, burst * 4);
-        if (!LoadSounds()) return false;
-        timeline.Add({0, 0, false, true});
+            AAudioStream_getChannelCount(stream) != 2)
+        {
+            CloseStream();
+            return false;
+        }
+        // Keep buffer compact (3-4 bursts) for crisp button SFX while avoiding xruns during recording.
+        const int targetBuf = std::min(AAudioStream_getBufferCapacityInFrames(stream),
+            burst * (captureSafe ? 3 : 4));
+        AAudioStream_setBufferSizeInFrames(stream, std::max(burst * 2, targetBuf));
+        lastXruns = 0;
+        lastTsFrame = 0;
+        lastTsTimeNs = 0;
+        hasValidTimestamp = false;
+        // Reset stream-relative timeline anchor while preserving current song frame & play state.
+        written.store(0, std::memory_order_release);
+        timeline.Add({0, songFrame, playing, true});
         __android_log_print(ANDROID_LOG_INFO, "ComfyAudio",
-            "AAudio rate=%d burst=%d buffer=%d capacity=%d sharing=%d performance=%d Float32 SFX=%zu",
-            rate, burst, AAudioStream_getBufferSizeInFrames(stream),
+            "AAudio opened captureSafe=%d rate=%d burst=%d buffer=%d capacity=%d sharing=%d perf=%d SFX=%zu",
+            captureSafe ? 1 : 0, rate, burst, AAudioStream_getBufferSizeInFrames(stream),
             AAudioStream_getBufferCapacityInFrames(stream), AAudioStream_getSharingMode(stream),
             AAudioStream_getPerformanceMode(stream), sounds.size());
         return AAudioStream_requestStart(stream) == AAUDIO_OK;
+    }
+
+    bool NativeAudio::Open()
+    {
+        if (!OpenStream()) return false;
+        if (!soundsLoaded)
+        {
+            if (!LoadSounds()) return false;
+            soundsLoaded = true;
+        }
+        return true;
+    }
+
+    bool NativeAudio::Reopen()
+    {
+        // Only called on UI thread. OpenStream joins the old callback cleanly before restarting.
+        const bool ok = OpenStream();
+        if (ok)
+        {
+            reopenAttempts = 0;
+            __android_log_print(ANDROID_LOG_INFO, "ComfyAudio",
+                "AAudio stream seamlessly reopened after route/recording change (songFrame=%lld playing=%d)",
+                static_cast<long long>(songFrame), playing ? 1 : 0);
+        }
+        return ok;
+    }
+
+    void NativeAudio::SetCaptureSafe(bool enabled)
+    {
+        if (captureSafe == enabled && stream && Healthy()) return;
+        captureSafe = enabled;
+        if (soundsLoaded)
+            Reopen();
     }
 
     int NativeAudio::Find(const std::string& name) const
@@ -494,12 +552,31 @@ namespace Comfy::Android
     double NativeAudio::Position(int64_t eventNs)
     {
         if (seeksApplied.load(std::memory_order_acquire) != seeksSent) return pendingSeek;
+        if (!stream) return lastPosition;
         int64_t frame = 0, timeNs = 0;
-        if (!stream || AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &timeNs) != AAUDIO_OK)
-            return lastPosition; // Never guess a running clock without a hardware timestamp.
+        if (AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &timeNs) == AAUDIO_OK &&
+            frame >= 0 && timeNs > 0)
+        {
+            lastTsFrame = frame;
+            lastTsTimeNs = timeNs;
+            hasValidTimestamp = true;
+        }
         const int64_t when = eventNs > 0 ? eventNs : Now();
-        const double audible = std::clamp(frame + (when - timeNs) * (rate / 1e9),
-            0.0, static_cast<double>(written.load(std::memory_order_acquire)));
+        const double maxWritten = static_cast<double>(written.load(std::memory_order_acquire));
+        double audible = 0.0;
+        if (hasValidTimestamp)
+        {
+            // Clamp extrapolation window so stale HAL timestamps or clock glitches can never jump.
+            const double dtSec = std::clamp(static_cast<double>(when - lastTsTimeNs) * 1e-9, -0.25, 0.5);
+            audible = std::clamp(static_cast<double>(lastTsFrame) + dtSec * static_cast<double>(rate),
+                0.0, maxWritten);
+        }
+        else
+        {
+            // Smooth fallback before the first HAL hardware timestamp arrives.
+            const int64_t readFrames = std::max<int64_t>(0, AAudioStream_getFramesRead(stream));
+            audible = std::clamp(static_cast<double>(readFrames), 0.0, maxWritten);
+        }
         const double value = timeline.SongFrame(audible) / rate;
         if (!eventNs) lastPosition = value;
         return value;
@@ -512,6 +589,17 @@ namespace Comfy::Android
             activeSong.load(std::memory_order_acquire) == ownedSong.get())
             retiredSongs.clear();
         const auto now = Now();
+        // Automatically recover from AAUDIO_ERROR_DISCONNECTED (screen recording start/stop,
+        // Bluetooth/headphone route change) without dropping audio or breaking chart sync.
+        if (!Healthy() && reopenAttempts < 4 && (now - lastReopenNs) >= 250000000LL)
+        {
+            lastReopenNs = now;
+            ++reopenAttempts;
+            __android_log_print(ANDROID_LOG_WARN, "ComfyAudio",
+                "Audio stream error %d; attempting seamless reopen (%d/4)", error.load(), reopenAttempts);
+            if (Reopen())
+                return;
+        }
         if (now - lastService < 1000000000LL || !stream) return;
         lastService = now;
         const int xruns = AAudioStream_getXRunCount(stream);

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <atomic>
 #include <array>
+#include <mutex>
 #include <string>
 #include <vector>
 #import <AudioToolbox/AudioToolbox.h>
@@ -20,6 +21,7 @@ public:
     ~AudioUnitPlayer();
     bool Open();
     bool Load(const char* path);
+    void UnloadSong();
     bool LoadEffects(const char* directory);
     // Loads the original dev_rom SE archives used by the Android port
     // (button.farc, se_ft.farc, slide_*.farc) so menu and gameplay sounds
@@ -109,7 +111,16 @@ private:
     std::vector<unsigned> hitSoundIDs_;
     std::atomic<int> selectedHitSound_ {0};
     int appliedHitSound_ = -1;
-    std::array<PortableDsc::SoundEvent, 256> events_ {};
+    struct QueuedSoundEvent {
+        PortableDsc::SoundEventType type = PortableDsc::SoundEventType::OneShot;
+        PortableDsc::ChainSoundSlot slot = PortableDsc::ChainSoundSlot::Left;
+        i32 sliderTouchIndex = 0;
+        f32 volume = 1.0f;
+        double time = 0.0;
+        char oneShotName[64] = {};
+    };
+    std::mutex bufferMutex_;
+    std::array<QueuedSoundEvent, 256> events_ {};
     std::atomic<unsigned> write_ {0}, read_ {0};
     std::atomic<bool> resetSounds_ {false};
     std::vector<i16> mixBuffer_;

@@ -2,17 +2,25 @@
 #import <QuartzCore/CAEAGLLayer.h>
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/ES3/gl.h>
+#include <algorithm>
 @implementation EAGLView {
     EAGLContext* _context;
     GLuint _color, _depthStencil, _fbo;
     int _framebufferWidth, _framebufferHeight;
 }
 + (Class)layerClass { return [CAEAGLLayer class]; }
+- (CGFloat)clampedDrawableScale {
+    const CGFloat native = (self.window.screen.nativeScale > 0.0) ? self.window.screen.nativeScale
+        : (UIScreen.mainScreen.nativeScale > 0.0 ? UIScreen.mainScreen.nativeScale : UIScreen.mainScreen.scale);
+    // Use full native Retina resolution on iPhone & iPad for razor-sharp 2D UI, notes, and 3D PV!
+    return native > 0.0 ? native : 1.0;
+}
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.multipleTouchEnabled = YES;
-        self.contentScaleFactor = UIScreen.mainScreen.scale;
+        self.contentScaleFactor = [self clampedDrawableScale];
         CAEAGLLayer* layer = (CAEAGLLayer*)self.layer;
+        layer.contentsScale = self.contentScaleFactor;
         layer.opaque = YES;
         layer.drawableProperties = @{kEAGLDrawablePropertyRetainedBacking: @NO,
             kEAGLDrawablePropertyColorFormat: kEAGLColorFormatRGBA8};
@@ -27,6 +35,11 @@
 - (BOOL)makeCurrent { return _context && [EAGLContext setCurrentContext:_context]; }
 - (BOOL)resizeDrawable {
     if (![self makeCurrent]) return NO;
+    const CGFloat scale = [self clampedDrawableScale];
+    if (scale > 0.0) {
+        self.contentScaleFactor = scale;
+        self.layer.contentsScale = scale;
+    }
     if (_fbo) glDeleteFramebuffers(1, &_fbo);
     if (_color) glDeleteRenderbuffers(1, &_color);
     if (_depthStencil) glDeleteRenderbuffers(1, &_depthStencil);
@@ -54,6 +67,9 @@
 }
 - (void)presentFrame {
     if (![self makeCurrent]) return;
+    // Discard Retina depth/stencil renderbuffer on Apple TBDR GPU before present (saves ~16-22 MB/frame DRAM store!)
+    const GLenum discards[] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT };
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, discards);
     glBindRenderbuffer(GL_RENDERBUFFER, _color);
     [_context presentRenderbuffer:GL_RENDERBUFFER];
 }

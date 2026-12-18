@@ -8,6 +8,7 @@
 #include "RecordStore.h"
 #include "SettingsStore.h"
 #include "NativeAudio.h"
+#include "AngleEgl.h"
 #include "ModSongPack.h"
 #include "Gles3Render2DBackend.h"
 #include "AssetStore.h"
@@ -38,8 +39,12 @@ namespace
     Comfy::Diva3D::Diva3DPvPlayer pv3d;
     std::string pv3dRoot, pv3dChart;
     int pendingPv3d = -1;
+    bool pv3dHasVideo = false;
     bool pv3dAttempted = false;
+    uint64_t pv3dGeneration = 0;
     std::atomic<bool> pv3dPrepared{true};
+    std::atomic<bool> pv3dSettingsDirty{true};
+    std::atomic<int> atomicMenuScreen{0};
     std::unique_ptr<Comfy::Render::Renderer2D> renderer;
     std::unique_ptr<Comfy::Studio::Editor::TargetRenderHelper> renderHelper;
     std::unique_ptr<Comfy::Studio::Editor::TargetRenderHelperEx> renderHelperEx;
@@ -126,10 +131,111 @@ namespace
     std::vector<Comfy::PortableDsc::ModSong> packSongs;
     Comfy::PortableDsc::RecordStore recordStore;
     Comfy::PortableDsc::FavoriteStore favoriteStore;
+    Comfy::PortableDsc::SongModuleStore songModuleStore;
     Comfy::PortableDsc::SettingsStore settingsStore;
     bool resultRecorded = false;
     bool sharedMediaPack = false;
+    bool captureSafeAudio = true;
+    std::string packRootPath;
     Comfy::PortableDsc::RenderFrontendData frontend;
+
+    void RefreshModLabels()
+    {
+        frontend.mountLabels.clear();
+        if (packRootPath.empty()) return;
+        std::vector<std::string> installed;
+        std::error_code ec;
+        const auto modsDir = std::filesystem::u8path(packRootPath) / "mods";
+        if (std::filesystem::is_directory(modsDir, ec))
+        {
+            for (const auto& entry : std::filesystem::directory_iterator(modsDir, ec))
+                if (entry.is_directory())
+                    installed.push_back(entry.path().filename().u8string());
+        }
+        std::sort(installed.begin(), installed.end());
+        std::vector<std::string> ordered;
+        std::ifstream orderIn(std::filesystem::u8path(packRootPath) / "order.txt");
+        std::string line;
+        while (std::getline(orderIn, line))
+        {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty()) continue;
+            if (std::find(installed.begin(), installed.end(), line) != installed.end() &&
+                std::find(ordered.begin(), ordered.end(), line) == ordered.end())
+                ordered.push_back(line);
+        }
+        for (const auto& name : installed)
+            if (std::find(ordered.begin(), ordered.end(), name) == ordered.end())
+                ordered.push_back(name);
+        frontend.mountLabels = std::move(ordered);
+    }
+
+    void SaveModOrder()
+    {
+        if (packRootPath.empty() || frontend.mountLabels.empty()) return;
+        std::ofstream out(std::filesystem::u8path(packRootPath) / "order.txt", std::ios::binary | std::ios::trunc);
+        for (const auto& name : frontend.mountLabels)
+            out << name << "\n";
+    }
+
+    std::vector<std::string> CollectRomRoots(const std::string& songRoot)
+    {
+        std::vector<std::string> roots;
+        auto addRoot = [&](const std::string& path) {
+            if (path.empty()) return;
+            std::error_code ec;
+            const auto p = std::filesystem::u8path(path);
+            if (!std::filesystem::is_directory(p, ec)) return;
+            if (std::find(roots.begin(), roots.end(), path) == roots.end())
+                roots.push_back(path);
+            const auto nestedRom = p / "rom";
+            if (std::filesystem::is_directory(nestedRom, ec))
+            {
+                const std::string romStr = nestedRom.u8string();
+                if (std::find(roots.begin(), roots.end(), romStr) == roots.end())
+                    roots.push_back(romStr);
+            }
+        };
+        addRoot(songRoot);
+        if (!packRootPath.empty())
+        {
+            const auto base = std::filesystem::u8path(packRootPath);
+            const auto modsDir = base / "mods";
+            for (const auto& name : frontend.mountLabels)
+            {
+                addRoot((modsDir / std::filesystem::u8path(name)).u8string());
+                addRoot((base / std::filesystem::u8path(name)).u8string());
+            }
+            std::error_code ec;
+            if (std::filesystem::is_directory(modsDir, ec))
+            {
+                for (const auto& ent : std::filesystem::directory_iterator(modsDir, ec))
+                    if (ent.is_directory(ec))
+                        addRoot(ent.path().u8string());
+            }
+            for (const auto& ent : std::filesystem::directory_iterator(base, ec))
+                if (ent.is_directory(ec))
+                    addRoot(ent.path().u8string());
+            addRoot(modsDir.u8string());
+            addRoot(packRootPath);
+        }
+        const std::string extAssets = Comfy::Android::GetExternalAssetsDir();
+        if (!extAssets.empty())
+        {
+            addRoot(extAssets);
+            const auto extPath = std::filesystem::u8path(extAssets);
+            addRoot((extPath / "dev_rom").u8string());
+            addRoot((extPath / "rom").u8string());
+        }
+        return roots;
+    }
+
+    void SyncMobileOptionLabels()
+    {
+        frontend.rendererOptions = true;
+        frontend.optionSlot10Label = "Audio capture";
+        frontend.optionSlot10Value = captureSafeAudio ? "Record-safe" : "Low latency";
+    }
 
     void SaveSettings()
     {
@@ -140,6 +246,12 @@ namespace
         ps.pause.language = frontend.language;
         ps.autoplay = frontend.autoplay;
         ps.noFail = frontend.modifiers.noFail;
+        ps.enable3d = frontend.enable3d;
+        ps.quality3d = frontend.quality3d;
+        ps.textureQuality = frontend.textureQuality;
+        ps.renderHeight = frontend.renderHeight;
+        ps.videoScaling = frontend.videoScaling;
+        ps.captureSafeAudio = captureSafeAudio;
         settingsStore.Save(ps);
     }
 
@@ -185,19 +297,31 @@ namespace
         ps.pause = frontend.settings;
         ps.autoplay = frontend.autoplay;
         ps.noFail = frontend.modifiers.noFail;
+        ps.enable3d = frontend.enable3d;
+        ps.quality3d = frontend.quality3d;
+        ps.textureQuality = frontend.textureQuality;
+        ps.renderHeight = frontend.renderHeight;
+        ps.videoScaling = frontend.videoScaling;
+        ps.captureSafeAudio = captureSafeAudio;
         if (settingsStore.Load(ps))
         {
-            frontend.language = ps.language;
+            frontend.language = Comfy::PortableDsc::UiLanguage::English;
             frontend.theme = ps.theme;
             frontend.settings = ps.pause;
-            frontend.settings.language = ps.language;
+            frontend.settings.language = Comfy::PortableDsc::UiLanguage::English;
             frontend.modifiers.tapMode = frontend.settings.tapMode;
             frontend.modifiers.noFail = ps.noFail;
             frontend.autoplay = ps.autoplay;
-            Comfy::PortableDsc::SetAssetLanguage(frontend.language ==
-                Comfy::PortableDsc::UiLanguage::Japanese ? Comfy::PortableDsc::AssetLanguage::Japanese :
-                Comfy::PortableDsc::AssetLanguage::English);
+            frontend.enable3d = ps.enable3d;
+            frontend.quality3d = std::clamp(ps.quality3d, 0, 2);
+            frontend.textureQuality = std::clamp(ps.textureQuality, 0, 3);
+            frontend.renderHeight = ps.renderHeight;
+            frontend.videoScaling = std::clamp(ps.videoScaling, 0, 2);
+            captureSafeAudio = ps.captureSafeAudio;
+            pv3dSettingsDirty.store(true, std::memory_order_release);
+            Comfy::PortableDsc::SetAssetLanguage(Comfy::PortableDsc::AssetLanguage::English);
         }
+        SyncMobileOptionLabels();
         ApplyCustomizationSettings();
     }
     int menuScreen = 0; // title, main menu, song select, options, playing
@@ -243,6 +367,8 @@ namespace
         }
     }
 
+    void SyncCurrentSongModules();
+
     void RefreshSongs()
     {
         const auto oldIndex = frontend.songCursor;
@@ -278,7 +404,7 @@ namespace
             row.hasVocal = row.hasOgg;
             row.hasMp4 = sharedMediaPack ? !song.movie.empty() :
                 std::filesystem::is_regular_file(song.movie);
-            if (const auto* rec = recordStore.Find(row.pvId, row.difficulty))
+            if (const auto* rec = recordStore.Find(row.pvId, row.difficulty, row.artworkRoot))
             {
                 row.hasRecord = true;
                 row.bestScore = rec->bestScore;
@@ -306,19 +432,130 @@ namespace
         for (size_t i = 0; i < frontend.songs.size(); ++i)
             if (frontend.songs[i].pvId == oldId && frontend.songs[i].artworkRoot == oldRoot)
             { frontend.songCursor = static_cast<int>(i); break; }
+        SyncCurrentSongModules();
     }
 
     void SetMenuScreen(int screen)
     {
         menuScreen = screen;
+        atomicMenuScreen.store(screen, std::memory_order_release);
         frontend.mode = screen == 1 ? Comfy::PortableDsc::FrontendMode::MainMenu :
             screen == 2 ? Comfy::PortableDsc::FrontendMode::SongSelect :
             screen == 3 ? Comfy::PortableDsc::FrontendMode::Options :
             screen == 5 ? Comfy::PortableDsc::FrontendMode::Loading :
             screen == 6 ? Comfy::PortableDsc::FrontendMode::Customization :
+            screen == 7 ? Comfy::PortableDsc::FrontendMode::ModuleSelect :
             Comfy::PortableDsc::FrontendMode::Title;
         frontend.animElapsed = 0.0;
         frontend.selectionElapsed = 0.0;
+    }
+
+    void RebuildFilteredModules()
+    {
+        frontend.filteredModuleIndices.clear();
+        static constexpr const char* kCharaCodes[8] = { "", "MIK", "RIN", "LEN", "LUK", "KAI", "MEI", "EXTRA" };
+        const int flt = std::clamp(frontend.moduleCharaFilter, 0, 7);
+        for (i32 i = 0; i < static_cast<i32>(frontend.moduleCatalog.size()); ++i)
+        {
+            const auto& ch = frontend.moduleCatalog[i].chara;
+            bool ok = (flt == 0);
+            if (flt >= 1 && flt <= 6) ok = (ch == kCharaCodes[flt]);
+            else if (flt == 7) ok = (ch != "MIK" && ch != "RIN" && ch != "LEN" && ch != "LUK" && ch != "KAI" && ch != "MEI");
+            if (ok) frontend.filteredModuleIndices.push_back(i);
+        }
+        const int total = 1 + static_cast<int>(frontend.filteredModuleIndices.size());
+        frontend.moduleCursor = std::clamp(frontend.moduleCursor, 0, std::max(0, total - 1));
+    }
+
+    void EnsureModuleCatalogLoaded()
+    {
+        if (!frontend.moduleCatalog.empty()) return;
+        const auto roots = CollectRomRoots(CurrentSong() ? CurrentSong()->romRoot : std::string());
+        frontend.moduleRomRoots = roots;
+        const auto loaded = Comfy::Diva3D::Diva3DPvPlayer::LoadModuleCatalog(roots);
+        frontend.moduleCatalog.clear();
+        frontend.moduleCatalog.reserve(loaded.size());
+        for (const auto& m : loaded)
+            frontend.moduleCatalog.push_back({ m.id, m.cosId, m.chara, m.name });
+        RebuildFilteredModules();
+    }
+
+    Comfy::PortableDsc::ModuleUiSlot ResolveRecommendedSlot(const std::string& rawChara, int cosId)
+    {
+        Comfy::PortableDsc::ModuleUiSlot out {};
+        out.chara = rawChara.empty() ? "MIK" : rawChara;
+        out.cosId = std::max(1, cosId);
+        for (const auto& m : frontend.moduleCatalog)
+            if (m.chara == out.chara && m.cosId == out.cosId)
+            { out.moduleId = m.id; out.name = m.name; return out; }
+        for (const auto& m : frontend.moduleCatalog)
+            if (m.chara == out.chara && m.cosId == 1)
+            { out.moduleId = m.id; out.name = m.name; return out; }
+        out.name = out.chara + " Recommended";
+        return out;
+    }
+
+    void SyncCurrentSongModules()
+    {
+        EnsureModuleCatalogLoaded();
+        const auto* song = CurrentSong();
+        frontend.selectedModules = {};
+        frontend.recommendedModules = {};
+        frontend.moduleCustomFlags = {};
+        frontend.modulePerformerCount = 1;
+        frontend.moduleSongTitle = song ? (frontend.language != Comfy::PortableDsc::UiLanguage::Japanese && !song->titleEnglish.empty() ? song->titleEnglish : song->title) : std::string();
+        if (!song) return;
+        frontend.modulePerformerCount = std::clamp(song->performerCount, 1, 3);
+        const auto* saved = songModuleStore.Find(song->id, song->romRoot);
+        for (int s = 0; s < frontend.modulePerformerCount; ++s)
+        {
+            frontend.recommendedModules[s] = ResolveRecommendedSlot(song->performerChara[s], song->performerCostume[s]);
+            if (saved && (*saved)[s].cosId > 0 && !(*saved)[s].chara.empty())
+            {
+                const auto& ov = (*saved)[s];
+                frontend.selectedModules[s] = { ov.chara, ov.cosId, ov.moduleId, ov.name };
+                frontend.moduleCustomFlags[s] = true;
+            }
+            else
+            {
+                frontend.selectedModules[s] = frontend.recommendedModules[s];
+                frontend.moduleCustomFlags[s] = false;
+            }
+        }
+        if (frontend.modulePerformerSlot >= frontend.modulePerformerCount)
+            frontend.modulePerformerSlot = 0;
+    }
+
+    void SyncModuleCursorToSlot()
+    {
+        const int slot = std::clamp(frontend.modulePerformerSlot, 0, std::max(0, frontend.modulePerformerCount - 1));
+        if (!frontend.moduleCustomFlags[slot]) { frontend.moduleCursor = 0; return; }
+        const auto& eq = frontend.selectedModules[slot];
+        for (size_t i = 0; i < frontend.filteredModuleIndices.size(); ++i)
+        {
+            const auto& m = frontend.moduleCatalog[frontend.filteredModuleIndices[i]];
+            if (m.chara == eq.chara && m.cosId == eq.cosId) { frontend.moduleCursor = static_cast<i32>(i + 1); return; }
+        }
+        frontend.moduleCursor = 0;
+    }
+
+    void EquipHighlightedModule()
+    {
+        const int slot = std::clamp(frontend.modulePerformerSlot, 0, 2);
+        const auto* song = CurrentSong();
+        if (frontend.moduleCursor <= 0 || (frontend.moduleCursor - 1) >= static_cast<int>(frontend.filteredModuleIndices.size()))
+        {
+            frontend.selectedModules[slot] = frontend.recommendedModules[slot];
+            frontend.moduleCustomFlags[slot] = false;
+            if (song) songModuleStore.SetSlot(song->id, song->romRoot, slot, {});
+        }
+        else
+        {
+            const auto& m = frontend.moduleCatalog[frontend.filteredModuleIndices[frontend.moduleCursor - 1]];
+            frontend.selectedModules[slot] = { m.chara, m.cosId, m.id, m.name };
+            frontend.moduleCustomFlags[slot] = true;
+            if (song) songModuleStore.SetSlot(song->id, song->romRoot, slot, { m.chara, m.cosId, m.id, m.name });
+        }
     }
 
     void MenuAction(int action)
@@ -366,6 +603,7 @@ namespace
                 const int size = static_cast<int>(frontend.songs.size());
                 frontend.songCursor = (frontend.songCursor + (action == 0 ? size - 1 : 1)) % size;
                 frontend.selectionDirection = action == 0 ? -1 : 1;
+                SyncCurrentSongModules();
             }
             else if (action == 2 || action == 3)
             {
@@ -389,22 +627,17 @@ namespace
         }
         else if (menuScreen == 3)
         {
+            const int optionCount = 12;
             if (action <= 1) frontend.optionCursor =
-                (frontend.optionCursor + (action == 0 ? 6 : 1)) % 7;
+                (frontend.optionCursor + (action == 0 ? optionCount - 1 : 1)) % optionCount;
             else if (action == 5) SetMenuScreen(optionsReturnScreen);
             else if (action == 2 || action == 3 || action == 4)
             {
                 const int direction = action == 2 ? -1 : 1;
                 if (frontend.optionCursor == 0)
                 {
-                    frontend.language = frontend.language == Comfy::PortableDsc::UiLanguage::Russian ?
-                        Comfy::PortableDsc::UiLanguage::English : Comfy::PortableDsc::UiLanguage::Russian;
-                    Comfy::PortableDsc::SetAssetLanguage(frontend.language ==
-                        Comfy::PortableDsc::UiLanguage::Japanese ? Comfy::PortableDsc::AssetLanguage::Japanese :
-                        Comfy::PortableDsc::AssetLanguage::English);
-                    if (renderHelper && renderer)
-                        Comfy::PortableDsc::ReloadTargetRenderHelperAssets(*renderHelper, *renderer);
-                    RefreshSongs();
+                    frontend.textureQuality = (frontend.textureQuality + (direction < 0 ? 3 : 1)) % 4;
+                    pv3dSettingsDirty.store(true, std::memory_order_release);
                 }
                 else if (frontend.optionCursor == 1)
                 {
@@ -427,7 +660,55 @@ namespace
                     frontend.settings.seVolume = std::clamp(frontend.settings.seVolume + direction * 10, 0, 100);
                 else if (frontend.optionCursor == 6)
                     frontend.settings.timingCommonMs = std::clamp(frontend.settings.timingCommonMs + direction, -50, 50);
+                else if (frontend.optionCursor == 7)
+                    frontend.enable3d = !frontend.enable3d;
+                else if (frontend.optionCursor == 8)
+                {
+                    frontend.quality3d = (frontend.quality3d + (direction < 0 ? 2 : 1)) % 3;
+                    pv3dSettingsDirty.store(true, std::memory_order_release);
+                }
+                else if (frontend.optionCursor == 9)
+                {
+                    static constexpr int kHeights[] = { -1, 0, 540, 720, 900, 1080 };
+                    const int count = static_cast<int>(std::size(kHeights));
+                    const auto it = std::find(std::begin(kHeights), std::end(kHeights), frontend.renderHeight);
+                    const int idx = (it == std::end(kHeights)) ? 0 : static_cast<int>(it - std::begin(kHeights));
+                    frontend.renderHeight = kHeights[(idx + count + (direction < 0 ? -1 : 1)) % count];
+                    pv3dSettingsDirty.store(true, std::memory_order_release);
+                }
+                else if (frontend.optionCursor == 10)
+                {
+                    captureSafeAudio = !captureSafeAudio;
+                    SyncMobileOptionLabels();
+                }
+                else if (frontend.optionCursor == 11)
+                    frontend.videoScaling = (frontend.videoScaling + (direction < 0 ? 2 : 1)) % 3;
                 SaveSettings();
+            }
+        }
+        else if (menuScreen == 7)
+        {
+            const int total = 1 + static_cast<int>(frontend.filteredModuleIndices.size());
+            if (action <= 1 && total > 0)
+            {
+                frontend.moduleCursor = (frontend.moduleCursor + (action == 0 ? total - 1 : 1)) % total;
+                frontend.selectionElapsed = 0.0;
+            }
+            else if (action == 2 || action == 3)
+            {
+                frontend.moduleCharaFilter = (frontend.moduleCharaFilter + (action == 2 ? 7 : 1)) % 8;
+                frontend.moduleCursor = 0;
+                RebuildFilteredModules();
+                frontend.selectionElapsed = 0.0;
+            }
+            else if (action == 4)
+            {
+                EquipHighlightedModule();
+                SetMenuScreen(2);
+            }
+            else if (action == 5)
+            {
+                SetMenuScreen(2);
             }
         }
         else if (menuScreen == 6)
@@ -529,9 +810,46 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
         for (auto& chart : song.charts)
             chart.enabled = chart.enabled && std::filesystem::is_regular_file(chart.path);
     }
+    // Preload module catalog OUTSIDE gameMutex so startup disk I/O never stalls the UI thread.
+    std::vector<std::string> preRoots;
+    {
+        auto addPre = [&](const std::string& p) {
+            if (p.empty()) return;
+            std::error_code ec;
+            const auto fp = std::filesystem::u8path(p);
+            if (!std::filesystem::is_directory(fp, ec)) return;
+            if (std::find(preRoots.begin(), preRoots.end(), p) == preRoots.end()) preRoots.push_back(p);
+            const auto nr = fp / "rom";
+            if (std::filesystem::is_directory(nr, ec)) {
+                const std::string s = nr.u8string();
+                if (std::find(preRoots.begin(), preRoots.end(), s) == preRoots.end()) preRoots.push_back(s);
+            }
+        };
+        if (!songs.empty()) addPre(songs.front().romRoot);
+        const auto base = std::filesystem::u8path(path);
+        const auto modsDir = base / "mods";
+        std::error_code ec;
+        if (std::filesystem::is_directory(modsDir, ec))
+            for (const auto& ent : std::filesystem::directory_iterator(modsDir, ec))
+                if (ent.is_directory(ec)) addPre(ent.path().u8string());
+        for (const auto& ent : std::filesystem::directory_iterator(base, ec))
+            if (ent.is_directory(ec)) addPre(ent.path().u8string());
+        addPre(modsDir.u8string());
+        addPre(path);
+        const std::string extAssets = Comfy::Android::GetExternalAssetsDir();
+        if (!extAssets.empty()) {
+            addPre(extAssets);
+            addPre((std::filesystem::u8path(extAssets) / "dev_rom").u8string());
+            addPre((std::filesystem::u8path(extAssets) / "rom").u8string());
+        }
+    }
+    const auto preloadedModules = Comfy::Diva3D::Diva3DPvPlayer::LoadModuleCatalog(preRoots);
+
     std::lock_guard<std::mutex> lock(gameMutex);
+    packRootPath = path;
     recordStore.SetPath(path + "/records.tsv");
     favoriteStore.SetPath(path + "/favorites.txt");
+    songModuleStore.SetPath(path + "/song_modules.tsv");
     settingsStore.SetPath(path + "/settings.cfg");
     packSongs = std::move(songs);
     alternateIndex = 0;
@@ -540,6 +858,13 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
     sharedMediaPack = sharedMedia == JNI_TRUE;
     frontend = {};
     frontend.settings.classicControls = false;
+    frontend.rendererOptions = true;
+    frontend.moduleRomRoots = std::move(preRoots);
+    frontend.moduleCatalog.reserve(preloadedModules.size());
+    for (const auto& m : preloadedModules)
+        frontend.moduleCatalog.push_back({ m.id, m.cosId, m.chara, m.name });
+    RebuildFilteredModules();
+    RefreshModLabels();
     LoadSavedSettings();
     frontend.selectedDifficulty = 3;
     if (std::none_of(packSongs.begin(), packSongs.end(), [](const auto& song) { return song.charts[3].enabled; }))
@@ -559,8 +884,7 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
 extern "C" JNIEXPORT jint JNICALL
 Java_org_comfy_port_MainActivity_menuScreen(JNIEnv*, jobject)
 {
-    std::lock_guard<std::mutex> lock(gameMutex);
-    return menuScreen;
+    return atomicMenuScreen.load(std::memory_order_acquire);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -568,6 +892,20 @@ Java_org_comfy_port_MainActivity_menuMainCursor(JNIEnv*, jobject)
 {
     std::lock_guard<std::mutex> lock(gameMutex);
     return frontend.mainMenuCursor;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_org_comfy_port_MainActivity_menuVideoScaling(JNIEnv*, jobject)
+{
+    std::lock_guard<std::mutex> lock(gameMutex);
+    return frontend.videoScaling;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_comfy_port_MainActivity_menuCaptureSafeAudio(JNIEnv*, jobject)
+{
+    std::lock_guard<std::mutex> lock(gameMutex);
+    return captureSafeAudio ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jintArray JNICALL
@@ -613,6 +951,7 @@ Java_org_comfy_port_MainActivity_menuScroll(JNIEnv*, jobject, jint steps)
     const int offset = steps % count;
     frontend.songCursor = (frontend.songCursor + offset + count) % count;
     RefreshAlternate();
+    SyncCurrentSongModules();
     frontend.selectionDirection = steps < 0 ? -1 : 1;
     frontend.selectionElapsed = 0.0;
 }
@@ -646,6 +985,8 @@ Java_org_comfy_port_MainActivity_menuTouch(JNIEnv*, jobject, jfloat x, jfloat y)
                 frontend.selectionElapsed = 0.0;
                 return 2;
             }
+            if (hit.index == 4)
+                return 8;
             if (hit.index == 0 || hit.index == 1 || hit.index == 5)
             {
                 MenuAction(4);
@@ -662,9 +1003,10 @@ Java_org_comfy_port_MainActivity_menuTouch(JNIEnv*, jobject, jfloat x, jfloat y)
             frontend.songCursor = hit.index;
             frontend.selectionElapsed = 0.0;
             RefreshAlternate();
+            SyncCurrentSongModules();
             return 2;
         }
-        return 1;
+        return 0;
     case FrontendHitKind::ModifiersToggle:
         frontend.modifiersOpen = !frontend.modifiersOpen;
         return 4;
@@ -675,6 +1017,56 @@ Java_org_comfy_port_MainActivity_menuTouch(JNIEnv*, jobject, jfloat x, jfloat y)
     case FrontendHitKind::ModifierNoFail:
         frontend.modifiers.noFail = !frontend.modifiers.noFail;
         SaveSettings();
+        return 4;
+    case FrontendHitKind::ModuleCard:
+    {
+        SyncCurrentSongModules();
+        const std::string& ch = frontend.selectedModules[std::clamp(frontend.modulePerformerSlot, 0, 2)].chara;
+        frontend.moduleCharaFilter = (ch == "MIK") ? 1 : (ch == "RIN") ? 2 : (ch == "LEN") ? 3
+            : (ch == "LUK") ? 4 : (ch == "KAI") ? 5 : (ch == "MEI") ? 6 : 0;
+        RebuildFilteredModules();
+        SyncModuleCursorToSlot();
+        SetMenuScreen(7);
+        return 4;
+    }
+    case FrontendHitKind::ModuleCharaTab:
+        frontend.moduleCharaFilter = std::clamp(hit.index, 0, 7);
+        RebuildFilteredModules();
+        SyncModuleCursorToSlot();
+        frontend.selectionElapsed = 0.0;
+        return 3;
+    case FrontendHitKind::ModuleSlotTab:
+    {
+        frontend.modulePerformerSlot = std::clamp(hit.index, 0, std::max(0, frontend.modulePerformerCount - 1));
+        const std::string& ch = frontend.selectedModules[frontend.modulePerformerSlot].chara;
+        frontend.moduleCharaFilter = (ch == "MIK") ? 1 : (ch == "RIN") ? 2 : (ch == "LEN") ? 3
+            : (ch == "LUK") ? 4 : (ch == "KAI") ? 5 : (ch == "MEI") ? 6 : 0;
+        RebuildFilteredModules();
+        SyncModuleCursorToSlot();
+        frontend.selectionElapsed = 0.0;
+        return 3;
+    }
+    case FrontendHitKind::ModuleRow:
+    {
+        const int total = 1 + static_cast<int>(frontend.filteredModuleIndices.size());
+        frontend.moduleCursor = std::clamp(hit.index, 0, std::max(0, total - 1));
+        EquipHighlightedModule();
+        frontend.selectionElapsed = 0.0;
+        return 2;
+    }
+    case FrontendHitKind::ModuleScroll:
+    {
+        const int total = 1 + static_cast<int>(frontend.filteredModuleIndices.size());
+        if (total > 0)
+        {
+            frontend.moduleCursor = std::clamp(frontend.moduleCursor + hit.direction, 0, total - 1);
+            frontend.selectionElapsed = 0.0;
+        }
+        return 2;
+    }
+    case FrontendHitKind::ModuleConfirm:
+        EquipHighlightedModule();
+        SetMenuScreen(2);
         return 4;
     case FrontendHitKind::AlternateSong:
         RefreshAlternate();
@@ -691,6 +1083,10 @@ Java_org_comfy_port_MainActivity_menuTouch(JNIEnv*, jobject, jfloat x, jfloat y)
         RefreshSongs();
         frontend.animElapsed = 0.0;
         return 3;
+    case FrontendHitKind::OptionPage:
+        frontend.optionCursor = (frontend.optionCursor >= 7) ? 0 : 7;
+        frontend.selectionElapsed = 0.0;
+        return 4;
     case FrontendHitKind::Option:
         if (frontend.optionCursor != hit.index)
         {
@@ -727,8 +1123,9 @@ Java_org_comfy_port_MainActivity_menuTouch(JNIEnv*, jobject, jfloat x, jfloat y)
         }
         return 2;
     case FrontendHitKind::Category:
-        if (hit.index >= 0 && hit.index <= 11 && frontend.alphabetGroup != hit.index)
+        if (hit.index >= 0 && hit.index <= 11 && (frontend.alphabetGroup != hit.index || frontend.sortMode != 0))
         {
+            frontend.sortMode = 0;
             frontend.alphabetGroup = hit.index;
             RefreshSongs();
             frontend.animElapsed = 0.0;
@@ -778,6 +1175,7 @@ Java_org_comfy_port_MainActivity_menuSetPlaying(JNIEnv*, jobject, jboolean playi
     if (playing == JNI_TRUE)
     {
         menuScreen = 4;
+        atomicMenuScreen.store(4, std::memory_order_release);
         resultRecorded = false;
         if (game)
         {
@@ -789,6 +1187,10 @@ Java_org_comfy_port_MainActivity_menuSetPlaying(JNIEnv*, jobject, jboolean playi
     }
     else
     {
+        ++pv3dGeneration;
+        pendingPv3d = -1;
+        pv3dAttempted = false;
+        pv3dPrepared.store(true);
         game.reset();
         SetMenuScreen(2);
     }
@@ -855,10 +1257,12 @@ Java_org_comfy_port_MainActivity_loadGame(JNIEnv* env, jobject, jbyteArray input
         std::move(pairs), selected ? selected->displayTitle : nameInfo.title,
         selected ? selected->difficulty : static_cast<i32>(nameInfo.difficulty), duration);
     currentChartSongOffset = imported.songOffset.TotalSeconds();
+    ++pv3dGeneration;
     pv3dAttempted = false;
     pv3dPrepared.store(false);
     pendingPv3d = selected ? selected->pvId : -1;
     pv3dRoot = selected ? selected->artworkRoot : std::string();
+    pv3dHasVideo = selected ? selected->hasMp4 : false;
     pv3dChart = scriptName;
     pauseTapArmed = false;
     const double installedAudioDur = Comfy::Android::LastInstalledSongDurationSeconds();
@@ -875,6 +1279,9 @@ Java_org_comfy_port_MainActivity_loadGame(JNIEnv* env, jobject, jbyteArray input
             });
         if (it != packSongs.end())
         {
+            if (frontend.selectedDifficulty >= 0 && frontend.selectedDifficulty < 5 &&
+                !it->charts[frontend.selectedDifficulty].path.empty())
+                pv3dChart = it->charts[frontend.selectedDifficulty].path;
             const auto& lyrics = frontend.language != Comfy::PortableDsc::UiLanguage::Japanese &&
                 !it->lyricsEnglish.empty() ? it->lyricsEnglish : it->lyrics;
             std::vector<std::pair<double, std::string>> cues;
@@ -907,7 +1314,7 @@ Java_org_comfy_port_MainActivity_gameUpdate(JNIEnv*, jobject, jdouble time, jdou
 		{
 			resultRecorded = true;
 			recordStore.RecordResult(frame.resultMenu.pvId, frame.resultMenu.difficulty,
-				frame.resultMenu.score, frame.resultMenu.cleared);
+				frame.resultMenu.score, frame.resultMenu.cleared, frame.resultMenu.artworkRoot);
 			RefreshSongs();
 		}
 		else if (!frame.resultMenu.active)
@@ -1318,33 +1725,99 @@ Java_org_comfy_port_MainActivity_gameTakeExit(JNIEnv*, jobject)
 extern "C" JNIEXPORT void JNICALL
 Java_org_comfy_port_MainActivity_renderSurfaceCreated(JNIEnv*, jobject)
 {
-    std::lock_guard<std::mutex> lock(gameMutex);
-    FreeClassicIcons();
+    Comfy::Studio::Editor::GameTheme initTheme;
+    i32 initW = 1920, initH = 1080;
+    std::string cacheBase;
+    std::shared_ptr<Comfy::Android::Gles3Render2DBackend> oldBackend;
+    std::unique_ptr<Comfy::Render::Renderer2D> oldRenderer;
+    std::unique_ptr<Comfy::Studio::Editor::TargetRenderHelper> oldHelper;
+    std::unique_ptr<Comfy::Studio::Editor::TargetRenderHelperEx> oldHelperEx;
+    std::shared_ptr<Comfy::Render::RenderTarget2D> oldTarget;
+    {
+        std::lock_guard<std::mutex> lock(gameMutex);
+        initTheme = frontend.theme;
+        initW = surfaceWidth;
+        initH = surfaceHeight;
+        cacheBase = !packRootPath.empty() ? packRootPath : Comfy::Android::GetExternalAssetsDir();
+        oldHelper = std::move(renderHelper);
+        oldHelperEx = std::move(renderHelperEx);
+        oldTarget = std::move(renderTarget);
+        oldRenderer = std::move(renderer);
+        oldBackend = std::move(renderBackend);
+    }
+
+    // Perform all GL teardown, shader compilation, and 2D atlas loading/ETC2 caching
+    // COMPLETELY OUTSIDE gameMutex so Android's main UI thread never blocks (prevents ANR)!
+    for (auto& icon : classicIcons)
+    {
+        if (icon && oldBackend) oldBackend->FreeTexture(icon.get());
+        icon.reset();
+    }
     pv3d.DestroyGL();
-    if (renderBackend)
-        renderBackend->DestroyGL();
+    oldHelperEx.reset();
+    oldHelper.reset();
+    oldTarget.reset();
+    oldRenderer.reset();
+    if (oldBackend)
+    {
+        oldBackend->DestroyGL();
+        oldBackend.reset();
+    }
 
-    renderBackend = std::make_shared<Comfy::Android::Gles3Render2DBackend>();
-    renderer = std::make_unique<Comfy::Render::Renderer2D>();
-    Comfy::PortableDsc::SetRenderer2DBackend(*renderer, renderBackend);
+    auto newBackend = std::make_shared<Comfy::Android::Gles3Render2DBackend>();
+    if (!cacheBase.empty())
+        newBackend->SetTextureCacheDirectory(cacheBase + "/.tex_cache");
+    auto newRenderer = std::make_unique<Comfy::Render::Renderer2D>();
+    Comfy::PortableDsc::SetRenderer2DBackend(*newRenderer, newBackend);
 
-    renderHelper = std::make_unique<Comfy::Studio::Editor::TargetRenderHelper>();
-    renderHelper->SetGameTheme(frontend.theme);
-    renderHelperEx = std::make_unique<Comfy::Studio::Editor::TargetRenderHelperEx>();
-    renderTarget = Comfy::Render::Renderer2D::CreateRenderTarget();
-    renderTarget->Param.Clear = true;
-    renderTarget->Param.ClearColor = vec4(0.0f, 0.0f, 0.0f, 0.0f);
+    auto newHelper = std::make_unique<Comfy::Studio::Editor::TargetRenderHelper>();
+    newHelper->SetGameTheme(initTheme);
+    auto newHelperEx = std::make_unique<Comfy::Studio::Editor::TargetRenderHelperEx>();
+    auto newTarget = Comfy::Render::Renderer2D::CreateRenderTarget();
+    newTarget->Param.Clear = true;
+    newTarget->Param.ClearColor = vec4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    renderBackend->InitGL();
-    renderBackend->SetViewport(surfaceWidth, surfaceHeight);
-    LoadClassicIcons();
+    newBackend->InitGL();
+    Comfy::Android::InspectCurrentContext();
+    newBackend->SetViewport(initW, initH);
 
-    if (!Comfy::Studio::Editor::WaitTargetRenderHelperLoaded(*renderHelper, *renderer))
+    // Load classic icons using newRenderer
+    constexpr std::array<const char*, 5> names {
+        "triangle", "square", "cross", "circle", "combo"
+    };
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        std::vector<std::uint8_t> bytes;
+        const std::string path = std::string("classic/") + names[i] + ".rgba";
+        if (!Comfy::Android::ReadAsset(path, bytes) || bytes.size() != 244 * 244 * 4)
+            continue;
+        auto tex = std::make_unique<Comfy::Graphics::Tex>();
+        tex->Name = path;
+        tex->MipMapsArray.resize(1);
+        auto& mip = tex->MipMapsArray.front().emplace_back();
+        mip.Size = ivec2(244, 244);
+        mip.Format = Comfy::Graphics::TextureFormat::RGBA8;
+        mip.DataSize = static_cast<u32>(bytes.size());
+        mip.Data = std::make_unique<u8[]>(bytes.size());
+        std::memcpy(mip.Data.get(), bytes.data(), bytes.size());
+        newRenderer->UploadToGPUFreeCPUMemory(*tex);
+        classicIcons[i] = std::move(tex);
+    }
+
+    const bool helperOk = Comfy::Studio::Editor::WaitTargetRenderHelperLoaded(*newHelper, *newRenderer);
+    if (!helperOk)
         __android_log_print(ANDROID_LOG_ERROR, "ComfyGame", "Failed to load TargetRenderHelper dev_rom resources");
     else
-    {
-        ApplyCustomizationSettings();
         __android_log_print(ANDROID_LOG_INFO, "ComfyGame", "TargetRenderHelper loaded with GLES3 backend");
+
+    {
+        std::lock_guard<std::mutex> lock(gameMutex);
+        renderBackend = std::move(newBackend);
+        renderer = std::move(newRenderer);
+        renderHelper = std::move(newHelper);
+        renderHelperEx = std::move(newHelperEx);
+        renderTarget = std::move(newTarget);
+        if (helperOk) ApplyCustomizationSettings();
     }
 }
 
@@ -1382,6 +1855,135 @@ Java_org_comfy_port_MainActivity_renderSurfaceDestroyed(JNIEnv*, jobject)
 extern "C" JNIEXPORT void JNICALL
 Java_org_comfy_port_MainActivity_renderDrawFrame(JNIEnv*, jobject, jboolean drawBackground)
 {
+    // Phase 1: Snapshot 3D state under gameMutex (~10 us) so we NEVER hold gameMutex
+    // during slow 3D InitGL / LoadPV / RenderAtSongTime (prevents Android ANR!).
+    int curScreen = 0;
+    i32 sw = 1920, sh = 1080;
+    bool hasGame = false;
+    bool resultActive = false;
+    bool enable3dNow = true;
+    i32 q3dNow = 1;
+    i32 rhNow = -1;
+    i32 texQNow = 1;
+    double songTimeNow = 0.0;
+    bool needLoad3d = false;
+    bool wantUnload3d = false;
+    int loadPvId = -1;
+    bool loadHasVideo = false;
+    uint64_t loadGen = 0;
+    std::string loadRoot, loadChart, loadCacheBase;
+    std::vector<std::string> loadRomRoots;
+    std::vector<Comfy::Diva3D::ModuleOverride> loadOverrides;
+    std::shared_ptr<Comfy::Android::Gles3Render2DBackend> localBackend;
+    Comfy::Render::Renderer2D* localRenderer = nullptr;
+
+    {
+        std::lock_guard<std::mutex> lock(gameMutex);
+        if (!renderBackend || !renderer || !renderHelper || !renderHelperEx || !renderTarget)
+            return;
+        localBackend = renderBackend;
+        localRenderer = renderer.get();
+        curScreen = menuScreen;
+        sw = surfaceWidth;
+        sh = surfaceHeight;
+        hasGame = (game != nullptr);
+        resultActive = hasGame && game->Frame().resultMenu.active;
+        enable3dNow = frontend.enable3d;
+        q3dNow = frontend.quality3d;
+        rhNow = frontend.renderHeight;
+        texQNow = frontend.textureQuality;
+        if (hasGame)
+            songTimeNow = game->PlaybackTime() + currentChartSongOffset;
+        wantUnload3d = (!hasGame || resultActive || (curScreen != 4 && curScreen != 5));
+        if ((curScreen == 4 || curScreen == 5) && hasGame && !resultActive && !pv3dAttempted)
+        {
+            pv3dAttempted = true;
+            needLoad3d = true;
+            loadPvId = pendingPv3d;
+            loadHasVideo = pv3dHasVideo;
+            loadGen = pv3dGeneration;
+            loadRoot = pv3dRoot;
+            loadChart = pv3dChart;
+            loadCacheBase = !packRootPath.empty() ? packRootPath :
+                (!pv3dRoot.empty() ? pv3dRoot : Comfy::Android::GetExternalAssetsDir());
+            loadRomRoots = CollectRomRoots(pv3dRoot);
+            loadOverrides.reserve(6);
+            for (int s = 0; s < 6; ++s)
+            {
+                if (frontend.moduleCustomFlags[s])
+                    loadOverrides.push_back({ frontend.selectedModules[s].chara, frontend.selectedModules[s].cosId, frontend.selectedModules[s].moduleId, frontend.selectedModules[s].name });
+                else
+                    loadOverrides.push_back({});
+            }
+        }
+    }
+
+    // Phase 2: All 3D PV loading & rendering runs lock-free on the GL thread!
+    if (wantUnload3d && pv3d.IsLoaded())
+        pv3d.UnloadPV();
+
+    if (pv3dSettingsDirty.exchange(false, std::memory_order_acq_rel))
+    {
+        pv3d.SetQuality(q3dNow, rhNow);
+        pv3d.SetTextureQuality(texQNow);
+    }
+
+    if (needLoad3d)
+    {
+        pv3d.UnloadPV();
+        if (!loadCacheBase.empty())
+        {
+            pv3d.SetShaderCacheDirectory(loadCacheBase + "/.shader_cache");
+            pv3d.SetTextureCacheDirectory(loadCacheBase + "/.tex_cache");
+        }
+        pv3d.SetQuality(q3dNow, rhNow);
+        pv3d.SetTextureQuality(texQNow);
+        pv3d.SetRomRoots(loadRomRoots);
+        const bool ownRootOnly = loadHasVideo;
+        const bool has3d = enable3dNow && loadPvId >= 0 &&
+            (pv3d.Has3DPv(loadPvId, loadRoot, ownRootOnly) ||
+             (ownRootOnly && pv3d.Has3DPv(loadPvId, loadRoot, false)));
+        __android_log_print(ANDROID_LOG_INFO, "ComfyGame",
+            "3D probe pv=%d enable=%d has3d=%d ownOnly=%d roots=%zu root='%s'",
+            loadPvId, enable3dNow ? 1 : 0, has3d ? 1 : 0, ownRootOnly ? 1 : 0,
+            loadRomRoots.size(), loadRoot.c_str());
+        if (has3d)
+        {
+            if (pv3d.IsInitialized() || pv3d.InitGL(sw, sh, localBackend, localRenderer))
+            {
+                pv3d.SetQuality(q3dNow, rhNow);
+                pv3d.SetTextureQuality(texQNow);
+                pv3d.SetRomRoots(loadRomRoots);
+                pv3d.SetModuleOverrides(loadOverrides);
+                if (!pv3d.LoadPV(loadPvId, loadRoot, loadChart))
+                    __android_log_print(ANDROID_LOG_WARN, "ComfyGame", "3D LoadPV(%d) failed: %s", loadPvId, pv3d.LastError().c_str());
+                else
+                    __android_log_print(ANDROID_LOG_INFO, "ComfyGame", "3D LoadPV(%d) succeeded (%dx%d)", loadPvId, sw, sh);
+            }
+            else
+            {
+                __android_log_print(ANDROID_LOG_WARN, "ComfyGame", "3D InitGL failed: %s", pv3d.LastError().c_str());
+            }
+        }
+        bool stillCurrent = false;
+        {
+            std::lock_guard<std::mutex> lock(gameMutex);
+            stillCurrent = (pv3dGeneration == loadGen);
+        }
+        if (!stillCurrent && pv3d.IsLoaded())
+            pv3d.UnloadPV();
+        pv3dPrepared.store(true);
+    }
+
+    bool rendered3d = false;
+    if (curScreen == 4 && hasGame && !resultActive && enable3dNow && pv3d.IsLoaded())
+    {
+        pv3d.RenderAtSongTime(songTimeNow, sw, sh);
+        localBackend->SetViewport(sw, sh);
+        rendered3d = true;
+    }
+
+    // Phase 3: Lock briefly for fast 2D UI / gameplay notes & HUD rendering.
     std::lock_guard<std::mutex> lock(gameMutex);
     if (!renderBackend || !renderer || !renderHelper || !renderHelperEx || !renderTarget)
         return;
@@ -1395,27 +1997,6 @@ Java_org_comfy_port_MainActivity_renderDrawFrame(JNIEnv*, jobject, jboolean draw
 
     renderCamera.ProjectionSize = vec2(static_cast<f32>(surfaceWidth), static_cast<f32>(surfaceHeight));
     renderCamera.CenterAndZoomToFit(vec2(1920.0f, 1080.0f));
-    bool rendered3d = false;
-    if ((menuScreen == 4 || menuScreen == 5) && game && !game->Frame().resultMenu.active) {
-        if (!pv3dAttempted) {
-            pv3dAttempted = true;
-            pv3d.UnloadPV();
-            pv3d.SetShaderCacheDirectory(pv3dRoot+"/.shader_cache");
-            pv3d.SetRomRoots({pv3dRoot});
-            if (pendingPv3d >= 0 && pv3d.Has3DPv(pendingPv3d,pv3dRoot,true)) {
-                if (pv3d.IsInitialized() || pv3d.InitGL(surfaceWidth,surfaceHeight,renderBackend,renderer.get())) {
-                    pv3d.SetRomRoots({pv3dRoot});
-                    pv3d.LoadPV(pendingPv3d,pv3dRoot,pv3dChart);
-                }
-            }
-            pv3dPrepared.store(true);
-        }
-        if (menuScreen == 4 && pv3d.IsLoaded()) {
-            pv3d.RenderAtSongTime(game->PlaybackTime()+currentChartSongOffset,surfaceWidth,surfaceHeight);
-            renderBackend->SetViewport(surfaceWidth,surfaceHeight);
-            rendered3d = true;
-        }
-    }
     renderTarget->Param.Clear = !rendered3d;
     renderTarget->Param.ClearColor = vec4(0.0f, 0.0f, 0.0f, 0.0f);
 

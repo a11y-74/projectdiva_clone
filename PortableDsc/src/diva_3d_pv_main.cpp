@@ -308,7 +308,7 @@ namespace
 		double dscCameraStartSec = 0.0;
 		long long lastPhysicsTick[2] = { -1, -1 };
 		std::vector<PvFieldEvent> dscFieldEvents;
-		std::vector<PvDispEvent> dscMikuDispEvents;
+		std::vector<PvDispEvent> dscMikuDispEvents, dscPartsDispEvents;
 		std::vector<PvMoveEvent> dscMikuMoveEvents;
 		std::vector<PvRotEvent> dscMikuRotEvents;
 		std::vector<PvMouthEvent> dscMouthEvents;
@@ -848,6 +848,7 @@ namespace
 			lastPhysicsTick[0] = lastPhysicsTick[1] = -1;
 			dscFieldEvents.clear();
 			dscMikuDispEvents.clear();
+			dscPartsDispEvents.clear();
 			dscMikuMoveEvents.clear();
 			dscMikuRotEvents.clear();
 			dscMouthEvents.clear();
@@ -969,7 +970,7 @@ namespace
 						if (el.find(".a3da") == std::string::npos) continue;
 						auto raw = e.ReadArray();
 						A3DCFile af;
-						if (af.Parse(raw.get(), e.OriginalSize) && (!af.objects.empty() || !af.lights.empty()))
+						if (af.Parse(raw.get(), e.OriginalSize) && (!af.objects.empty() || !af.lights.empty() || af.exposure.HasData() || af.autoExposure.HasData()))
 						{
 							if (af.fileName.empty()) af.fileName = e.Name;
 							std::string stem = ToLower(e.Name);
@@ -1240,6 +1241,11 @@ namespace
 							std::clamp(static_cast<i32>(cmd.Param[4]) * 0.001f, 0.0f, 1.0f),
 							std::clamp(static_cast<i32>(cmd.Param[5]) * 0.001f, 0.0f, 1.0f));
 						dscSceneFadeEvents.push_back({ curT, dur, a0, a1, col });
+					}
+					else if (cmd.Type == PVCommandType::PartsDisp && cmd.Param[1] == 31)
+					{
+						// Whole-model visibility is independent of MIKU_DISP.
+						dscPartsDispEvents.push_back({curT, int(cmd.Param[0]), cmd.Param[2] != 0});
 					}
 					else if (cmd.Type == PVCommandType::MikuDisp)
 					{
@@ -1676,6 +1682,7 @@ namespace
 						const auto& ltAnim = stageAnims[itLt->second];
 						f32 lf = fieldElapsedFrames;
 						if (ltAnim.durationFrames > 1.0f) lf = std::min(lf, ltAnim.durationFrames);
+						frameLight.ApplyLightControls(ltAnim, lf);
 						const auto& fog = ltAnim.depthFog;
 						if (fog.density.HasData())
 						{
@@ -1853,6 +1860,13 @@ namespace
 				if (dv.dscSec > dscSec + 1e-4) break;
 				if (dv.charaId >= 0 && dv.charaId < 2) mikuVis[dv.charaId] = dv.visible;
 			}
+			bool hiddenParts[2] = {};
+			for (const auto& dv : dscPartsDispEvents)
+			{
+				if (dv.dscSec > dscSec + 1e-4) break;
+				if (dv.charaId >= 0 && dv.charaId < 2) hiddenParts[dv.charaId] = !dv.visible;
+			}
+			for (int i = 0; i < 2; ++i) mikuVis[i] &= !hiddenParts[i];
 			// Sample DSC MOUTH_ANIM for each performer
 			f32 mouthOpen[2] = { 0.0f, 0.0f };
 			f32 mouthWide[2] = { 0.0f, 0.0f };
@@ -2273,7 +2287,7 @@ int main()
 		return 1;
 	}
 	if (auto swapInt = reinterpret_cast<PFNWGLSWAPINTERVALEXTPROC>(wglGetProcAddress("wglSwapIntervalEXT")))
-		swapInt(1);
+		swapInt(0);
 
 	if (!app.renderer.InitGL(app.width, app.height))
 		return 1;

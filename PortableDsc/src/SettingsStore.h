@@ -19,6 +19,12 @@ namespace Comfy::PortableDsc
         PauseSettings pause {};
         bool autoplay = false;
         bool noFail = false;
+        bool enable3d = true;
+        i32 quality3d = 1;
+        i32 textureQuality = 1; // 0=Low(512), 1=Medium(1024), 2=High(2048), 3=Max(4096)
+        i32 renderHeight = -1; // -1 = quality preset, 0 = native, >0 = fixed height
+        i32 videoScaling = 1;  // 0 = Fit (16:9), 1 = Fill proportionally, 2 = Stretch
+        bool captureSafeAudio = true;
     };
 
     class SettingsStore
@@ -90,6 +96,18 @@ namespace Comfy::PortableDsc
                     out.pause.bindL2 = static_cast<TriggerBind>(std::clamp(iv, 0, static_cast<int>(TriggerBind::Count) - 1));
                 else if (key == "bindR2")
                     out.pause.bindR2 = static_cast<TriggerBind>(std::clamp(iv, 0, static_cast<int>(TriggerBind::Count) - 1));
+                else if (key == "enable3d")
+                    out.enable3d = (iv != 0);
+                else if (key == "quality3d")
+                    out.quality3d = std::clamp(iv, 0, 2);
+                else if (key == "textureQuality")
+                    out.textureQuality = std::clamp(iv, 0, 3);
+                else if (key == "renderHeight")
+                    out.renderHeight = std::clamp(iv, -1, 2160);
+                else if (key == "videoScaling")
+                    out.videoScaling = std::clamp(iv, 0, 2);
+                else if (key == "captureSafeAudio")
+                    out.captureSafeAudio = (iv != 0);
                 else
                     continue;
                 any = true;
@@ -129,7 +147,13 @@ namespace Comfy::PortableDsc
                     << "bindL1=" << static_cast<int>(s.pause.bindL1) << "\n"
                     << "bindR1=" << static_cast<int>(s.pause.bindR1) << "\n"
                     << "bindL2=" << static_cast<int>(s.pause.bindL2) << "\n"
-                    << "bindR2=" << static_cast<int>(s.pause.bindR2) << "\n";
+                    << "bindR2=" << static_cast<int>(s.pause.bindR2) << "\n"
+                    << "enable3d=" << (s.enable3d ? 1 : 0) << "\n"
+                    << "quality3d=" << std::clamp(s.quality3d, 0, 2) << "\n"
+                    << "textureQuality=" << std::clamp(s.textureQuality, 0, 3) << "\n"
+                    << "renderHeight=" << s.renderHeight << "\n"
+                    << "videoScaling=" << std::clamp(s.videoScaling, 0, 2) << "\n"
+                    << "captureSafeAudio=" << (s.captureSafeAudio ? 1 : 0) << "\n";
                 out.flush();
                 if (!out.good()) return;
             }

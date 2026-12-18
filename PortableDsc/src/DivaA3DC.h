@@ -26,6 +26,7 @@ namespace Comfy::Diva3D
 		f32 staticValue = 0.0f;
 		std::vector<A3DKey> keys;
 		u8 pre = 0, post = 0;
+		mutable size_t lastKeyIdx = 0;
 
 		bool HasData() const { return type != 0; }
 
@@ -53,14 +54,30 @@ namespace Comfy::Diva3D
 
         f32 SampleInside(f32 frame) const
         {
-            if (frame <= keys.front().frame) return keys.front().value;
-			if (frame >= keys.back().frame) return keys.back().value;
+            const size_t n = keys.size();
+            if (frame <= keys.front().frame) { lastKeyIdx = 0; return keys.front().value; }
+			if (frame >= keys.back().frame) { lastKeyIdx = n - 2; return keys.back().value; }
 
-			auto it = std::upper_bound(keys.begin(), keys.end(), frame,
-				[](f32 f, const A3DKey& k) { return f < k.frame; });
-			if (it == keys.begin()) return keys.front().value;
-			const A3DKey& k1 = *it;
-			const A3DKey& k0 = *(it - 1);
+			size_t idx0 = lastKeyIdx;
+			if (idx0 + 1 < n && keys[idx0].frame <= frame && frame < keys[idx0 + 1].frame)
+			{
+				// O(1) cache hit on monotonic playback
+			}
+			else if (idx0 + 2 < n && keys[idx0 + 1].frame <= frame && frame < keys[idx0 + 2].frame)
+			{
+				++idx0;
+				lastKeyIdx = idx0;
+			}
+			else
+			{
+				auto it = std::upper_bound(keys.begin(), keys.end(), frame,
+					[](f32 f, const A3DKey& k) { return f < k.frame; });
+				if (it == keys.begin()) { lastKeyIdx = 0; return keys.front().value; }
+				idx0 = static_cast<size_t>((it - keys.begin()) - 1);
+				lastKeyIdx = idx0;
+			}
+			const A3DKey& k0 = keys[idx0];
+			const A3DKey& k1 = keys[idx0 + 1];
 			const f32 df = k1.frame - k0.frame;
 			if (df <= 1e-6f) return k1.value;
 			const f32 t = std::clamp((frame - k0.frame) / df, 0.0f, 1.0f);
@@ -178,7 +195,7 @@ namespace Comfy::Diva3D
 		std::string type;     // Parallel, Point, etc.
 		A3DCurve ambient[3];
 		A3DCurve diffuse[3];
-		A3DCurve specular[3];
+		A3DCurve specular[3], charColorWeight;
 		A3DCurve pos[3];
 		bool hasAmbient = false;
 		bool hasDiffuse = false;
@@ -192,6 +209,7 @@ namespace Comfy::Diva3D
 		std::string uidName, morph;
 		A3DCurve morphOffset;
 		std::string parentName;
+		i32 parentIndex = -1;
 		A3DModelTransform transform;
 		std::vector<A3DTexTransform> texTransforms;
 		std::vector<A3DTexPat> texPats;
@@ -215,6 +233,7 @@ namespace Comfy::Diva3D
 		};
 		std::vector<ItemHierarchy> hierarchies;
 		std::vector<A3DLightAnim> lights;
+		A3DCurve exposure, autoExposure;
 		struct DepthFog
 		{
 			A3DCurve density, start, end, color[3];
@@ -368,14 +387,8 @@ namespace Comfy::Diva3D
 			if (index >= objects.size() || depth > 12) return mat4(1.0f);
 			const auto& obj = objects[index];
 			const mat4 local = obj.transform.valid ? obj.transform.SampleMatrix(frame) : mat4(1.0f);
-			if (!obj.parentName.empty())
-			{
-				for (size_t i = 0; i < objects.size(); ++i)
-				{
-					if (i != index && (objects[i].name == obj.parentName || objects[i].uidName == obj.parentName))
-						return SampleObjectWorldMatrix(i, frame, depth + 1) * local;
-				}
-			}
+			if (obj.parentIndex >= 0 && static_cast<size_t>(obj.parentIndex) < objects.size() && static_cast<size_t>(obj.parentIndex) != index)
+				return SampleObjectWorldMatrix(static_cast<size_t>(obj.parentIndex), frame, depth + 1) * local;
 			return local;
 		}
 
@@ -385,14 +398,8 @@ namespace Comfy::Diva3D
 			const auto& obj = objects[index];
 			if (obj.transform.valid && !obj.transform.SampleVisible(frame))
 				return false;
-			if (!obj.parentName.empty())
-			{
-				for (size_t i = 0; i < objects.size(); ++i)
-				{
-					if (i != index && (objects[i].name == obj.parentName || objects[i].uidName == obj.parentName))
-						return SampleObjectWorldVisible(i, frame, depth + 1);
-				}
-			}
+			if (obj.parentIndex >= 0 && static_cast<size_t>(obj.parentIndex) < objects.size() && static_cast<size_t>(obj.parentIndex) != index)
+				return SampleObjectWorldVisible(static_cast<size_t>(obj.parentIndex), frame, depth + 1);
 			return true;
 		}
 
@@ -658,6 +665,25 @@ namespace Comfy::Diva3D
 					objects.push_back(std::move(obj));
 			}
 
+			// Resolve parentIndex once at parse time for O(1) hierarchy traversal
+			if (!objects.empty())
+			{
+				std::unordered_map<std::string, i32> objNameIdx;
+				objNameIdx.reserve(objects.size() * 2);
+				for (size_t i = 0; i < objects.size(); ++i)
+				{
+					if (!objects[i].name.empty()) objNameIdx.emplace(objects[i].name, static_cast<i32>(i));
+					if (!objects[i].uidName.empty()) objNameIdx.emplace(objects[i].uidName, static_cast<i32>(i));
+				}
+				for (size_t i = 0; i < objects.size(); ++i)
+				{
+					if (objects[i].parentName.empty()) continue;
+					auto it = objNameIdx.find(objects[i].parentName);
+					if (it != objNameIdx.end() && it->second != static_cast<i32>(i))
+						objects[i].parentIndex = it->second;
+				}
+			}
+
 			// Depth and height can have separate, sparse animation channels.
 			const auto fogCount = std::min<u32>(getU32("fog.length", 0), 16);
 			for (u32 i = 0; i < fogCount; ++i)
@@ -675,7 +701,12 @@ namespace Comfy::Diva3D
 				fog.color[2] = readCurve(p + "Diffuse.b");
 			}
 
-			// Parse animated lights (STGPV629S01_EFF_LT_*.a3da)
+			exposure = readCurve("camera_auxiliary.exposure");
+			autoExposure = readCurve("camera_auxiliary.auto_exposure");
+			// A present switch with a zero curve explicitly disables adaptation.
+			if (!autoExposure.HasData() && getStr("camera_auxiliary.auto_exposure") == "true")
+				autoExposure.type = 1;
+
 			const u32 ltCount = getU32("light.length", 0);
 			lights.reserve(ltCount);
 			for (u32 i = 0; i < ltCount; ++i)
@@ -685,6 +716,8 @@ namespace Comfy::Diva3D
 				lt.id = getU32(lp + "id", i);
 				lt.name = getStr(lp + "name");
 				lt.type = getStr(lp + "type");
+				if (lt.id == 5 || lt.name == "CharColor")
+					lt.charColorWeight = readCurve(lp + "Specular.a");
 				lt.ambient[0] = readCurve(lp + "Ambient.r");
 				lt.ambient[1] = readCurve(lp + "Ambient.g");
 				lt.ambient[2] = readCurve(lp + "Ambient.b");

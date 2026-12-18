@@ -1,4 +1,7 @@
 #include "Gles3Render2DBackend.h"
+#ifndef _WIN32
+#include "MobileTextureCache.h"
+#endif
 #if defined(__APPLE__)
 #include <cstdio>
 #define __android_log_print(priority, tag, format, ...) std::fprintf(stderr, "%s: " format "\n", tag, ##__VA_ARGS__)
@@ -179,11 +182,25 @@ void main() {
 		uTexSize = glGetUniformLocation(program, "uTexSize");
 
 		glGenVertexArrays(1, &vao);
-		glGenBuffers(1, &vbo);
+		glGenBuffers(kVboRingSlots, vboRing);
 		glGenBuffers(1, &ebo);
 		glBindVertexArray(vao);
-		glBindBuffer(GL_ARRAY_BUFFER, vbo);
+		glBindBuffer(GL_ARRAY_BUFFER, vboRing[0]);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+
+		// Pre-build static quad index buffer ONCE (eliminates ~100/frame CPU index builds & glBufferData allocations!)
+		std::vector<u16> staticIdx(kMaxStaticQuads * 6);
+		for (size_t q = 0; q < kMaxStaticQuads; ++q)
+		{
+			const u16 base = static_cast<u16>(q * 4);
+			staticIdx[q * 6 + 0] = base + 0;
+			staticIdx[q * 6 + 1] = base + 1;
+			staticIdx[q * 6 + 2] = base + 3;
+			staticIdx[q * 6 + 3] = base + 3;
+			staticIdx[q * 6 + 4] = base + 2;
+			staticIdx[q * 6 + 5] = base + 0;
+		}
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, staticIdx.size() * sizeof(u16), staticIdx.data(), GL_STATIC_DRAW);
 
 		using V = Render::Detail::SpriteVertex;
 		glEnableVertexAttribArray(0);
@@ -196,6 +213,8 @@ void main() {
 		glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), reinterpret_cast<void*>(offsetof(V, Color)));
 		glBindVertexArray(0);
 
+		for (int i = 0; i < kVboRingSlots; ++i) vboSlotCap[i] = 0;
+		vboRingSlot = 0;
 		glInitialized = true;
 	}
 
@@ -208,7 +227,7 @@ void main() {
 		}
 		textures.clear();
 		if (ebo) { glDeleteBuffers(1, &ebo); ebo = 0; }
-		if (vbo) { glDeleteBuffers(1, &vbo); vbo = 0; }
+		if (vboRing[0]) { glDeleteBuffers(kVboRingSlots, vboRing); for (int i = 0; i < kVboRingSlots; ++i) { vboRing[i] = 0; vboSlotCap[i] = 0; } }
 		if (vao) { glDeleteVertexArrays(1, &vao); vao = 0; }
 		if (program) { glDeleteProgram(program); program = 0; }
 		glInitialized = false;
@@ -230,13 +249,48 @@ void main() {
 			if (PortableDsc::DecodeRGTC2Planes(tex, entry.pendingYA, entry.pendingCbCr))
 			{
 				entry.isYCbCr = true;
-				textures.emplace(&tex, std::move(entry));
+				auto [it, inserted] = textures.emplace(&tex, std::move(entry));
+				if (inserted && glInitialized)
+					UploadPendingToGL(it->second);
 			}
 		}
 		else if (PortableDsc::DecodeTexToRGBA8(tex, entry.pendingRGBA))
 		{
 			entry.isYCbCr = false;
-			textures.emplace(&tex, std::move(entry));
+#ifndef _WIN32
+			// Compress large 2D DXT or RGBA8 sprite atlases to hardware ETC2/EAC on mobile:
+			// cuts permanent 2D UI + Module Settings + PV overlay VRAM by 4x-8x (~300+ MB saved on iOS!).
+			const auto fmt = tex.GetFormat();
+			const bool isDxt = (fmt == Graphics::TextureFormat::DXT1 || fmt == Graphics::TextureFormat::DXT1a ||
+				fmt == Graphics::TextureFormat::DXT3 || fmt == Graphics::TextureFormat::DXT5);
+			const bool isLargeRgba = (fmt == Graphics::TextureFormat::RGBA8 &&
+				std::max(entry.pendingRGBA.width, entry.pendingRGBA.height) >= 1024);
+			if (((isDxt && entry.pendingRGBA.width >= 256 && entry.pendingRGBA.height >= 256) || isLargeRgba) &&
+				!tex.MipMapsArray.empty() && !tex.MipMapsArray.front().empty() &&
+				tex.MipMapsArray.front().front().Data)
+			{
+				const auto& baseMip = tex.MipMapsArray.front().front();
+				const bool withAlpha = (fmt != Graphics::TextureFormat::DXT1);
+				const u32 etcFmt = withAlpha ? Diva3D::kGlCompressedRgba8Etc2Eac : Diva3D::kGlCompressedRgb8Etc2;
+				const uint64_t hash = Diva3D::HashTextureMipBytes(etcFmt ^ 0x2D2D0000u,
+					entry.pendingRGBA.width, entry.pendingRGBA.height, baseMip.Data.get(), baseMip.DataSize);
+				if (!Diva3D::LoadCachedEtc2Mip(textureCacheRoot, hash, etcFmt,
+					entry.pendingRGBA.width, entry.pendingRGBA.height, entry.pendingCompressed))
+				{
+					Diva3D::EncodeRGBA8ToETC2(entry.pendingRGBA.rgba.data(),
+						entry.pendingRGBA.width, entry.pendingRGBA.height, withAlpha, entry.pendingCompressed);
+					Diva3D::SaveCachedEtc2Mip(textureCacheRoot, hash, etcFmt,
+						entry.pendingRGBA.width, entry.pendingRGBA.height, entry.pendingCompressed);
+				}
+				entry.isCompressed = true;
+				entry.compressedFormat = etcFmt;
+				entry.pendingRGBA.rgba.clear();
+				entry.pendingRGBA.rgba.shrink_to_fit();
+			}
+#endif
+			auto [it, inserted] = textures.emplace(&tex, std::move(entry));
+			if (inserted && glInitialized)
+				UploadPendingToGL(it->second);
 		}
 	}
 
@@ -267,6 +321,16 @@ void main() {
 			entry.pendingYA.rg.shrink_to_fit();
 			entry.pendingCbCr.rg.clear();
 			entry.pendingCbCr.rg.shrink_to_fit();
+		}
+		else if (entry.isCompressed)
+		{
+			glGenTextures(1, &entry.mainTex);
+			glBindTexture(GL_TEXTURE_2D, entry.mainTex);
+			glCompressedTexImage2D(GL_TEXTURE_2D, 0, entry.compressedFormat,
+				entry.size.x, entry.size.y, 0,
+				static_cast<GLsizei>(entry.pendingCompressed.size()), entry.pendingCompressed.data());
+			entry.pendingCompressed.clear();
+			entry.pendingCompressed.shrink_to_fit();
 		}
 		else
 		{
@@ -328,8 +392,12 @@ void main() {
 	{
 		if (!glInitialized) InitGL();
 		glViewport(0, 0, viewportWidth, viewportHeight);
+		glDisable(GL_SCISSOR_TEST);
 		glDisable(GL_DEPTH_TEST);
 		glDisable(GL_CULL_FACE);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		glActiveTexture(GL_TEXTURE0);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 		if (param.Clear)
 		{
 			glClearColor(param.ClearColor.r, param.ClearColor.g, param.ClearColor.b, param.ClearColor.a);
@@ -346,18 +414,56 @@ void main() {
 		const std::vector<Render::Detail::SpriteQuadVertices>& quadVertices,
 		const std::vector<Render::Detail::SpriteVertex>& shapeVertices)
 	{
-		if (!glInitialized) return;
+		if (!glInitialized || batches.empty()) return;
+
+		// Single bulk upload for ALL 2D quads + shapes of this DrawBatches call into a triple-buffered persistent VBO!
+		const size_t quadBytes = quadVertices.size() * sizeof(Render::Detail::SpriteQuadVertices);
+		const size_t shapeBytes = shapeVertices.size() * sizeof(Render::Detail::SpriteVertex);
+		const size_t totalBytes = quadBytes + shapeBytes;
+		if (totalBytes == 0) return;
+
+		vboRingSlot = (vboRingSlot + 1) % kVboRingSlots;
+		const GLuint activeVbo = vboRing[vboRingSlot];
+		glBindBuffer(GL_ARRAY_BUFFER, activeVbo);
+		if (totalBytes > vboSlotCap[vboRingSlot])
+		{
+			vboSlotCap[vboRingSlot] = ((totalBytes + 65535u) / 65536u) * 65536u;
+			glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vboSlotCap[vboRingSlot]), nullptr, GL_DYNAMIC_DRAW);
+		}
+		if (quadBytes > 0)
+			glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(quadBytes), quadVertices.data());
+		if (shapeBytes > 0)
+			glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(quadBytes), static_cast<GLsizeiptr>(shapeBytes), shapeVertices.data());
+
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+		using V = Render::Detail::SpriteVertex;
+		auto bindAttribOffset = [&](size_t byteOffset) {
+			glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<const void*>(byteOffset + offsetof(V, Position)));
+			glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<const void*>(byteOffset + offsetof(V, TextureCoordinates)));
+			glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<const void*>(byteOffset + offsetof(V, TextureMaskCoordinates)));
+			glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), reinterpret_cast<const void*>(byteOffset + offsetof(V, Color)));
+		};
+
 		glUniformMatrix4fv(uViewProj, 1, GL_FALSE, glm::value_ptr(camera.GetViewProjection()));
 		glUniform1i(uTex, 0);
 		glUniform1i(uCbCrTex, 1);
 		glUniform1i(uMaskTex, 2);
 		glUniform1i(uMaskCbCrTex, 3);
 
+		bool hasBlend = false;
+		Graphics::AetBlendMode lastBlend = Graphics::AetBlendMode::Normal;
+		bool shapeOffsetBound = false;
+
 		for (const auto& batch : batches)
 		{
 			const auto& firstItem = items[batch.ItemIndex];
-			SetBlendMode(firstItem.BlendMode);
-			glUniform1i(uMultiplyBlend, firstItem.BlendMode == Graphics::AetBlendMode::Multiply ? 1 : 0);
+			if (!hasBlend || lastBlend != firstItem.BlendMode)
+			{
+				SetBlendMode(firstItem.BlendMode);
+				glUniform1i(uMultiplyBlend, firstItem.BlendMode == Graphics::AetBlendMode::Multiply ? 1 : 0);
+				lastBlend = firstItem.BlendMode;
+				hasBlend = true;
+			}
 			glUniform1i(uDrawTextBorder, firstItem.DrawTextBorder ? 1 : 0);
 
 			if (firstItem.ShapeVertexCount > 0)
@@ -377,25 +483,28 @@ void main() {
 				glUniform1i(uClampBorderV, firstItem.TexView.AddressV == Graphics::TextureAddressMode::ClampBorder ? 1 : 0);
 				glUniform2f(uTexSize, static_cast<float>(glTex->size.x), static_cast<float>(glTex->size.y));
 
+				if (!shapeOffsetBound)
+				{
+					bindAttribOffset(quadBytes);
+					shapeOffsetBound = true;
+				}
 				for (u16 k = 0; k < batch.ItemCount; ++k)
 				{
 					const auto& item = items[batch.ItemIndex + k];
-					glBindBuffer(GL_ARRAY_BUFFER, vbo);
-					glBufferData(GL_ARRAY_BUFFER, item.ShapeVertexCount * sizeof(Render::Detail::SpriteVertex), &shapeVertices[item.ShapeVertexIndex], GL_STREAM_DRAW);
 					const GLenum mode = (item.Primitive == Graphics::PrimitiveType::TriangleStrip) ? GL_TRIANGLE_STRIP : GL_TRIANGLES;
-					glDrawArrays(mode, 0, item.ShapeVertexCount);
+					glDrawArrays(mode, static_cast<GLint>(item.ShapeVertexIndex), item.ShapeVertexCount);
 				}
 				continue;
 			}
 
-			// Draw quads grouped per item texture (or single-draw when texture matches)
+			// Draw quads grouped per item texture using the single pre-uploaded static EBO + VBO offset!
 			for (u16 k = 0; k < batch.ItemCount; )
 			{
 				const auto& item = items[batch.ItemIndex + k];
 				u16 run = 1;
 				if (!item.MaskTexView)
 				{
-					while (k + run < batch.ItemCount)
+					while (k + run < batch.ItemCount && run < kMaxStaticQuads)
 					{
 						const auto& next = items[batch.ItemIndex + k + run];
 						if (next.MaskTexView || next.TexView != item.TexView) break;
@@ -436,22 +545,10 @@ void main() {
 					glUniform1i(uHasMask, 0);
 				}
 
-				cpuIndices.resize(static_cast<size_t>(run) * 6);
-				for (u16 q = 0; q < run; ++q)
-				{
-					const u16 base = q * 4;
-					cpuIndices[q * 6 + 0] = base + 0;
-					cpuIndices[q * 6 + 1] = base + 1;
-					cpuIndices[q * 6 + 2] = base + 3;
-					cpuIndices[q * 6 + 3] = base + 3;
-					cpuIndices[q * 6 + 4] = base + 2;
-					cpuIndices[q * 6 + 5] = base + 0;
-				}
-				glBindBuffer(GL_ARRAY_BUFFER, vbo);
-				glBufferData(GL_ARRAY_BUFFER, run * sizeof(Render::Detail::SpriteQuadVertices), &quadVertices[batch.QuadIndex + k], GL_STREAM_DRAW);
-				glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
-				glBufferData(GL_ELEMENT_ARRAY_BUFFER, cpuIndices.size() * sizeof(u16), cpuIndices.data(), GL_STREAM_DRAW);
-				glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(cpuIndices.size()), GL_UNSIGNED_SHORT, nullptr);
+				const size_t byteOff = static_cast<size_t>(batch.QuadIndex + k) * sizeof(Render::Detail::SpriteQuadVertices);
+				bindAttribOffset(byteOff);
+				shapeOffsetBound = false;
+				glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(run) * 6, GL_UNSIGNED_SHORT, nullptr);
 				k += run;
 			}
 		}

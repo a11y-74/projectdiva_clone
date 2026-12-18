@@ -59,22 +59,214 @@ int AlphabetGroup(std::string_view title) {
     }
     return 10; // Non-Latin titles remain accessible outside ALL.
 }
-std::string FavoriteKey(const SongChoice& song) {
-    if (song.pvId >= 0)
-        return "pv:" + std::to_string(song.pvId) + "|" + song.artworkRoot;
-    return "chart:" + song.chart;
-}
 }
 struct GameRuntime::Impl {
     Diva3D::Diva3DPvPlayer pv3d;
     SongChoice pv3dChoice;
     bool pv3dAttempted = false;
+    bool externalVideoActive = false;
     double pv3dSongOffset = 0;
     std::vector<SongChoice> songs;
     std::vector<std::string> hitSoundNames;
     PortableDsc::RecordStore recordStore;
+    PortableDsc::FavoriteStore favoriteStore;
+    PortableDsc::SongModuleStore songModuleStore;
     PortableDsc::SettingsStore settingsStore;
+    std::string documentsPath;
+    bool refreshModsRequested = false;
     bool resultRecorded = false;
+
+    void RefreshModLabels() {
+        frontend.mountLabels.clear();
+        if (documentsPath.empty()) return;
+        std::vector<std::string> installed;
+        std::error_code ec;
+        const auto modsDir = std::filesystem::u8path(documentsPath) / "Mods";
+        if (std::filesystem::is_directory(modsDir, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(modsDir, ec))
+                if (entry.is_directory())
+                    installed.push_back(entry.path().filename().u8string());
+        }
+        std::sort(installed.begin(), installed.end());
+        std::vector<std::string> ordered;
+        std::ifstream orderIn(modsDir / "order.txt");
+        std::string line;
+        while (std::getline(orderIn, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty()) continue;
+            if (std::find(installed.begin(), installed.end(), line) != installed.end() &&
+                std::find(ordered.begin(), ordered.end(), line) == ordered.end())
+                ordered.push_back(line);
+        }
+        for (const auto& name : installed)
+            if (std::find(ordered.begin(), ordered.end(), name) == ordered.end())
+                ordered.push_back(name);
+        frontend.mountLabels = std::move(ordered);
+    }
+
+    void SaveModOrder() {
+        if (documentsPath.empty() || frontend.mountLabels.empty()) return;
+        const auto modsDir = std::filesystem::u8path(documentsPath) / "Mods";
+        std::error_code ec;
+        std::filesystem::create_directories(modsDir, ec);
+        std::ofstream out(modsDir / "order.txt", std::ios::binary | std::ios::trunc);
+        for (const auto& name : frontend.mountLabels)
+            out << name << "\n";
+        refreshModsRequested = true;
+    }
+
+    std::vector<std::string> CollectRomRoots(const std::string& songRoot) const {
+        std::vector<std::string> roots;
+        auto addRoot = [&](const std::string& path) {
+            if (path.empty()) return;
+            std::error_code ec;
+            if (!std::filesystem::is_directory(std::filesystem::u8path(path), ec)) return;
+            if (std::find(roots.begin(), roots.end(), path) == roots.end())
+                roots.push_back(path);
+        };
+        addRoot(songRoot);
+        if (!documentsPath.empty()) {
+            const auto modsUpper = std::filesystem::u8path(documentsPath) / "Mods";
+            const auto modsLower = std::filesystem::u8path(documentsPath) / "mods";
+            for (const auto& name : frontend.mountLabels) {
+                addRoot((modsUpper / std::filesystem::u8path(name)).u8string());
+                addRoot((modsLower / std::filesystem::u8path(name)).u8string());
+            }
+            std::error_code ec;
+            for (const auto& base : { modsUpper, modsLower }) {
+                if (!std::filesystem::is_directory(base, ec)) continue;
+                for (const auto& ent : std::filesystem::directory_iterator(base, ec))
+                    if (ent.is_directory(ec))
+                        addRoot(ent.path().u8string());
+            }
+            addRoot(modsUpper.u8string());
+            addRoot(modsLower.u8string());
+            addRoot(documentsPath + "/rom");
+            addRoot(documentsPath);
+            addRoot(documentsPath + "/Assets");
+        }
+        return roots;
+    }
+
+    void RebuildFilteredModules() {
+        auto& f = frontend;
+        f.filteredModuleIndices.clear();
+        static constexpr const char* kCharaCodes[8] = { "", "MIK", "RIN", "LEN", "LUK", "KAI", "MEI", "EXTRA" };
+        const int flt = std::clamp(f.moduleCharaFilter, 0, 7);
+        for (i32 i = 0; i < static_cast<i32>(f.moduleCatalog.size()); ++i) {
+            const auto& ch = f.moduleCatalog[i].chara;
+            bool ok = (flt == 0);
+            if (flt >= 1 && flt <= 6) ok = (ch == kCharaCodes[flt]);
+            else if (flt == 7) ok = (ch != "MIK" && ch != "RIN" && ch != "LEN" && ch != "LUK" && ch != "KAI" && ch != "MEI");
+            if (ok) f.filteredModuleIndices.push_back(i);
+        }
+        const int total = 1 + static_cast<int>(f.filteredModuleIndices.size());
+        f.moduleCursor = std::clamp(f.moduleCursor, 0, std::max(0, total - 1));
+    }
+
+    void EnsureModuleCatalogLoaded() {
+        if (!frontend.moduleCatalog.empty()) return;
+        const auto roots = CollectRomRoots(CurrentChoice() ? CurrentChoice()->artworkRoot : std::string());
+        frontend.moduleRomRoots = roots;
+        const auto loaded = Diva3D::Diva3DPvPlayer::LoadModuleCatalog(roots);
+        frontend.moduleCatalog.clear();
+        frontend.moduleCatalog.reserve(loaded.size());
+        for (const auto& m : loaded)
+            frontend.moduleCatalog.push_back({ m.id, m.cosId, m.chara, m.name });
+        RebuildFilteredModules();
+    }
+
+    PortableDsc::ModuleUiSlot ResolveRecommendedSlot(const std::string& rawChara, int cosId) const {
+        PortableDsc::ModuleUiSlot out {};
+        out.chara = rawChara.empty() ? "MIK" : rawChara;
+        out.cosId = std::max(1, cosId);
+        // 1. Exact (chara, cosId) match in gm_module_tbl catalog
+        for (const auto& m : frontend.moduleCatalog) {
+            if (m.chara == out.chara && m.cosId == out.cosId) {
+                out.moduleId = m.id;
+                out.name = m.name;
+                return out;
+            }
+        }
+        // 2. Fallback to character's default COS_001 module in catalog
+        for (const auto& m : frontend.moduleCatalog) {
+            if (m.chara == out.chara && m.cosId == 1) {
+                out.moduleId = m.id;
+                out.name = m.name;
+                return out;
+            }
+        }
+        out.name = out.chara + " Recommended";
+        return out;
+    }
+
+    void SyncCurrentSongModules() {
+        EnsureModuleCatalogLoaded();
+        auto& f = frontend;
+        const auto* song = CurrentChoice();
+        f.selectedModules = {};
+        f.recommendedModules = {};
+        f.moduleCustomFlags = {};
+        f.modulePerformerCount = 1;
+        f.moduleSongTitle = song ? song->title : std::string();
+        if (!song) return;
+        f.modulePerformerCount = std::clamp(song->performerCount, 1, 3);
+        const auto* saved = songModuleStore.Find(song->pvId, song->artworkRoot);
+        for (int s = 0; s < f.modulePerformerCount; ++s) {
+            f.recommendedModules[s] = ResolveRecommendedSlot(song->performerChara[s], song->performerCostume[s]);
+            if (saved && (*saved)[s].cosId > 0 && !(*saved)[s].chara.empty()) {
+                const auto& ov = (*saved)[s];
+                f.selectedModules[s] = { ov.chara, ov.cosId, ov.moduleId, ov.name };
+                f.moduleCustomFlags[s] = true;
+            } else {
+                f.selectedModules[s] = f.recommendedModules[s];
+                f.moduleCustomFlags[s] = false;
+            }
+        }
+        if (f.modulePerformerSlot >= f.modulePerformerCount)
+            f.modulePerformerSlot = 0;
+    }
+
+    void SyncModuleCursorToSlot() {
+        auto& f = frontend;
+        const int slot = std::clamp(f.modulePerformerSlot, 0, std::max(0, f.modulePerformerCount - 1));
+        if (!f.moduleCustomFlags[slot]) {
+            f.moduleCursor = 0;
+            return;
+        }
+        const auto& eq = f.selectedModules[slot];
+        for (size_t i = 0; i < f.filteredModuleIndices.size(); ++i) {
+            const auto& m = f.moduleCatalog[f.filteredModuleIndices[i]];
+            if (m.chara == eq.chara && m.cosId == eq.cosId) {
+                f.moduleCursor = static_cast<i32>(i + 1);
+                return;
+            }
+        }
+        f.moduleCursor = 0;
+    }
+
+    void EquipHighlightedModule() {
+        auto& f = frontend;
+        const int slot = std::clamp(f.modulePerformerSlot, 0, 2);
+        const auto* song = CurrentChoice();
+        if (f.moduleCursor <= 0 || (f.moduleCursor - 1) >= static_cast<int>(f.filteredModuleIndices.size())) {
+            f.selectedModules[slot] = f.recommendedModules[slot];
+            f.moduleCustomFlags[slot] = false;
+            if (song) songModuleStore.SetSlot(song->pvId, song->artworkRoot, slot, {});
+        } else {
+            const auto& m = f.moduleCatalog[f.filteredModuleIndices[f.moduleCursor - 1]];
+            f.selectedModules[slot] = { m.chara, m.cosId, m.id, m.name };
+            f.moduleCustomFlags[slot] = true;
+            if (song) songModuleStore.SetSlot(song->pvId, song->artworkRoot, slot, { m.chara, m.cosId, m.id, m.name });
+        }
+    }
+
+    void SyncIosOptionLabels() {
+        frontend.rendererOptions = true;
+        frontend.optionSlot10Label = "3D cache";
+        if (frontend.optionSlot10Value.empty())
+            frontend.optionSlot10Value = "Precompile";
+    }
 
     void SaveSettings() const {
         PortableDsc::PersistedSettings ps {};
@@ -84,6 +276,11 @@ struct GameRuntime::Impl {
         ps.pause.language = frontend.language;
         ps.autoplay = frontend.autoplay;
         ps.noFail = frontend.modifiers.noFail;
+        ps.enable3d = frontend.enable3d;
+        ps.quality3d = frontend.quality3d;
+        ps.textureQuality = frontend.textureQuality;
+        ps.renderHeight = frontend.renderHeight;
+        ps.videoScaling = frontend.videoScaling;
         settingsStore.Save(ps);
     }
 
@@ -94,30 +291,41 @@ struct GameRuntime::Impl {
         ps.pause = frontend.settings;
         ps.autoplay = frontend.autoplay;
         ps.noFail = frontend.modifiers.noFail;
-        if (!settingsStore.Load(ps)) return;
-        frontend.language = ps.language;
-        frontend.theme = ps.theme;
-        frontend.settings = ps.pause;
-        frontend.settings.language = ps.language;
-        frontend.modifiers.tapMode = frontend.settings.tapMode;
-        frontend.modifiers.noFail = ps.noFail;
-        frontend.autoplay = ps.autoplay;
-        PortableDsc::SetAssetLanguage(frontend.language == PortableDsc::UiLanguage::Japanese
-            ? PortableDsc::AssetLanguage::Japanese : PortableDsc::AssetLanguage::English);
-        if (helper) {
-            helper->SetGameTheme(frontend.theme);
-            PortableDsc::SetTargetRenderHelperIconStyle(*helper, frontend.settings.noteIconStyle);
+        ps.enable3d = frontend.enable3d;
+        ps.quality3d = frontend.quality3d;
+        ps.textureQuality = frontend.textureQuality;
+        ps.renderHeight = frontend.renderHeight;
+        ps.videoScaling = frontend.videoScaling;
+        if (settingsStore.Load(ps)) {
+            frontend.language = PortableDsc::UiLanguage::English;
+            frontend.theme = ps.theme;
+            frontend.settings = ps.pause;
+            frontend.settings.language = PortableDsc::UiLanguage::English;
+            frontend.modifiers.tapMode = frontend.settings.tapMode;
+            frontend.modifiers.noFail = ps.noFail;
+            frontend.autoplay = ps.autoplay;
+            frontend.enable3d = ps.enable3d;
+            frontend.quality3d = std::clamp(ps.quality3d, 0, 2);
+            frontend.textureQuality = std::clamp(ps.textureQuality, 0, 3);
+            frontend.renderHeight = ps.renderHeight;
+            frontend.videoScaling = std::clamp(ps.videoScaling, 0, 2);
+            pv3d.SetTextureQuality(frontend.textureQuality);
+            PortableDsc::SetAssetLanguage(PortableDsc::AssetLanguage::English);
+            if (helper) {
+                helper->SetGameTheme(frontend.theme);
+                PortableDsc::SetTargetRenderHelperIconStyle(*helper, frontend.settings.noteIconStyle);
+            }
         }
+        SyncIosOptionLabels();
     }
     std::vector<size_t> visibleSongs;
-    std::unordered_set<std::string> favorites;
-    std::string favoritesPath;
     PortableDsc::RenderFrontendData frontend;
     int optionsReturnScreen = 1;
     int alternateIndex = 0;
     int alternatePv = -1;
     std::string alternateRoot;
     bool openDocumentsRequested = false;
+    bool openStoreRequested = false;
     bool vocalActive = true;
     bool loadingScreen = false;
     std::unique_ptr<PortableDsc::PlaySession> game;
@@ -138,21 +346,6 @@ struct GameRuntime::Impl {
         if (frontend.songCursor < 0 ||
             frontend.songCursor >= static_cast<int>(visibleSongs.size())) return nullptr;
         return &songs[visibleSongs[frontend.songCursor]];
-    }
-    void SaveFavorites() const {
-        if (favoritesPath.empty()) return;
-        std::ofstream out(favoritesPath + ".tmp", std::ios::binary | std::ios::trunc);
-        if (!out) return;
-        for (const auto& chart : favorites) out << chart << '\n';
-        out.close();
-        if (!out) return;
-        std::error_code ec;
-        std::filesystem::rename(favoritesPath + ".tmp", favoritesPath, ec);
-        if (ec) {
-            std::filesystem::remove(favoritesPath, ec);
-            ec.clear();
-            std::filesystem::rename(favoritesPath + ".tmp", favoritesPath, ec);
-        }
     }
     // The game draws its own menus, so the port only contributes the four
     // actions a touch device needs: back, start, cover selection and pause.
@@ -208,7 +401,7 @@ struct GameRuntime::Impl {
             const auto& song = songs[i];
             if (song.difficulty != frontend.selectedDifficulty) continue;
             if (frontend.alphabetGroup == 11) {
-                if (!favorites.count(FavoriteKey(song))) continue;
+                if (!favoriteStore.Contains(song.pvId, song.artworkRoot, song.chart)) continue;
             } else if (frontend.alphabetGroup != 0 &&
                 AlphabetGroup(song.title) != frontend.alphabetGroup) continue;
             PortableDsc::SongSelectorEntry row;
@@ -219,13 +412,13 @@ struct GameRuntime::Impl {
             row.hasOgg = !song.audio.empty();
             row.hasVocal = row.hasOgg;
             row.hasMp4 = !song.video.empty();
-            row.isFavorite = favorites.count(FavoriteKey(song)) != 0;
+            row.isFavorite = favoriteStore.Contains(song.pvId, song.artworkRoot, song.chart);
             for (const auto& other : songs)
                 if (other.pvId == song.pvId && other.artworkRoot == song.artworkRoot) {
                     row.availableDifficulties[other.difficulty] = true;
                     row.ratings[other.difficulty] = other.rating;
                 }
-            if (const auto* rec = recordStore.Find(row.pvId, row.difficulty)) {
+            if (const auto* rec = recordStore.Find(row.pvId, row.difficulty, row.artworkRoot)) {
                 row.hasRecord = true;
                 row.bestScore = rec->bestScore;
                 row.bestPercent = rec->bestPercent;
@@ -335,6 +528,9 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
         choice.pvId = song.id;
         choice.artworkRoot = song.romRoot;
         choice.rating = song.charts[difficulty].rating;
+        choice.performerCount = song.performerCount;
+        choice.performerChara = song.performerChara;
+        choice.performerCostume = song.performerCostume;
         for (const auto& alternate : song.alternateSongs) {
             choice.alternateAudio.push_back(alternate.audio);
             const std::string& v = !alternate.vocalNameEnglish.empty() ? alternate.vocalNameEnglish : alternate.vocalName;
@@ -378,14 +574,13 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
     // The bundled chart/OGG/MP4 stay in the app for CI asset checks but are
     // never added to the selectable catalogue.
     p.frontend = {};
-    p.favoritesPath = documents + "/favorites.txt";
-    p.favorites.clear();
-    {
-        std::ifstream saved(p.favoritesPath, std::ios::binary);
-        std::string chart;
-        while (std::getline(saved, chart))
-            if (!chart.empty()) p.favorites.insert(chart);
-    }
+    p.documentsPath = documents;
+    p.frontend.rendererOptions = true;
+    p.RefreshModLabels();
+    p.favoriteStore.SetPath(documents + "/favorites.txt");
+    p.songModuleStore.SetPath(documents + "/song_modules.tsv");
+    p.recordStore.SetPath(documents + "/records.tsv");
+    p.settingsStore.SetPath(documents + "/settings.cfg");
     p.frontend.settings.tapMode = true;
     p.frontend.settings.classicControls = false;
     p.frontend.selectedDifficulty = 3;
@@ -401,6 +596,9 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
     p.helper->SetGameTheme(Studio::Editor::GameTheme::PS4FutureTone);
     p.helperEx = std::make_unique<Studio::Editor::TargetRenderHelperEx>();
     p.target = Render::Renderer2D::CreateRenderTarget();
+#if !defined(COMFY_PS4)
+    p.backend->SetTextureCacheDirectory(documents + "/.tex_cache");
+#endif
     p.backend->InitGL();
     const std::array<const char*, 4> names = {"triangle", "square", "cross", "circle"};
     for (size_t i = 0; i < names.size(); ++i) {
@@ -429,10 +627,9 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
         error = "Missing renderer resources (dev_rom)";
         return false;
     }
-    p.recordStore.SetPath(documents + "/records.tsv");
-    p.settingsStore.SetPath(documents + "/settings.cfg");
     p.LoadSavedSettings();
     p.RefreshCatalog();
+    p.SyncCurrentSongModules();
     error.clear();
     return true;
 }
@@ -448,6 +645,7 @@ void GameRuntime::Resize(int w, int h, float safeLeft, float safeRight,
     // Match Android & PC exactly: fit 1920x1080 uniformly so both 4:3 iPads and
     // ultrawide iPhones map pixel-for-pixel to AdaptiveViewport::FromFramebuffer!
     p.camera.CenterAndZoomToFit(vec2(1920.0f, 1080.0f));
+    if (p.pv3d.IsInitialized()) p.pv3d.Resize(p.width, p.height);
 }
 std::vector<SongChoice> GameRuntime::Songs() const { return impl_->songs; }
 SongChoice GameRuntime::SelectedSong() const {
@@ -501,10 +699,10 @@ void GameRuntime::MenuAction(int action) {
         else if (action == 4) {
             if (f.mainMenuCursor == 0) p.SetScreen(Mode::SongSelect);
             else if (f.mainMenuCursor == 1) { f.customCursor = 0; p.SetScreen(Mode::Customization); }
+            else if (f.mainMenuCursor == 4) { p.openStoreRequested = true; }
             else if (f.mainMenuCursor == 5) {
                 p.optionsReturnScreen = 1; p.SetScreen(Mode::Options);
             }
-            // Tabs 2..4 are visible Future Tone stubs (no-op on confirm).
         }
         return;
     } else if (f.mode == Mode::SongSelect) {
@@ -533,39 +731,77 @@ void GameRuntime::MenuAction(int action) {
             f.selectionDirection = 0;
         }
     } else if (f.mode == Mode::Options) {
-        if (action <= 1) f.optionCursor = (f.optionCursor + (action == 0 ? 8 : 1)) % 9;
+        const int optionCount = 12;
+        if (action <= 1) f.optionCursor = (f.optionCursor + (action == 0 ? optionCount - 1 : 1)) % optionCount;
         else if (action == 5) p.SetScreen(p.optionsReturnScreen == 2 ? Mode::SongSelect : Mode::MainMenu);
         else if (action >= 2 && action <= 4) {
             const int direction = action == 2 ? -1 : 1;
             auto& s = f.settings;
-            switch (f.optionCursor) {
-            case 0:
-                f.language = f.language == PortableDsc::UiLanguage::Russian ?
-                    PortableDsc::UiLanguage::English : PortableDsc::UiLanguage::Russian;
-                p.RefreshCatalog(); break;
-            case 1: {
+            if (f.optionCursor == 0) {
+                f.textureQuality = (f.textureQuality + (direction < 0 ? 3 : 1)) % 4;
+                p.pv3d.SetTextureQuality(f.textureQuality);
+            } else if (f.optionCursor == 1) {
                 int mode = !s.tapMode ? 0 : (s.classicControls ? 2 : 1);
                 mode = (mode + (direction < 0 ? 2 : 1)) % 3;
                 s.tapMode = (mode != 0);
                 s.classicControls = (mode == 2);
-                break;
-            }
-            case 2:
+            } else if (f.optionCursor == 2) {
                 f.theme = static_cast<Studio::Editor::GameTheme>(
                     (static_cast<int>(f.theme) + (direction < 0 ? 2 : 1)) % 3);
-                p.helper->SetGameTheme(f.theme); break;
-            case 3: s.bgmVolume = std::clamp(s.bgmVolume + direction * 10, 0, 100); break;
-            case 4: s.buttonVolume = std::clamp(s.buttonVolume + direction * 10, 0, 100); break;
-            case 5: s.seVolume = std::clamp(s.seVolume + direction * 10, 0, 100); break;
-            case 6: s.timingCommonMs = std::clamp(s.timingCommonMs + direction, -50, 50); break;
-            case 7:
-                if (!p.hitSoundNames.empty())
-                    s.hitSoundIndex = (s.hitSoundIndex + direction +
-                        static_cast<int>(p.hitSoundNames.size())) % static_cast<int>(p.hitSoundNames.size());
-                break;
-            case 8: p.SetScreen(p.optionsReturnScreen == 2 ? Mode::SongSelect : Mode::MainMenu); break;
+                p.helper->SetGameTheme(f.theme);
+            } else if (f.optionCursor == 3) {
+                s.bgmVolume = std::clamp(s.bgmVolume + direction * 10, 0, 100);
+            } else if (f.optionCursor == 4) {
+                s.buttonVolume = std::clamp(s.buttonVolume + direction * 10, 0, 100);
+            } else if (f.optionCursor == 5) {
+                s.seVolume = std::clamp(s.seVolume + direction * 10, 0, 100);
+            } else if (f.optionCursor == 6) {
+                s.timingCommonMs = std::clamp(s.timingCommonMs + direction, -50, 50);
+            } else if (f.optionCursor == 7) {
+                f.enable3d = !f.enable3d;
+            } else if (f.optionCursor == 8) {
+                f.quality3d = (f.quality3d + (direction < 0 ? 2 : 1)) % 3;
+                p.pv3d.SetQuality(f.quality3d, f.renderHeight);
+            } else if (f.optionCursor == 9) {
+                static constexpr int kHeights[] = { -1, 0, 540, 720, 900, 1080 };
+                const int count = static_cast<int>(std::size(kHeights));
+                const auto it = std::find(std::begin(kHeights), std::end(kHeights), f.renderHeight);
+                const int idx = (it == std::end(kHeights)) ? 0 : static_cast<int>(it - std::begin(kHeights));
+                f.renderHeight = kHeights[(idx + count + (direction < 0 ? -1 : 1)) % count];
+                p.pv3d.SetQuality(f.quality3d, f.renderHeight);
+            } else if (f.optionCursor == 10) {
+                if (!p.documentsPath.empty()) {
+                    p.pv3d.SetShaderCacheDirectory(p.documentsPath + "/.shader_cache");
+                    p.pv3d.SetTextureCacheDirectory(p.documentsPath + "/.tex_cache");
+                }
+                p.pv3d.SetQuality(f.quality3d, f.renderHeight);
+                if (p.pv3d.IsInitialized() || p.pv3d.InitGL(p.width, p.height, p.backend, p.renderer.get())) {
+                    const int count = p.pv3d.PrecompileShaders();
+                    f.optionSlot10Value = "Ready (" + std::to_string(count) + ")";
+                } else {
+                    const std::string& err = p.pv3d.LastError();
+                    f.optionSlot10Value = err.empty() ? "GL init fail" : ("GL: " + err.substr(0, 28));
+                }
+            } else if (f.optionCursor == 11) {
+                f.videoScaling = (f.videoScaling + (direction < 0 ? 2 : 1)) % 3;
             }
             p.SaveSettings();
+        }
+    } else if (f.mode == Mode::ModuleSelect) {
+        const int total = 1 + static_cast<int>(f.filteredModuleIndices.size());
+        if (action <= 1 && total > 0) {
+            f.moduleCursor = (f.moduleCursor + (action == 0 ? total - 1 : 1)) % total;
+            f.selectionElapsed = 0;
+        } else if (action == 2 || action == 3) {
+            f.moduleCharaFilter = (f.moduleCharaFilter + (action == 2 ? 7 : 1)) % 8;
+            f.moduleCursor = 0;
+            p.RebuildFilteredModules();
+            f.selectionElapsed = 0;
+        } else if (action == 4) {
+            p.EquipHighlightedModule();
+            p.SetScreen(Mode::SongSelect);
+        } else if (action == 5) {
+            p.SetScreen(Mode::SongSelect);
         }
     } else if (f.mode == Mode::Customization) {
         if (action <= 1) f.customCursor = (f.customCursor + (action == 0 ? 9 : 1)) % 10;
@@ -607,7 +843,7 @@ void GameRuntime::MenuAction(int action) {
         }
     }
     f.selectionElapsed = 0;
-    if (f.mode == Mode::SongSelect) p.RefreshAlternate();
+    if (f.mode == Mode::SongSelect) { p.RefreshAlternate(); p.SyncCurrentSongModules(); }
 }
 void GameRuntime::MenuScroll(int steps) {
     auto& f = impl_->frontend;
@@ -615,6 +851,7 @@ void GameRuntime::MenuScroll(int steps) {
     const int count = static_cast<int>(f.songs.size());
     f.songCursor = (f.songCursor + steps % count + count) % count;
     impl_->RefreshAlternate();
+    impl_->SyncCurrentSongModules();
     f.selectionDirection = steps < 0 ? -1 : 1;
     f.selectionElapsed = 0;
 }
@@ -632,38 +869,10 @@ int GameRuntime::MenuTouch(float x, float y) {
     f.viewportBottom = vp.bottom;
     f.showMobileNav = true;
     const vec2 stagePoint(x, y);
-    if (f.mode == Mode::SongSelect) {
-        if (x >= 1740.0f && x <= 1900.0f &&
-            stagePoint.y >= 300.0f && stagePoint.y <= 440.0f) {
-            if (const auto* song = p.CurrentChoice()) {
-                const std::string key = FavoriteKey(*song);
-                if (!p.favorites.erase(key)) p.favorites.insert(key);
-                p.SaveFavorites();
-                if (f.alphabetGroup == 11) p.RefreshCatalog();
-            }
-            return 2;
-        }
-    }
-    if (f.mode == Mode::Options && stagePoint.x >= 150.0f && stagePoint.x <= 920.0f) {
-        const int row = static_cast<int>(std::round((stagePoint.y - 145.0f) / 100.0f));
-        if (row >= 0 && row < 9 &&
-            std::abs(stagePoint.y - (145.0f + row * 100.0f)) <= 45.0f) {
-            f.optionCursor = row;
-            MenuAction(4);
-            return 4;
-        }
-    }
     if (f.mode == Mode::SongSelect &&
         stagePoint.y >= 900.0f && stagePoint.y <= 1040.0f) {
         if (x >= 1470.0f && x <= 1630.0f) { MenuScroll(-1); return 2; }
         if (x >= 1660.0f && x <= 1820.0f) { MenuScroll(1); return 2; }
-    }
-    const auto chrome = p.MenuChrome();
-    switch (PortableDsc::HitTestChrome(chrome, stagePoint, false)) {
-    case PortableDsc::ChromeButton::Back: MenuAction(5); return 5;
-    case PortableDsc::ChromeButton::Start: return 1;
-    case PortableDsc::ChromeButton::Cover: MenuAction(8); return 6;
-    default: break;
     }
     if (f.mode == Mode::Title) { MenuAction(4); return 7; }
     const auto hit = PortableDsc::HitTestFrontendUI(*p.helper, f, stagePoint);
@@ -675,9 +884,11 @@ int GameRuntime::MenuTouch(float x, float y) {
         else if (x >= 36.0f && x < 796.0f)
             group = std::clamp(static_cast<int>((x - 36.0f) / 76.0f) + 1, 1, 10);
         if (group >= 0) {
-            if (f.alphabetGroup != group) {
+            if (f.alphabetGroup != group || f.sortMode != 0) {
+                f.sortMode = 0;
                 f.alphabetGroup = group;
                 p.RefreshCatalog();
+                p.SyncCurrentSongModules();
                 f.selectionElapsed = 0;
                 f.selectionDirection = 0;
             }
@@ -687,19 +898,20 @@ int GameRuntime::MenuTouch(float x, float y) {
     switch (hit.kind) {
     case Kind::Favorite:
         if (const auto* song = p.CurrentChoice()) {
-            const std::string key = FavoriteKey(*song);
-            if (!p.favorites.erase(key)) p.favorites.insert(key);
-            p.SaveFavorites();
+            f.selectedFavorite = p.favoriteStore.Toggle(song->pvId, song->artworkRoot, song->chart);
             p.RefreshCatalog();
+            p.SyncCurrentSongModules();
         }
         return 2;
     case Kind::Back:
         MenuAction(5);
         return 5;
     case Kind::Category:
-        if (hit.index >= 0 && hit.index <= 11 && f.alphabetGroup != hit.index) {
+        if (hit.index >= 0 && hit.index <= 11 && (f.alphabetGroup != hit.index || f.sortMode != 0)) {
+            f.sortMode = 0;
             f.alphabetGroup = hit.index;
             p.RefreshCatalog();
+            p.SyncCurrentSongModules();
             f.animElapsed = 0;
             f.selectionElapsed = 0;
             f.selectionDirection = 0;
@@ -712,7 +924,7 @@ int GameRuntime::MenuTouch(float x, float y) {
                 f.selectionElapsed = 0;
                 return 2;
             }
-            if (hit.index == 0 || hit.index == 1 || hit.index == 5) {
+            if (hit.index == 0 || hit.index == 1 || hit.index == 4 || hit.index == 5) {
                 MenuAction(4);
                 return 4;
             }
@@ -726,9 +938,10 @@ int GameRuntime::MenuTouch(float x, float y) {
             f.songCursor = hit.index;
             f.selectionElapsed = 0;
             p.RefreshAlternate();
+            p.SyncCurrentSongModules();
             return 2;
         }
-        return 1;
+        return 0;
     case Kind::ModifiersToggle:
         f.modifiersOpen = !f.modifiersOpen;
         return 4;
@@ -739,6 +952,51 @@ int GameRuntime::MenuTouch(float x, float y) {
     case Kind::ModifierNoFail:
         f.modifiers.noFail = !f.modifiers.noFail;
         p.SaveSettings();
+        return 4;
+    case Kind::ModuleCard: {
+        p.SyncCurrentSongModules();
+        const std::string& ch = f.selectedModules[std::clamp(f.modulePerformerSlot, 0, 2)].chara;
+        f.moduleCharaFilter = (ch == "MIK") ? 1 : (ch == "RIN") ? 2 : (ch == "LEN") ? 3
+            : (ch == "LUK") ? 4 : (ch == "KAI") ? 5 : (ch == "MEI") ? 6 : 0;
+        p.RebuildFilteredModules();
+        p.SyncModuleCursorToSlot();
+        p.SetScreen(Mode::ModuleSelect);
+        return 4;
+    }
+    case Kind::ModuleCharaTab:
+        f.moduleCharaFilter = std::clamp(hit.index, 0, 7);
+        p.RebuildFilteredModules();
+        p.SyncModuleCursorToSlot();
+        f.selectionElapsed = 0;
+        return 3;
+    case Kind::ModuleSlotTab: {
+        f.modulePerformerSlot = std::clamp(hit.index, 0, std::max(0, f.modulePerformerCount - 1));
+        const std::string& ch = f.selectedModules[f.modulePerformerSlot].chara;
+        f.moduleCharaFilter = (ch == "MIK") ? 1 : (ch == "RIN") ? 2 : (ch == "LEN") ? 3
+            : (ch == "LUK") ? 4 : (ch == "KAI") ? 5 : (ch == "MEI") ? 6 : 0;
+        p.RebuildFilteredModules();
+        p.SyncModuleCursorToSlot();
+        f.selectionElapsed = 0;
+        return 3;
+    }
+    case Kind::ModuleRow: {
+        const int total = 1 + static_cast<int>(f.filteredModuleIndices.size());
+        f.moduleCursor = std::clamp(hit.index, 0, std::max(0, total - 1));
+        p.EquipHighlightedModule();
+        f.selectionElapsed = 0;
+        return 2;
+    }
+    case Kind::ModuleScroll: {
+        const int total = 1 + static_cast<int>(f.filteredModuleIndices.size());
+        if (total > 0) {
+            f.moduleCursor = std::clamp(f.moduleCursor + hit.direction, 0, total - 1);
+            f.selectionElapsed = 0;
+        }
+        return 2;
+    }
+    case Kind::ModuleConfirm:
+        p.EquipHighlightedModule();
+        p.SetScreen(Mode::SongSelect);
         return 4;
     case Kind::AlternateSong: {
         p.RefreshAlternate();
@@ -755,6 +1013,10 @@ int GameRuntime::MenuTouch(float x, float y) {
         p.RefreshCatalog(); f.animElapsed = 0;
         p.RefreshAlternate();
         return 3;
+    case Kind::OptionPage:
+        f.optionCursor = (f.optionCursor >= 7) ? 0 : 7;
+        f.selectionElapsed = 0;
+        return 4;
     case Kind::Option:
         if (f.optionCursor != hit.index) { f.optionCursor = hit.index; f.selectionElapsed = 0; return 2; }
         if (hit.direction != 0) { MenuAction(hit.direction < 0 ? 2 : 3); return 4; }
@@ -805,7 +1067,7 @@ void GameRuntime::Update(double time, double dt) {
         if (frame.resultMenu.active && !impl_->resultRecorded && !frame.autoplay) {
             impl_->resultRecorded = true;
             impl_->recordStore.RecordResult(frame.resultMenu.pvId, frame.resultMenu.difficulty,
-                frame.resultMenu.score, frame.resultMenu.cleared);
+                frame.resultMenu.score, frame.resultMenu.cleared, frame.resultMenu.artworkRoot);
             impl_->RefreshCatalog();
         } else if (!frame.resultMenu.active) {
             impl_->resultRecorded = false;
@@ -855,6 +1117,33 @@ void GameRuntime::SetHitSoundNames(std::vector<std::string> names) {
             static_cast<int>(impl_->hitSoundNames.size()) - 1);
 }
 int GameRuntime::HitSoundIndex() const { return impl_->frontend.settings.hitSoundIndex; }
+int GameRuntime::VideoScaling() const { return impl_->frontend.videoScaling; }
+bool GameRuntime::Using3DPv() const {
+    return impl_->game != nullptr && !impl_->loadingScreen &&
+        !impl_->game->Frame().resultMenu.active &&
+        impl_->frontend.enable3d && impl_->pv3d.IsLoaded();
+}
+bool GameRuntime::WillPlay3DPv(const SongChoice& song, bool allowCrossRootFallback) const {
+    auto& p = *impl_;
+    if (!p.frontend.enable3d || song.pvId < 0) return false;
+    const auto romRoots = p.CollectRomRoots(song.artworkRoot);
+    p.pv3d.SetRomRoots(romRoots);
+    const bool ownRootOnly = !song.video.empty() && !allowCrossRootFallback;
+    return p.pv3d.Has3DPv(song.pvId, song.artworkRoot, ownRootOnly);
+}
+void GameRuntime::SetExternalVideoActive(bool active) {
+    impl_->externalVideoActive = active;
+}
+bool GameRuntime::TakeRefreshModsRequest() {
+    const bool r = impl_->refreshModsRequested;
+    impl_->refreshModsRequested = false;
+    return r;
+}
+bool GameRuntime::TakeOpenStoreRequest() {
+    const bool r = impl_->openStoreRequested;
+    impl_->openStoreRequested = false;
+    return r;
+}
 void GameRuntime::SetSongAudioDuration(double endChartTimeSeconds) {
     if (impl_->game && endChartTimeSeconds > 0.0)
         impl_->game->SetSongAudioDuration(endChartTimeSeconds);
@@ -869,7 +1158,7 @@ void GameRuntime::Draw(bool drawBackground) {
     p.frontend.alphabetCategory = '#';
     p.frontend.showAlphabetTabs = true;
     p.frontend.selectedFavorite = p.CurrentChoice() &&
-        p.favorites.count(FavoriteKey(*p.CurrentChoice())) != 0;
+        p.favoriteStore.Contains(p.CurrentChoice()->pvId, p.CurrentChoice()->artworkRoot, p.CurrentChoice()->chart);
     if (const auto* selected = p.CurrentChoice()) {
         for (unsigned char ch : selected->title)
             if (ch < 128 && std::isalpha(ch)) {
@@ -887,24 +1176,92 @@ void GameRuntime::Draw(bool drawBackground) {
     p.camera.ProjectionSize = vec2(static_cast<f32>(p.width), static_cast<f32>(p.height));
     p.camera.CenterAndZoomToFit(vec2(1920.0f, 1080.0f));
     bool rendered3d = false;
+    if (p.game && p.game->Frame().resultMenu.active && p.pv3d.IsLoaded()) {
+        // Free heavy 3D PV GPU/CPU resources immediately on Result screen to stay well under iOS Jetsam!
+        p.pv3d.UnloadPV();
+    }
     if (p.game && !p.game->Frame().resultMenu.active) {
         if (!p.pv3dAttempted) {
             p.pv3dAttempted = true;
             p.pv3d.UnloadPV();
             const auto& song = p.pv3dChoice;
-            p.pv3d.SetShaderCacheDirectory(song.artworkRoot+"/.shader_cache");
-            p.pv3d.SetRomRoots({song.artworkRoot});
-            if (song.pvId >= 0 && p.pv3d.Has3DPv(song.pvId,song.artworkRoot,true)) {
-                if (p.pv3d.IsInitialized() || p.pv3d.InitGL(p.width,p.height,p.backend,p.renderer.get())) {
-                    p.pv3d.SetRomRoots({song.artworkRoot});
-                    p.pv3d.LoadPV(song.pvId,song.artworkRoot,song.chart);
+            const std::string cacheBase = !p.documentsPath.empty() ? p.documentsPath : song.artworkRoot;
+            p.pv3d.SetShaderCacheDirectory(cacheBase + "/.shader_cache");
+            p.pv3d.SetTextureCacheDirectory(cacheBase + "/.tex_cache");
+            p.pv3d.SetQuality(p.frontend.quality3d, p.frontend.renderHeight);
+            p.pv3d.SetTextureQuality(p.frontend.textureQuality);
+            const auto romRoots = p.CollectRomRoots(song.artworkRoot);
+            p.pv3d.SetRomRoots(romRoots);
+            if (p.frontend.enable3d && song.pvId >= 0 && !p.externalVideoActive) {
+                const bool ownRootOnly = !song.video.empty();
+                if (p.pv3d.Has3DPv(song.pvId, song.artworkRoot, ownRootOnly) ||
+                    (ownRootOnly && p.pv3d.Has3DPv(song.pvId, song.artworkRoot, false))) {
+                    if (p.pv3d.IsInitialized() || p.pv3d.InitGL(p.width, p.height, p.backend, p.renderer.get())) {
+                        p.pv3d.SetQuality(p.frontend.quality3d, p.frontend.renderHeight);
+            p.pv3d.SetTextureQuality(p.frontend.textureQuality);
+                        p.pv3d.SetRomRoots(romRoots);
+                        {
+                            std::vector<Diva3D::ModuleOverride> overrides;
+                            overrides.reserve(6);
+                            for (int s = 0; s < 6; ++s) {
+                                if (p.frontend.moduleCustomFlags[s])
+                                    overrides.push_back({ p.frontend.selectedModules[s].chara, p.frontend.selectedModules[s].cosId, p.frontend.selectedModules[s].moduleId, p.frontend.selectedModules[s].name });
+                                else
+                                    overrides.push_back({});
+                            }
+                            p.pv3d.SetModuleOverrides(overrides);
+                        }
+                        const i32 memBefore = Diva3D::Diva3DPvPlayer::ProcessMemoryMB();
+                        if (!p.documentsPath.empty()) {
+                            std::ofstream diag(p.documentsPath + "/pv3d_diag.txt", std::ios::trunc);
+                            diag << "PV=" << song.pvId << " title=" << song.title
+                                 << " q=" << p.frontend.quality3d << " rh=" << p.frontend.renderHeight
+                                 << " fb=" << p.width << "x" << p.height
+                                 << " memBeforeMB=" << memBefore << " stage=loading\n";
+                            diag.flush();
+                        }
+                        if (p.pv3d.LoadPV(song.pvId, song.artworkRoot, song.chart)) {
+                            const i32 memAfter = Diva3D::Diva3DPvPlayer::ProcessMemoryMB();
+                            p.frontend.optionSlot10Value = "3D OK (" + std::to_string(memAfter) + "MB)";
+                            if (!p.documentsPath.empty()) {
+                                std::ofstream diag(p.documentsPath + "/pv3d_diag.txt", std::ios::app);
+                                diag << "stage=loaded memAfterMB=" << memAfter;
+                                if (!p.pv3d.MovieDiag().empty()) diag << " " << p.pv3d.MovieDiag();
+                                diag << "\n";
+                            }
+                        } else {
+                            const std::string& err = p.pv3d.LastError();
+                            p.frontend.optionSlot10Value = err.empty() ? "LoadPV fail" : ("PV: " + err.substr(0, 28));
+                            std::fprintf(stderr, "[iOS 3D] LoadPV(%d) failed: %s\n", song.pvId, err.c_str());
+                            if (!p.documentsPath.empty()) {
+                                std::ofstream diag(p.documentsPath + "/pv3d_diag.txt", std::ios::app);
+                                diag << "stage=failed err=" << err << "\n";
+                            }
+                        }
+                    } else {
+                        const std::string& err = p.pv3d.LastError();
+                        p.frontend.optionSlot10Value = err.empty() ? "InitGL fail" : ("GL: " + err.substr(0, 28));
+                        std::fprintf(stderr, "[iOS 3D] InitGL failed: %s\n", err.c_str());
+                    }
+                } else {
+                    p.frontend.optionSlot10Value = "No CAMPV" + std::to_string(song.pvId);
+                    std::fprintf(stderr, "[iOS 3D] Has3DPv(%d, ownOnly=%d) false across %zu roots\n",
+                        song.pvId, int(ownRootOnly), romRoots.size());
                 }
             }
         }
-        if (!frontendMode && p.pv3d.IsLoaded()) {
+        if (!frontendMode && p.frontend.enable3d && p.pv3d.IsLoaded()) {
             p.pv3d.RenderAtSongTime(p.game->PlaybackTime()+p.pv3dSongOffset,p.width,p.height);
             p.backend->SetViewport(p.width,p.height);
             rendered3d = true;
+            const float fps = p.pv3d.AverageFps();
+            const float msVal = p.pv3d.AverageFrameMs();
+            if (fps > 1.0f) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%.0ffps %.1fms D%d %dM",
+                    fps, msVal, p.pv3d.LastDrawCount(), Diva3D::Diva3DPvPlayer::ProcessMemoryMB());
+                p.frontend.optionSlot10Value = buf;
+            }
         }
     }
     p.target->Param.Clear = !rendered3d && drawBackground;
@@ -948,10 +1305,15 @@ void GameRuntime::Resume() {
 }
 void GameRuntime::Retry() { if (impl_->game) impl_->game->Restart(0); }
 void GameRuntime::Stop() {
+    impl_->pv3d.UnloadPV();
+    impl_->pv3dAttempted = false;
+    impl_->externalVideoActive = false;
+    impl_->pauseTapPending = false;
     impl_->game.reset();
     impl_->loadingScreen = false;
     impl_->SetScreen(PortableDsc::FrontendMode::SongSelect);
-    impl_->RefreshAlternate();
+    impl_->RefreshCatalog();
+    impl_->SyncCurrentSongModules();
 }
 void GameRuntime::Press(int id, int flags, double time, uint16_t classicMask) {
     if (impl_->game) impl_->game->Press(

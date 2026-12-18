@@ -29,6 +29,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import java.io.File
 import kotlin.concurrent.thread
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -73,6 +74,8 @@ class MainActivity : Activity() {
     private external fun menuScreen(): Int
     private external fun menuMainCursor(): Int
     private external fun menuVolumes(): IntArray
+    private external fun menuVideoScaling(): Int
+    private external fun menuCaptureSafeAudio(): Boolean
     private external fun menuUpdate(delta: Double)
     private external fun menuInput(action: Int)
     private external fun menuScroll(steps: Int)
@@ -123,6 +126,8 @@ class MainActivity : Activity() {
     private var buttonVolume = 1f
     private var seVolume = 1f
     private var lastOverlayMode = -1
+    private var lastVideoScaling = -1
+    private var lastCaptureSafeAudio = true
     private var lastGamepadNav = -1
     private var lastGamepadNavAt = 0L
     private var heldSongArrowId = -1
@@ -217,17 +222,29 @@ class MainActivity : Activity() {
                 lastOverlayMode = overlayMode
                 touchOverlay.invalidate()
             }
-            if (frameTimeNanos-lastRenderRequestNanos >= 22_222_222L) {
-                lastRenderRequestNanos=if (lastRenderRequestNanos == 0L || frameTimeNanos-lastRenderRequestNanos > 100_000_000L)
-                    frameTimeNanos else lastRenderRequestNanos+22_222_222L
-                glView.requestRender()
-            }
+            lastRenderRequestNanos = frameTimeNanos
+            glView.requestRender()
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Request highest supported display refresh rate (90Hz / 120Hz / 144Hz) for ultra-smooth rhythm gameplay!
+        runCatching {
+            val disp = if (android.os.Build.VERSION.SDK_INT >= 30) display else windowManager.defaultDisplay
+            if (disp != null) {
+                val cur = disp.mode
+                val best = disp.supportedModes
+                    .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                    .maxByOrNull { it.refreshRate }
+                if (best != null && best.refreshRate > cur.refreshRate) {
+                    val lp = window.attributes
+                    lp.preferredDisplayModeId = best.modeId
+                    window.attributes = lp
+                }
+            }
+        }
         window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
             View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -281,8 +298,14 @@ class MainActivity : Activity() {
         val fastAudioLoadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(1500, 5000, 50, 100)
             .build()
+        val recordableAudioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .setAllowedCapturePolicy(C.ALLOW_CAPTURE_BY_ALL)
+            .build()
         menuAudio = ExoPlayer.Builder(this)
             .setLoadControl(fastAudioLoadControl)
+            .setAudioAttributes(recordableAudioAttrs, false)
             .build()
         // Pre-prepare main menu BGM immediately so it starts instantaneously on Main Menu entry
         val preloadedMenuTrack = externalAssetAudioUri("menu_vox.mp3", "menu_vox_ipad.mp3")
@@ -350,30 +373,7 @@ class MainActivity : Activity() {
         content.addView(glView, FrameLayout.LayoutParams(-1, -1))
         // Always lock PV SurfaceView strictly to centered 16:9 (never stretch to ultrawide / 4:3)
         content.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
-            val w = r - l
-            val h = b - t
-            if (w > 0 && h > 0) {
-                val mode = getSharedPreferences("project_diva_ft_launcher", MODE_PRIVATE).getInt("video_scale", 0)
-                val fit = ViewportFit.calculate(w, h)
-                val videoWidth = when (mode) {
-                    1 -> maxOf(w, (h * 16f / 9f).toInt())
-                    2 -> w
-                    else -> fit.width
-                }
-                val videoHeight = when (mode) {
-                    1 -> maxOf(h, (w * 9f / 16f).toInt())
-                    2 -> h
-                    else -> fit.height
-                }
-                movie.videoScalingMode = if (mode == 1) C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING else C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-                val lp = videoView.layoutParams as FrameLayout.LayoutParams
-                if (lp.width != videoWidth || lp.height != videoHeight || lp.gravity != android.view.Gravity.CENTER) {
-                    lp.width = videoWidth
-                    lp.height = videoHeight
-                    lp.gravity = android.view.Gravity.CENTER
-                    videoView.layoutParams = lp
-                }
-            }
+            applyVideoScalingLayout(r - l, b - t)
         }
         stage.addView(content, FrameLayout.LayoutParams(-1, -1))
         stage.addView(touchOverlay, FrameLayout.LayoutParams(-1, -1))
@@ -385,7 +385,7 @@ class MainActivity : Activity() {
             try {
                 File(cacheDir, "usm").listFiles()?.filter { it.name.startsWith("smoke-") }
                     ?.forEach { it.delete() }
-                buttonSounds = ButtonSoundPlayer(this)
+                buttonSounds = ButtonSoundPlayer(this, true)
                 check(hasGameAssets()) { getString(R.string.assets_missing) }
                 if (packageName == "org.comfy.port.latency512") {
                     prepareSharedSongCache(rom)
@@ -393,6 +393,9 @@ class MainActivity : Activity() {
                 } else {
                     openSongPack(rom.absolutePath, false)
                 }
+                val wantCaptureSafe = menuCaptureSafeAudio()
+                lastCaptureSafeAudio = wantCaptureSafe
+                if (!wantCaptureSafe) buttonSounds.setCaptureSafeMode(false)
                 if (hasGamepadConnected()) menuSetDefaultStandardForGamepad()
                 runOnUiThread {
                     syncVolumes()
@@ -713,20 +716,57 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun applyVideoScalingLayout(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val mode = if (startupPacksReady) menuVideoScaling()
+            else getSharedPreferences("project_diva_ft_launcher", MODE_PRIVATE).getInt("video_scale", 0)
+        lastVideoScaling = mode
+        val fit = ViewportFit.calculate(w, h)
+        val videoWidth = when (mode) {
+            1 -> maxOf(w, (h * 16f / 9f).toInt())
+            2 -> w
+            else -> fit.width
+        }
+        val videoHeight = when (mode) {
+            1 -> maxOf(h, (w * 9f / 16f).toInt())
+            2 -> h
+            else -> fit.height
+        }
+        movie.videoScalingMode = if (mode == 1) C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING else C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+        val lp = videoView.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width != videoWidth || lp.height != videoHeight || lp.gravity != android.view.Gravity.CENTER) {
+            lp.width = videoWidth
+            lp.height = videoHeight
+            lp.gravity = android.view.Gravity.CENTER
+            videoView.layoutParams = lp
+        }
+    }
+
     private fun syncVolumes() {
         val volumes = menuVolumes()
         buttonVolume = volumes[1] / 100f
         seVolume = volumes[2] / 100f
         menuAudio.volume = (volumes[0] / 100f) * 0.6f
-        if (::buttonSounds.isInitialized)
+        if (::buttonSounds.isInitialized) {
             buttonSounds.setVolumes(volumes[0] / 100f, buttonVolume, seVolume)
+            val wantCaptureSafe = menuCaptureSafeAudio()
+            if (wantCaptureSafe != lastCaptureSafeAudio) {
+                lastCaptureSafeAudio = wantCaptureSafe
+                buttonSounds.setCaptureSafeMode(wantCaptureSafe)
+            }
+        }
+        val mode = menuVideoScaling()
+        if (mode != lastVideoScaling && ::videoView.isInitialized) {
+            val parent = videoView.parent as? View
+            if (parent != null) applyVideoScalingLayout(parent.width, parent.height)
+        }
     }
 
     private fun frontendAction(action: Int) {
         val screen = menuScreen()
         if (screen == 1 && action == 4 && menuMainCursor() == 4) {
             uiSound("se_ft_sys_select_01")
-            openGameFiles()
+            openDmaStoreInGame()
             return
         }
         val sound = when (action) {
@@ -748,6 +788,15 @@ class MainActivity : Activity() {
         else menuInput(action)
         syncVolumes()
         touchOverlay.invalidate()
+    }
+
+    private fun openDmaStoreInGame() {
+        DmaStoreHelper.showDmaStoreDialog(this, externalModsDir) {
+            thread(name = "ReloadSongPack") {
+                openSongPack(externalModsDir.absolutePath, false)
+                runOnUiThread { glView.requestRender() }
+            }
+        }
     }
 
     private fun openGameFiles() {
@@ -853,12 +902,9 @@ class MainActivity : Activity() {
         if (!musicReady) return transportTime
         if (musicStarted) {
             val pos = buttonSounds.positionSeconds()
-            val audioTime = pos - songOffset + gameTimingOffsetSeconds()
-            // Keep clock advancing smoothly past audio EOF so Result screen always triggers.
-            if (delta > 0.0 && pos > 1.0 && audioTime <= transportTime + 0.0005)
-                transportTime += delta
-            else
-                transportTime = audioTime
+            // AAudio hardware timestamp is strictly authoritative at any refresh rate (60/90/120/144 Hz).
+            // NativeAudio::Mix continues advancing songFrame past audio EOF, so never ratchet with wall delta.
+            transportTime = pos - songOffset + gameTimingOffsetSeconds()
         } else {
             if (transportTime + songOffset < 0.0)
                 transportTime = min(transportTime + delta, -songOffset)
@@ -874,10 +920,10 @@ class MainActivity : Activity() {
 
     private fun hitTime(eventTimeMs: Long): Double {
         if (!musicStarted || !musicReady || !transportPlaying) return chartTime()
-        val nowNs = SystemClock.elapsedRealtimeNanos()
-        // Android input timestamps are uptime; align their age with the
-        // CLOCK_MONOTONIC AAudio timestamp without quantizing to a video frame.
-        val queuedMs = (SystemClock.uptimeMillis() - eventTimeMs).coerceAtLeast(0L)
+        // System.nanoTime() uses CLOCK_MONOTONIC on Android — the exact same clock domain as
+        // AAudioStream_getTimestamp(CLOCK_MONOTONIC) (unlike elapsedRealtimeNanos / CLOCK_BOOTTIME).
+        val nowNs = System.nanoTime()
+        val queuedMs = (SystemClock.uptimeMillis() - eventTimeMs).coerceIn(0L, 100L)
         return buttonSounds.positionSeconds(nowNs - queuedMs * 1_000_000L) - songOffset + gameTimingOffsetSeconds()
     }
 
@@ -1346,6 +1392,7 @@ class MainActivity : Activity() {
                             4 -> uiSound("se_ft_sys_select_01")
                             5 -> uiSound("se_ft_sys_cansel_01")
                             7 -> uiSound("se_ft_main_enter_01")
+                            8 -> { uiSound("se_ft_sys_select_01"); openDmaStoreInGame() }
                             else -> if (menuScreen() != before) uiSound("se_ft_sys_select_01")
                         }
                     }

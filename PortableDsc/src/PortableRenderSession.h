@@ -48,7 +48,23 @@ namespace Comfy::PortableDsc
 		std::string_view CurrentLyric;
 	};
 
-	enum class FrontendMode : u8 { Title, MainMenu, SongSelect, Options, Loading, Customization };
+	enum class FrontendMode : u8 { Title, MainMenu, SongSelect, Options, Loading, Customization, ModuleSelect };
+
+	struct ModuleUiEntry
+	{
+		i32 id = 0;
+		i32 cosId = 1;
+		std::string chara;
+		std::string name;
+	};
+
+	struct ModuleUiSlot
+	{
+		std::string chara;
+		i32 cosId = -1;
+		i32 moduleId = -1;
+		std::string name;
+	};
 
 	struct SongSelectorEntry
 	{
@@ -81,7 +97,18 @@ namespace Comfy::PortableDsc
 		i32 optionCursor = 0;
         bool rendererOptions = false;
         bool enable3d = true;
-        int videoScaling = 0;
+        i32 quality3d = 1; // Crisp Balanced default (900p 3D PV)
+        i32 textureQuality = 1; // 0=Low(512), 1=Medium(1024), 2=High(2048), 3=Max(4096)
+        int videoScaling = 1;
+		i32 renderHeight = -1;
+		i32 windowHeight = 720;
+		std::string optionSlot10Label;
+		std::string optionSlot10Value;
+		i32 FirstModRow() const { return 0; }
+		i32 OptionIndex(i32 row) const {
+			if (!rendererOptions || optionCursor < 7) return row;
+			return 7 + row;
+		}
         std::vector<std::string> mountLabels;
 		i32 customCursor = 0;
 		i32 sortMode = 0; // 0 = Name, 1 = Difficulty, 2 = Chart
@@ -117,6 +144,18 @@ namespace Comfy::PortableDsc
 		bool modifiersOpen = false;
 		f32 modifiersOpenAnim = 0.0f; // 0 = closed, 1 = opened (smoothly animated)
 		std::vector<SongSelectorEntry> songs;
+		// Module Selection state (backed by gm_module_tbl.farc + spr_sel_mdNNNcmn.farc)
+		std::vector<ModuleUiEntry> moduleCatalog;
+		std::vector<i32> filteredModuleIndices;
+		i32 moduleCharaFilter = 0;   // 0=ALL, 1=MIK, 2=RIN, 3=LEN, 4=LUK, 5=KAI, 6=MEI, 7=EXTRA
+		i32 modulePerformerSlot = 0; // 0=Vocal 1, 1=Vocal 2, 2=Vocal 3
+		i32 moduleCursor = 0;        // 0=Recommended (PV Default), 1..N=filteredModuleIndices[cursor-1]
+		i32 modulePerformerCount = 1;
+		std::string moduleSongTitle;
+		std::array<ModuleUiSlot, 6> selectedModules {};
+		std::array<ModuleUiSlot, 6> recommendedModules {};
+		std::array<bool, 6> moduleCustomFlags {};
+		std::vector<std::string> moduleRomRoots;
 	};
 
 	bool ReloadTargetRenderHelperAssets(
@@ -134,7 +173,7 @@ namespace Comfy::PortableDsc
 		const Studio::Editor::TargetRenderHelper& renderHelper,
 		f32 elapsedSeconds);
 	double GetFrontendExitDuration(const Studio::Editor::TargetRenderHelper& helper, const RenderFrontendData& data);
-	enum class FrontendHitKind { None, Menu, Song, Difficulty, Option, Sort, Start, AlternateSong, Category, Back, Favorite, CustomOption, ModifiersToggle, ModifierAutoplay, ModifierNoFail };
+	enum class FrontendHitKind { None, Menu, Song, Difficulty, Option, OptionPage, Sort, Start, AlternateSong, Category, Back, Favorite, CustomOption, ModifiersToggle, ModifierAutoplay, ModifierNoFail, ModuleCard, ModuleCharaTab, ModuleSlotTab, ModuleRow, ModuleScroll, ModuleConfirm };
 	struct FrontendHit { FrontendHitKind kind = FrontendHitKind::None; i32 index = -1; i32 direction = 1; };
 	FrontendHit HitTestFrontendUI(const Studio::Editor::TargetRenderHelper& helper,
 		const RenderFrontendData& data, vec2 point);

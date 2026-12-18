@@ -1,5 +1,6 @@
 #pragma once
 #include "PlaySession.h"
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,6 +11,9 @@ struct SongChoice {
     int pvId = -1;
     std::string artworkRoot;
     float rating = -1.0f;
+    int performerCount = 1;
+    std::array<std::string, 3> performerChara { "MIK", "", "" };
+    std::array<int, 3> performerCostume { 1, 1, 1 };
     // Optional guide vocal variants from the mod pack. audio above always
     // holds the original track; SelectedSong() swaps in the active variant.
     std::vector<std::string> alternateAudio;
@@ -76,6 +80,12 @@ public:
     double TimingOffsetSeconds() const;
     void SetHitSoundNames(std::vector<std::string> names);
     int HitSoundIndex() const;
+    int VideoScaling() const;
+    bool Using3DPv() const;
+    bool WillPlay3DPv(const SongChoice& song, bool allowCrossRootFallback = false) const;
+    void SetExternalVideoActive(bool active);
+    bool TakeRefreshModsRequest();
+    bool TakeOpenStoreRequest();
     void SetSongAudioDuration(double endChartTimeSeconds);
 private:
     struct Impl;

@@ -84,11 +84,25 @@ bool AudioUnitPlayer::Load(const char* path) {
     Pause();
     StopSounds();
     if (!path) return false;
-    cursor_ = 0;
-    vocals_.clear();
+    std::vector<float> nextPcm, nextVocals;
+    if (!DecodeFile(path, static_cast<int>(sampleRate_), nextPcm, &nextVocals)) return false;
+    std::lock_guard<std::mutex> lock(bufferMutex_);
+    cursor_.store(0, std::memory_order_relaxed);
+    pcm_ = std::move(nextPcm);
+    vocals_ = std::move(nextVocals);
     vocalGain_ = 1.0f;
     vocalTarget_.store(true, std::memory_order_relaxed);
-    return DecodeFile(path, static_cast<int>(sampleRate_), pcm_, &vocals_);
+    return true;
+}
+void AudioUnitPlayer::UnloadSong() {
+    Pause();
+    StopSounds();
+    std::lock_guard<std::mutex> lock(bufferMutex_);
+    cursor_.store(0, std::memory_order_relaxed);
+    pcm_.clear();
+    pcm_.shrink_to_fit();
+    vocals_.clear();
+    vocals_.shrink_to_fit();
 }
 void AudioUnitPlayer::SetVocals(bool enabled) {
     vocalTarget_.store(enabled, std::memory_order_relaxed);
@@ -99,7 +113,15 @@ void AudioUnitPlayer::SetVolumes(float buttons, float effects) {
 void AudioUnitPlayer::Handle(const PortableDsc::SoundEvent& event) {
     const unsigned write = write_.load(std::memory_order_relaxed);
     if (write - read_.load(std::memory_order_acquire) >= events_.size()) return;
-    events_[write % events_.size()] = event;
+    auto& dst = events_[write % events_.size()];
+    dst.type = event.type;
+    dst.slot = event.slot;
+    dst.sliderTouchIndex = event.sliderTouchIndex;
+    dst.volume = event.volume;
+    dst.time = event.time;
+    const size_t n = std::min<size_t>(event.oneShotName.size(), sizeof(dst.oneShotName) - 1);
+    if (n > 0) std::memcpy(dst.oneShotName, event.oneShotName.data(), n);
+    dst.oneShotName[n] = '\0';
     write_.store(write + 1, std::memory_order_release);
 }
 void AudioUnitPlayer::Effect(const std::string& name, float gain) {
@@ -120,6 +142,7 @@ bool AudioUnitPlayer::DecodePreviewSamples(const char* path, double startSeconds
 void AudioUnitPlayer::InstallPreview(const std::vector<float>& samples) {
     StopPreview();
     if (samples.size() < 2) return;
+    std::lock_guard<std::mutex> lock(bufferMutex_);
     const int inactive = 1 - previewIndex_.load(std::memory_order_relaxed);
     preview_[inactive] = samples;
     previewFrames_.store(preview_[inactive].size() / 2, std::memory_order_relaxed);
@@ -129,11 +152,12 @@ void AudioUnitPlayer::InstallPreview(const std::vector<float>& samples) {
 bool AudioUnitPlayer::LoadPreview(const char* path, double startSeconds, double seconds) {
     if (!path || !*path) return false;
     StopPreview();
-    // Fill the buffer the render callback is not reading, then flip the index.
-    const int inactive = 1 - previewIndex_.load(std::memory_order_relaxed);
-    if (!DecodeOggWindow(path, static_cast<int>(sampleRate_), startSeconds, seconds,
-            preview_[inactive]))
+    std::vector<float> decoded;
+    if (!DecodeOggWindow(path, static_cast<int>(sampleRate_), startSeconds, seconds, decoded))
         return false;
+    std::lock_guard<std::mutex> lock(bufferMutex_);
+    const int inactive = 1 - previewIndex_.load(std::memory_order_relaxed);
+    preview_[inactive] = std::move(decoded);
     previewFrames_.store(preview_[inactive].size() / 2, std::memory_order_relaxed);
     previewCursor_.store(0, std::memory_order_relaxed);
     previewIndex_.store(inactive, std::memory_order_release);
@@ -155,6 +179,7 @@ bool AudioUnitPlayer::LoadMenuMusic(const char* path) {
     if (!path || !*path) return false;
     std::vector<float> decoded;
     if (!DecodeFile(path, static_cast<int>(sampleRate_), decoded)) return false;
+    std::lock_guard<std::mutex> lock(bufferMutex_);
     menuMusic_ = std::move(decoded);
     menuMusicCursor_.store(0, std::memory_order_relaxed);
     return true;
@@ -175,6 +200,7 @@ bool AudioUnitPlayer::LoadResultMusic(const char* path) {
     if (!path || !*path) return false;
     std::vector<float> decoded;
     if (!DecodeFile(path, static_cast<int>(sampleRate_), decoded)) return false;
+    std::lock_guard<std::mutex> lock(bufferMutex_);
     resultMusic_ = std::move(decoded);
     resultMusicCursor_.store(0, std::memory_order_relaxed);
     return true;
@@ -195,6 +221,7 @@ bool AudioUnitPlayer::LoadResultFailMusic(const char* path) {
     if (!path || !*path) return false;
     std::vector<float> decoded;
     if (!DecodeFile(path, static_cast<int>(sampleRate_), decoded)) return false;
+    std::lock_guard<std::mutex> lock(bufferMutex_);
     resultFailMusic_ = std::move(decoded);
     resultFailMusicCursor_.store(0, std::memory_order_relaxed);
     return true;
@@ -254,6 +281,10 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
     for (UInt32 b = 0; b < output->mNumberBuffers; ++b)
         std::memset(output->mBuffers[b].mData, 0, output->mBuffers[b].mDataByteSize);
     if (output->mNumberBuffers != 1) return noErr;
+    // Non-blocking try_lock guarantees zero real-time stalls while preventing any
+    // data race against main-thread Load()/UnloadSong()/InstallPreview() swaps!
+    std::unique_lock<std::mutex> lock(player->bufferMutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return noErr;
     float* dest = static_cast<float*>(output->mBuffers[0].mData);
     const uint64_t available = player->pcm_.size() / 2;
     const uint64_t cursor = player->cursor_.load(std::memory_order_relaxed);
@@ -355,7 +386,15 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
     unsigned read = player->read_.load(std::memory_order_relaxed);
     const unsigned write = player->write_.load(std::memory_order_acquire);
     while (read != write) {
-        player->game_.Handle(player->events_[read % player->events_.size()], player->clock_);
+        const auto& q = player->events_[read % player->events_.size()];
+        PortableDsc::SoundEvent ev {};
+        ev.type = q.type;
+        ev.slot = q.slot;
+        ev.sliderTouchIndex = q.sliderTouchIndex;
+        ev.volume = q.volume;
+        ev.time = q.time;
+        if (q.oneShotName[0] != '\0') ev.oneShotName = q.oneShotName;
+        player->game_.Handle(ev, player->clock_);
         ++read;
     }
     player->read_.store(read, std::memory_order_release);

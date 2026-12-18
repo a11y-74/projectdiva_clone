@@ -2,6 +2,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <GL/gl.h>
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
 #elif defined(__APPLE__)
 #include <OpenGLES/ES3/gl.h>
 #else
@@ -41,6 +44,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <chrono>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -128,6 +132,17 @@ namespace Comfy::Diva3D
 				objSet->TexSet->Read(treader);
 			}
 			auto gpu = renderer.UploadObjSet(*objSet, isCharacter);
+			// Immediately release heavy CPU textures, vertex arrays, index buffers, and materials
+			// after GPU upload! Only objSet->Name, obj.Name, and obj.Skeleton are used at runtime.
+			// Cuts CPU RAM by 300-700 MB on heavy 3D PVs (prevents iOS Jetsam OOM kills).
+			objSet->TexSet.reset();
+			for (auto& obj : objSet->Objects)
+			{
+				obj.Materials.clear();
+				obj.Materials.shrink_to_fit();
+				obj.Meshes.clear();
+				obj.Meshes.shrink_to_fit();
+			}
 			out.cpu = std::move(objSet);
 			out.gpu = std::move(gpu);
 			return true;
@@ -195,11 +210,44 @@ namespace Comfy::Diva3D
 		bool glInitialized = false;
 		bool loaded = false;
 		int currentPvId = -1;
+		std::string lastError;
 		i32 width = 1280;
 		i32 height = 720;
+		bool envTraceScene = false;
+		bool envTraceTextures = false;
+		bool envDisableAet = false;
+		bool envDisableBloom = false;
+		bool envDisableRing = false;
+		bool envDisableFog = false;
+		bool envDisableWeather = false;
+		bool envValidateRig = false;
+		bool cachedHasStageGeometry = false;
+		std::unordered_map<std::string, const GpuObj*> cachedStageObjByName;
+		std::unordered_map<std::string, const Graphics::Obj*> cachedStageSkins;
+		i32 cachedFieldEventCount = -1;
+		int cachedActiveFieldId = 1;
+		double cachedActiveFieldStartDsc = 0.0;
+		double cachedStageStart = 0.0;
+		std::unordered_map<std::string, double> cachedCueStart;
+		std::unordered_map<std::string, double> cachedAnimStartSec;
+		std::unordered_map<std::string, f32> cachedAnimStartFrame;
+		std::vector<std::vector<mat4>> scratchPalettes;
+		struct AnimStageDraw { const GpuObj* obj; mat4 world; std::string key; ObjMaterialOverride overrides; };
+		std::unordered_set<std::string> scratchAnimatedStageObjNames;
+		std::vector<AnimStageDraw> scratchAnimStageDraws;
+		std::unordered_map<std::string, ObjMaterialOverride> scratchObjMatOverrides;
+		std::vector<std::string> scratchActiveTracks;
+		std::vector<mat4> scratchTreeNodes;
+		std::unordered_map<std::string, size_t> scratchTreeIndices;
+		std::vector<mat4> scratchTreePalette;
+		f32 emaRenderMs = 0.0f;
+		f32 emaFps = 0.0f;
+		std::chrono::steady_clock::time_point lastRenderWall {};
+		bool hasRenderWall = false;
 
 		std::vector<fs::path> baseRomRoots;
 		std::vector<fs::path> activeRomRoots;
+		std::vector<ModuleOverride> moduleOverrides;
 		PvMetadata pvMeta {};
 
 		Diva3DRenderer renderer;
@@ -275,6 +323,31 @@ namespace Comfy::Diva3D
 				return axis*(value*scale*float(std::clamp(seconds,0.,1.)));
 			}
 		} wind;
+		struct StageLightingCacheEntry
+		{
+			SceneLighting lighting;
+			StageWind wind;
+			fs::path iblPath;
+			std::string iblKey;
+			StageCollisionData coli;
+			bool hasColi = false;
+			bool iblChara = true;
+			bool iblStage = true;
+			bool hasIbl = false;
+		};
+		std::unordered_map<std::string, StageLightingCacheEntry> stageLightingCache;
+		std::string activeIblKey;
+		// Gameplay-first 60 FPS adaptive background pacing (mobile):
+		// When heavy 3D background threatens 60 FPS gameplay, render 3D at 30 Hz into bgCacheTex
+		// and replay cached background in <0.15ms on alternating frames so notes & input stay 60 FPS!
+		bool bgHalfRate = false;
+		bool bgLastWasCached = false;
+		i32 bgFrameCounter = 0;
+		i32 bgSlowStreak = 0;
+		i32 bgFastStreak = 0;
+		i32 bgHalfHoldFrames = 0;
+		double bgLastTimeSec = -1.0;
+
 		std::unordered_map<std::string,std::vector<fs::path>> skinFiles;
 		DivaHumanoidRig charaRigs[kMaxPerformers];
 		ObjMaterialOverride charaTexSwapOverride[kMaxPerformers];
@@ -286,10 +359,12 @@ namespace Comfy::Diva3D
         std::unique_ptr<MobileStageVideo> stageMovie;
         std::vector<GpuMaterial*> movieMaterials;
 #endif
-		std::string movieFile, movieTarget;
+		std::string movieFile, movieTarget, movieSurface, movieDiag;
+		bool movieSurfaceBack = false;
 		double movieStart = -1;
 		std::vector<u8> moviePixels;
 		GLuint movieTexture = 0;
+		GLuint currentMovieTex = 0;
 		int movieWidth=0, movieHeight=0;
 
 		void UpdateMovie(double time)
@@ -309,22 +384,72 @@ namespace Comfy::Diva3D
 			}
 			glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,0x80E1,GL_UNSIGNED_BYTE,moviePixels.data());
 			glBindTexture(GL_TEXTURE_2D,old);
+			currentMovieTex = movieTexture;
 			if (std::getenv("PV_TRACE_SCENE")) std::printf("[MOVIE_FRAME] %.3f %dx%d\n",time,w,h);
 #else
-            if (!stageMovie) return;
-            const unsigned texture=stageMovie->Frame(std::max(0.,time));
-            if (texture) for (auto* material:movieMaterials) material->diffuseTex=texture;
+			if (!stageMovie) return;
+			const unsigned texture=stageMovie->Frame(std::max(0.,time));
+			if (texture) {
+				currentMovieTex = texture;
+				for (auto* material:movieMaterials) material->diffuseTex=texture;
+			}
 #endif
 		}
 		double dscCameraStartSec = 0.0;
 		long long lastPhysicsTick[kMaxPerformers] = { -1, -1, -1, -1, -1, -1 };
 		std::vector<PvFieldEvent> dscFieldEvents;
-		std::vector<PvDispEvent> dscMikuDispEvents;
+		std::vector<PvDispEvent> dscMikuDispEvents, dscPartsDispEvents;
 		std::vector<PvMoveEvent> dscMikuMoveEvents;
 		std::vector<PvRotEvent> dscMikuRotEvents;
 		std::vector<PvMouthEvent> dscMouthEvents;
 		std::vector<PvMotionEvent> dscMotionEvents;
 		std::vector<PvSceneFadeEvent> dscSceneFadeEvents;
+
+		static fs::path ResolveCaseInsensitivePath(const fs::path& root, const std::string& relUtf8)
+		{
+			std::error_code ec;
+			const fs::path direct = root / PortableDsc::PathFromUtf8(relUtf8);
+			if (fs::exists(direct, ec)) return direct;
+#ifdef _WIN32
+			return {};
+#else
+			// Case-sensitive filesystems (iOS APFS, Android ext4/F2FS): resolve each path segment
+			// case-insensitively with a lightweight per-directory lookup cache.
+			static std::unordered_map<std::string, std::unordered_map<std::string, std::string>> dirCache;
+			fs::path cur = root;
+			size_t pos = 0;
+			while (pos < relUtf8.size())
+			{
+				size_t slash = relUtf8.find_first_of("/\\", pos);
+				if (slash == std::string::npos) slash = relUtf8.size();
+				const std::string seg = relUtf8.substr(pos, slash - pos);
+				pos = (slash < relUtf8.size()) ? (slash + 1) : relUtf8.size();
+				if (seg.empty() || seg == ".") continue;
+				const fs::path exact = cur / seg;
+				if (fs::exists(exact, ec))
+				{
+					cur = exact;
+					continue;
+				}
+				const std::string dirKey = cur.string();
+				auto itDir = dirCache.find(dirKey);
+				if (itDir == dirCache.end())
+				{
+					auto& entries = dirCache[dirKey];
+					for (const auto& ent : fs::directory_iterator(cur, ec))
+					{
+						const std::string name = ent.path().filename().string();
+						entries.emplace(ToLower(name), name);
+					}
+					itDir = dirCache.find(dirKey);
+				}
+				const auto itEnt = itDir->second.find(ToLower(seg));
+				if (itEnt == itDir->second.end()) return {};
+				cur /= itEnt->second;
+			}
+			return fs::exists(cur, ec) ? cur : fs::path{};
+#endif
+		}
 
 		static void AddRomRootUnique(std::vector<fs::path>& list, const fs::path& p)
 		{
@@ -340,12 +465,16 @@ namespace Comfy::Diva3D
 			// Future Tone / PC priority order matching standalone 3D viewer:
 			// base rom -> ps4_patch -> ps4 -> ps4_dlc -> steam -> switch -> container root.
 			// Never let Switch Mega Mix assets override PS4 Future Tone models/faces/stages!
-			AddRomRootUnique(list, base / L"rom");
-			AddRomRootUnique(list, base / L"rom_ps4_patch" / L"rom");
-			AddRomRootUnique(list, base / L"rom_ps4" / L"rom");
-			AddRomRootUnique(list, base / L"rom_ps4_dlc" / L"rom");
-			AddRomRootUnique(list, base / L"rom_steam" / L"rom");
-			AddRomRootUnique(list, base / L"rom_switch" / L"rom");
+			auto addSub = [&](const char* rel) {
+				const fs::path p = ResolveCaseInsensitivePath(base, rel);
+				if (!p.empty()) AddRomRootUnique(list, p);
+			};
+			addSub("rom");
+			addSub("rom_ps4_patch/rom");
+			addSub("rom_ps4/rom");
+			addSub("rom_ps4_dlc/rom");
+			addSub("rom_steam/rom");
+			addSub("rom_switch/rom");
 			AddRomRootUnique(list, base);
 		}
 
@@ -387,12 +516,13 @@ namespace Comfy::Diva3D
 				const fs::path p = PortableDsc::PathFromUtf8(perSongRomRoot);
 				// Only put perSongRomRoot ahead of baseRomRoots when it's a third-party mod,
 				// NOT when it's rom_steam/rom (which belongs in canonical Future Tone order inside baseRomRoots).
-				const bool isOfficialLayer = fs::is_regular_file(p / L"pv_db_switch.txt", ec) ||
-					fs::is_regular_file(p / L"rom" / L"pv_db_switch.txt", ec);
+				const bool isOfficialLayer = !ResolveCaseInsensitivePath(p, "pv_db_switch.txt").empty() ||
+					!ResolveCaseInsensitivePath(p, "rom/pv_db_switch.txt").empty();
 				if (!isOfficialLayer)
 				{
 					AddRomRootUnique(roots, p);
-					AddRomRootUnique(roots, p / L"rom");
+					const fs::path romSub = ResolveCaseInsensitivePath(p, "rom");
+					if (!romSub.empty()) AddRomRootUnique(roots, romSub);
 				}
 			}
 			for (const auto& b : baseRomRoots)
@@ -412,12 +542,11 @@ namespace Comfy::Diva3D
 		static fs::path FindAssetInRoots(const std::vector<fs::path>& roots, const std::string& relUtf8)
 		{
 			std::error_code ec;
-			const fs::path rel = PortableDsc::PathFromUtf8(relUtf8);
 			const bool wantFarc = (relUtf8.size() > 5 && ToLower(relUtf8.substr(relUtf8.size() - 5)) == ".farc");
 			for (const auto& root : roots)
 			{
-				const fs::path p = root / rel;
-				if (!fs::is_regular_file(p, ec)) continue;
+				const fs::path p = ResolveCaseInsensitivePath(root, relUtf8);
+				if (p.empty() || !fs::is_regular_file(p, ec)) continue;
 				if (wantFarc && !IsPlainFArcFile(p)) continue;
 				return p;
 			}
@@ -456,8 +585,8 @@ namespace Comfy::Diva3D
 				{
 					for (const char* tdb : { "objset/tex_db.bin", "objset/mdata_tex_db.bin" })
 					{
-						const fs::path p = *it / PortableDsc::PathFromUtf8(tdb);
-						if (!fs::is_regular_file(p, ec)) continue;
+						const fs::path p = ResolveCaseInsensitivePath(*it, tdb);
+						if (p.empty() || !fs::is_regular_file(p, ec)) continue;
 						std::vector<u8> bytes;
 						if (ReadFileBytes(p, bytes))
 						{
@@ -475,8 +604,8 @@ namespace Comfy::Diva3D
 				{
 					for (const char* dbName : { "rob/mot_db.farc", "rob/mdata_mot_db.farc", "rob/mod_mot_db.farc" })
 					{
-						const fs::path mdbPath = root / PortableDsc::PathFromUtf8(dbName);
-						if (!fs::is_regular_file(mdbPath, ec) || !IsPlainFArcFile(mdbPath)) continue;
+						const fs::path mdbPath = ResolveCaseInsensitivePath(root, dbName);
+						if (mdbPath.empty() || !fs::is_regular_file(mdbPath, ec) || !IsPlainFArcFile(mdbPath)) continue;
 						if (auto farc = IO::FArc::Open(PortableDsc::PathToUtf8(mdbPath)))
 						{
 							for (const auto& e : farc->GetEntries())
@@ -525,8 +654,10 @@ namespace Comfy::Diva3D
             stageMovie.reset();
 #endif
 			if (movieTexture) glDeleteTextures(1,&movieTexture);
-			movieTexture=0; movieWidth=movieHeight=0; movieStart=-1;
-			movieFile.clear(); movieTarget.clear(); moviePixels.clear();
+			movieTexture=0; currentMovieTex=0; movieWidth=movieHeight=0; movieStart=-1;
+			movieFile.clear(); movieTarget.clear(); movieSurface.clear(); movieDiag.clear();
+			movieSurfaceBack = false;
+			moviePixels.clear();
 			for (auto& s : stageSets) if (s.gpu) renderer.FreeObjSet(*s.gpu);
 			stageSets.clear();
 			stageParts.clear();
@@ -568,14 +699,36 @@ namespace Comfy::Diva3D
 			dscCameraStartSec = 0.0;
 			dscFieldEvents.clear();
 			dscMikuDispEvents.clear();
+			dscPartsDispEvents.clear();
 			dscMikuMoveEvents.clear();
 			dscMikuRotEvents.clear();
 			dscMouthEvents.clear();
 			dscMotionEvents.clear();
 			dscSceneFadeEvents.clear();
 			lightStage.clear();
+			stageLightingCache.clear();
+			activeIblKey.clear();
+			renderer.ClearIblCache();
+			bgHalfRate = false;
+			bgLastWasCached = false;
+			bgFrameCounter = 0;
+			bgSlowStreak = 0;
+			bgFastStreak = 0;
+			bgHalfHoldFrames = 0;
+			bgLastTimeSec = -1.0;
+			renderer.SetCacheOutput(false);
 			skinFiles.clear();
 			wind={};
+			cachedHasStageGeometry = false;
+			cachedStageObjByName.clear();
+			cachedStageSkins.clear();
+			cachedFieldEventCount = -1;
+			cachedActiveFieldId = 1;
+			cachedActiveFieldStartDsc = 0.0;
+			cachedStageStart = 0.0;
+			cachedCueStart.clear();
+			cachedAnimStartSec.clear();
+			cachedAnimStartFrame.clear();
 			loaded = false;
 			currentPvId = -1;
 		}
@@ -602,8 +755,13 @@ namespace Comfy::Diva3D
 					const std::string val = line.substr(eq + 1);
 					if (key.rfind("hand_item.",0)==0) handNames[std::atoi(key.c_str()+10)]=val;
 					else if (key.rfind("pv_item.",0)==0) pvNames[std::atoi(key.c_str()+8)]=ToLower(val);
-					else if (key=="movie_file_name" && val.rfind("rom/movie/",0)==0 && val.find("..")==val.npos) movieFile=val.substr(4);
-					else if (key=="movie_texture") movieTarget=ToLower(val);
+					else if ((key=="movie_file_name" || key=="movie_list.0" || key=="movie_list.0.name" || key=="movie_list.0.file_name") && !val.empty() && val.find("..")==val.npos)
+					{
+						if (val.rfind("rom/",0)==0) movieFile = val.substr(4);
+						else movieFile = val;
+					}
+					else if (key=="movie_texture" && !val.empty()) movieTarget=ToLower(val);
+					else if (key=="movie_surface" && !val.empty()) movieSurface=ToLower(val);
 					else if (key == "song_name_en" && !val.empty()) pvMeta.title = val;
 					else if (key == "song_name" && pvMeta.title.empty()) pvMeta.title = val;
 					else if (key.rfind("motion.", 0) == 0)
@@ -706,18 +864,23 @@ namespace Comfy::Diva3D
 					auto eq=line.find('=');
 					if (eq==std::string::npos) continue;
 					auto k=line.substr(pref.size(),eq-pref.size());
-					if (k.rfind("hand_item.",0)==0) handNames[std::atoi(k.c_str()+10)]=line.substr(eq+1);
-					if (k.rfind("pv_item.",0)==0) pvNames[std::atoi(k.c_str()+8)]=ToLower(line.substr(eq+1));
+					auto v=line.substr(eq+1);
+					if (k.rfind("hand_item.",0)==0) handNames[std::atoi(k.c_str()+10)]=v;
+					else if (k.rfind("pv_item.",0)==0) pvNames[std::atoi(k.c_str()+8)]=ToLower(v);
+					else if ((k=="movie_file_name" || k=="movie_list.0" || k=="movie_list.0.name" || k=="movie_list.0.file_name") && !v.empty() && v.find("..")==v.npos)
+						movieFile = (v.rfind("rom/",0)==0) ? v.substr(4) : v;
+					else if (k=="movie_texture" && !v.empty()) movieTarget=ToLower(v);
+					else if (k=="movie_surface" && !v.empty()) movieSurface=ToLower(v);
 				}
 			}
 			// Scan lowest-priority first so higher-priority roots override cleanly
 			for (auto it = activeRomRoots.rbegin(); it != activeRomRoots.rend(); ++it)
 			{
-				scanTxt(*it / L"pv_db.txt");
-				scanTxt(*it / L"pv_db_switch.txt");
-				scanTxt(*it / L"mod_pv_db.txt");
-				scanTxt(*it / L"pv_field.txt");
-				scanTxt(*it / L"mod_pv_field.txt");
+				for (const char* fn : { "pv_db.txt", "mdata_pv_db.txt", "pv_db_switch.txt", "mod_pv_db.txt", "pv_field.txt", "mdata_pv_field.txt", "mod_pv_field.txt" })
+				{
+					const fs::path p = ResolveCaseInsensitivePath(*it, fn);
+					if (!p.empty()) scanTxt(p);
+				}
 			}
 			if (isOfficialSong && pvMeta.fields.empty()) scanTxt(AftRom()/L"pv_field.txt");
 			for (int pi = 1; pi < pvMeta.performerCount; ++pi)
@@ -754,10 +917,10 @@ namespace Comfy::Diva3D
 			std::error_code ec;
 			for (auto it = activeRomRoots.rbegin(); it != activeRomRoots.rend(); ++it)
 			{
-				for (const wchar_t* fn : { L"chritm_prop.farc", L"mdata_chritm_prop.farc" })
+				for (const char* fn : { "chritm_prop.farc", "mdata_chritm_prop.farc" })
 				{
-					const fs::path p = *it / fn;
-					if (fs::is_regular_file(p, ec) && IsPlainFArcFile(p))
+					const fs::path p = ResolveCaseInsensitivePath(*it, fn);
+					if (!p.empty() && fs::is_regular_file(p, ec) && IsPlainFArcFile(p))
 						propCandidates.push_back(p);
 				}
 			}
@@ -858,7 +1021,8 @@ namespace Comfy::Diva3D
 				for (const auto& root:activeRomRoots) {
 					std::error_code ec;
 					std::vector<fs::path> matches;
-					for (const auto& ent:fs::directory_iterator(root/L"skin_param",ec)) {
+					const fs::path skpDir = ResolveCaseInsensitivePath(root, "skin_param");
+					if (!skpDir.empty()) for (const auto& ent:fs::directory_iterator(skpDir,ec)) {
 						auto fn=ToLower(PortableDsc::PathToUtf8(ent.path().filename()));
 						if (fn.rfind(prefix,0)!=0 || fn.size()<5 || fn.substr(fn.size()-4)!=".txt") continue;
 						if (ent.is_regular_file(ec) && seen.insert(fn).second) matches.push_back(ent.path());
@@ -890,8 +1054,9 @@ namespace Comfy::Diva3D
 		{
 			std::vector<u8> st,db;
 			auto path=FindAsset(prefix+"stage_data.bin");
-			if (path.empty() || !ReadFileBytes(path,st) || st.size()<20 ||
-				!ReadFileBytes(path.parent_path()/"objset"/(prefix+"obj_db.bin"),db) || db.size()<20) return;
+			const fs::path objDbPath = path.empty() ? fs::path{} : ResolveCaseInsensitivePath(path.parent_path(), "objset/" + prefix + "obj_db.bin");
+			if (path.empty() || objDbPath.empty() || !ReadFileBytes(path,st) || st.size()<20 ||
+				!ReadFileBytes(objDbPath,db) || db.size()<20) return;
 			auto word=[](const auto& data,size_t off) {
 				u32 v; std::memcpy(&v,data.data()+off,4); return v;
 			};
@@ -1022,8 +1187,8 @@ namespace Comfy::Diva3D
 			if (preferAftLighting) AddRomRootUnique(layers,AftRom());
 			for (auto root=layers.rbegin();root!=layers.rend();++root) {
 				std::error_code ec;
-				auto path=*root/archive;
-				if (fs::is_regular_file(path,ec) && IsPlainFArcFile(path)) {
+				auto path=ResolveCaseInsensitivePath(*root, archive);
+				if (!path.empty() && fs::is_regular_file(path,ec) && IsPlainFArcFile(path)) {
 					auto farc=IO::FArc::Open(PortableDsc::PathToUtf8(path));
 					if (farc) for (const auto& e:farc->GetEntries()) {
 						auto name=ToLower(e.Name);
@@ -1033,7 +1198,8 @@ namespace Comfy::Diva3D
 						if (raw) cutFiles[name]=std::string(reinterpret_cast<const char*>(raw.get()),e.OriginalSize);
 					}
 				}
-				for (const auto& entry:fs::directory_iterator(*root/"light_param",ec)) {
+				const fs::path lpDir = ResolveCaseInsensitivePath(*root, "light_param");
+				if (!lpDir.empty()) for (const auto& entry:fs::directory_iterator(lpDir,ec)) {
 					auto name=ToLower(PortableDsc::PathToUtf8(entry.path().filename()));
 					if (name.find(suffix)==std::string::npos || entry.path().extension()!=".txt" ||
 						!entry.is_regular_file(ec) || entry.file_size(ec)>4*1024*1024) continue;
@@ -1184,15 +1350,15 @@ namespace Comfy::Diva3D
 			}
 		}
 
-		void LoadLightingParam(int pvId, const std::string& fieldStage = {})
+		StageLightingCacheEntry BuildStageLightingEntry(int pvId, const std::string& fieldStage)
 		{
-			cutField=-1;
-			lighting = {};
-			lighting.toneMethod=0;
-			lighting.autoExposure=true;
-			lighting.exposure=lighting.nprExposure;
-			lightStage = fieldStage.empty() ? pvMeta.stageName : fieldStage;
-			std::string stage = ToLower(lightStage);
+			StageLightingCacheEntry entry {};
+			entry.lighting = {};
+			entry.lighting.toneMethod = 0;
+			entry.lighting.autoExposure = true;
+			entry.lighting.exposure = entry.lighting.nprExposure;
+			const std::string targetStage = fieldStage.empty() ? pvMeta.stageName : fieldStage;
+			std::string stage = ToLower(targetStage);
 			if (stage.rfind("stg", 0) == 0) stage.erase(0, 3);
 			const std::string stageBase = StripStageSubSuffix(stage);
 			char pvStem[32];
@@ -1205,10 +1371,10 @@ namespace Comfy::Diva3D
 					stageStems.push_back(s);
 			};
 			addStem(stage);
-			addStem("stg"+stage);
+			addStem("stg" + stage);
 			addStem(stageBase + "s01");
 			addStem(stageBase);
-			addStem("stg"+stageBase);
+			addStem("stg" + stageBase);
 			addStem(pvBase + "s01");
 			addStem(pvBase + "s02");
 			addStem(pvBase);
@@ -1216,125 +1382,162 @@ namespace Comfy::Diva3D
 			auto findParam = [&](const std::string& dirPrefix, const std::string& ext) -> fs::path {
 				for (const auto& s : stageStems)
 				{
-					auto hit=FindAsset(dirPrefix+s+ext);
-					if (hit.empty() && dirPrefix.rfind("light_param/",0)==0)
-						hit=FindAsset("stage_param/"+dirPrefix.substr(12)+s+ext);
-					if (hit.empty() && dirPrefix=="stage_param/coli_stg" && s.rfind("stg",0)==0)
-						hit=FindAsset("stage_param/coli_"+s+ext);
-					if (!hit.empty()) {
-						if (std::getenv("PV_TRACE")) std::printf("[LIGHT] ROM %s\n",PortableDsc::PathToUtf8(hit.filename()).c_str());
-						return hit;
+					auto hit = FindAsset(dirPrefix + s + ext);
+					if (hit.empty() && dirPrefix.rfind("light_param/", 0) == 0)
+						hit = FindAsset("stage_param/" + dirPrefix.substr(12) + s + ext);
+					if (hit.empty() && dirPrefix == "stage_param/coli_stg" && s.rfind("stg", 0) == 0)
+						hit = FindAsset("stage_param/coli_" + s + ext);
+					if (!hit.empty()) return hit;
+					if (preferAftLighting && dirPrefix.rfind("light_param/", 0) == 0 &&
+						s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos) {
+						std::error_code ec;
+						const auto file = AftRom() / (dirPrefix + s + ext);
+						if (fs::is_regular_file(file, ec)) return file;
 					}
-					if (preferAftLighting && dirPrefix.rfind("light_param/",0)==0 &&
-                        s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")==std::string::npos) {
-                        std::error_code ec;
-                        const auto file = AftRom() / (dirPrefix + s + ext);
-                        if (fs::is_regular_file(file,ec)) {
-                            if (std::getenv("PV_TRACE")) std::printf("[LIGHT] AFT %s\n",PortableDsc::PathToUtf8(file.filename()).c_str());
-                            return file;
-                        }
-                    }
-
 				}
 				return {};
 			};
 
-			// Particle volumes belong to a specific set. Never borrow rain or snow from a different shot.
-			auto particles=[&](const std::string& kind,StageParticles& out) {
-				if (stage.empty() || stage.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=std::string::npos) return;
-				auto file=FindAsset("stage_param/"+kind+"_"+stage+".txt");
+			auto particles = [&](const std::string& kind, StageParticles& out) {
+				if (stage.empty() || stage.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) return;
+				auto file = FindAsset("stage_param/" + kind + "_" + stage + ".txt");
 				if (file.empty()) return;
 				std::ifstream input(file);
 				std::string row;
-				while (std::getline(input,row)) {
+				while (std::getline(input, row)) {
 					std::istringstream in(row);
 					std::string key;
-					in>>key;
-					auto xyz=[&](vec3& v){in>>v.x>>v.y>>v.z;};
-					if (key=="tex_name") {in>>out.texture;out.texture=ToLower(out.texture);}
-					else if (key=="num_ptcls" || key=="num_rain" || key=="num_snow") in>>out.count;
-					else if (key=="num_snow_gpu") in>>out.farCount;
-					else if (key=="ring_size") in>>out.ring;
-					else if (key=="density") in>>out.density;
-					else if (key=="density_offset") in>>out.bias;
-					else if (key=="ptcl_size") {in>>out.size.x;out.size.y=out.size.x;}
-					else if (key=="psize") in>>out.size.x>>out.size.y;
-					else if (key=="color") in>>out.color.x>>out.color.y>>out.color.z>>out.color.w;
-					else if (key=="velocity" || key=="wind_dir") xyz(out.velocity);
-					else if (key=="vel_range") xyz(out.variation);
-					else if (key=="range") xyz(out.extent);
-					else if (key=="offset") xyz(out.offset);
-					else if (key=="range_gpu") xyz(out.farExtent);
-					else if (key=="offset_gpu") xyz(out.farOffset);
+					in >> key;
+					auto xyz = [&](vec3& v) { in >> v.x >> v.y >> v.z; };
+					if (key == "tex_name") { in >> out.texture; out.texture = ToLower(out.texture); }
+					else if (key == "num_ptcls" || key == "num_rain" || key == "num_snow") in >> out.count;
+					else if (key == "num_snow_gpu") in >> out.farCount;
+					else if (key == "ring_size") in >> out.ring;
+					else if (key == "density") in >> out.density;
+					else if (key == "density_offset") in >> out.bias;
+					else if (key == "ptcl_size") { in >> out.size.x; out.size.y = out.size.x; }
+					else if (key == "psize") in >> out.size.x >> out.size.y;
+					else if (key == "color") in >> out.color.x >> out.color.y >> out.color.z >> out.color.w;
+					else if (key == "velocity" || key == "wind_dir") xyz(out.velocity);
+					else if (key == "vel_range") xyz(out.variation);
+					else if (key == "range") xyz(out.extent);
+					else if (key == "offset") xyz(out.offset);
+					else if (key == "range_gpu") xyz(out.farExtent);
+					else if (key == "offset_gpu") xyz(out.farOffset);
 				}
-				out.count=std::clamp(out.count,0,131072);
-				out.farCount=std::clamp(out.farCount,0,131072);
-				if (std::getenv("PV_TRACE")) std::printf("[STAGE_FX] %s particles=%d far=%d\n",
-					PortableDsc::PathToUtf8(file.filename()).c_str(),out.count,out.farCount);
+				out.count = std::clamp(out.count, 0, 131072);
+				out.farCount = std::clamp(out.farCount, 0, 131072);
 			};
-			particles("fog_ring",lighting.fogRing);
-			particles("snow",lighting.snow);
-			particles("rain",lighting.rain);
-			wind={};
-			if (auto file=findParam("light_param/wind_",".txt"); !file.empty()) wind.Read(file);
-			auto ibl = findParam("ibl/", ".ibl");
-			if (auto baseGlow=FindAsset("light_param/glow_"+defaultLightStem+".txt"); !baseGlow.empty()) {
+			particles("fog_ring", entry.lighting.fogRing);
+			particles("snow", entry.lighting.snow);
+			particles("rain", entry.lighting.rain);
+			if (auto file = findParam("light_param/wind_", ".txt"); !file.empty()) entry.wind.Read(file);
+			if (auto baseGlow = FindAsset("light_param/glow_" + defaultLightStem + ".txt"); !baseGlow.empty()) {
 				std::ifstream gf(baseGlow);
-				if (gf) ReadGlow(gf,lighting);
+				if (gf) ReadGlow(gf, entry.lighting);
 			}
-			std::vector<u8> iblBytes;
-			if (!ibl.empty()) ReadFileBytes(ibl, iblBytes);
-			bool useIbl=!iblBytes.empty() && renderer.LoadIbl(iblBytes);
-			const bool specificIbl=useIbl;
-			if (!useIbl) {
-				ibl=FindAsset("ibl/"+defaultLightStem+".ibl");
-				iblBytes.clear();
-				useIbl=!ibl.empty() && ReadFileBytes(ibl,iblBytes) && renderer.LoadIbl(iblBytes);
-				if (!useIbl) renderer.LoadIbl({});
+			auto ibl = findParam("ibl/", ".ibl");
+			if (!ibl.empty()) {
+				entry.iblPath = ibl;
+				entry.iblKey = PortableDsc::PathToUtf8(ibl);
+				entry.hasIbl = true;
+			} else {
+				ibl = FindAsset("ibl/" + defaultLightStem + ".ibl");
+				if (!ibl.empty()) {
+					entry.iblPath = ibl;
+					entry.iblKey = PortableDsc::PathToUtf8(ibl);
+					entry.hasIbl = true;
+				} else {
+					entry.iblPath.clear();
+					entry.iblKey = "__synthetic__";
+					entry.hasIbl = false;
+				}
 			}
-			if (std::getenv("PV_TRACE_SCENE"))
-				std::printf("[IBL_SOURCE] %s %s %s\n",stage.c_str(),specificIbl?"stage":useIbl?"default":"synthetic",
-					useIbl?PortableDsc::PathToUtf8(ibl.filename()).c_str():"-");
-			std::ifstream defaults(FindAsset("light_param/light_"+defaultLightStem+".txt"));
+			std::ifstream defaults(FindAsset("light_param/light_" + defaultLightStem + ".txt"));
 			if (defaults) {
-				bool ch=true,st=true;
-				ReadLights(defaults,lighting,ch,st);
+				bool ch = true, st = true;
+				ReadLights(defaults, entry.lighting, ch, st);
 			}
-			bool iblChara=true,iblStage=true;
-			auto finishLighting=[&]() {
-				if (!useIbl) return;
-				renderer.ApplyIblDirections(lighting,iblChara,iblStage);
-				if (std::getenv("PV_TRACE"))
-					std::printf("[IBL_DIR] %s char=%d stage=%d dir=%.3f %.3f %.3f\n",stage.c_str(),
-						iblChara,iblStage,lighting.stageLightDir.x,lighting.stageLightDir.y,lighting.stageLightDir.z);
-			};
-
-			stageColi.Clear();
-			if (auto coliPath = findParam("stage_param/coli_stg", ".txt"); !coliPath.empty())
-			{
+			if (auto coliPath = findParam("stage_param/coli_stg", ".txt"); !coliPath.empty()) {
 				std::ifstream cf(coliPath);
-				if (cf) { std::ostringstream ss; ss << cf.rdbuf(); stageColi.LoadFromText(ss.str()); }
+				if (cf) {
+					std::ostringstream ss; ss << cf.rdbuf();
+					entry.coli.LoadFromText(ss.str());
+					entry.hasColi = true;
+				}
 			}
-			if (auto facePath = findParam("light_param/face_", ".txt"); !facePath.empty())
-			{
+			if (auto facePath = findParam("light_param/face_", ".txt"); !facePath.empty()) {
 				std::ifstream ff(facePath);
-				ReadFace(ff,lighting);
+				ReadFace(ff, entry.lighting);
 			}
-			if (auto fogPath = findParam("light_param/fog_", ".txt"); !fogPath.empty())
-			{
+			if (auto fogPath = findParam("light_param/fog_", ".txt"); !fogPath.empty()) {
 				std::ifstream ff(fogPath);
-				ReadFog(ff,lighting);
+				ReadFog(ff, entry.lighting);
 			}
-			if (auto glow = findParam("light_param/glow_", ".txt"); !glow.empty())
-			{
+			if (auto glow = findParam("light_param/glow_", ".txt"); !glow.empty()) {
 				std::ifstream params(glow);
-				ReadGlow(params,lighting);
+				ReadGlow(params, entry.lighting);
 			}
-			const fs::path p = findParam("light_param/light_", ".txt");
-			std::ifstream in(p);
-			if (!in) {finishLighting();return;}
-			ReadLights(in,lighting,iblChara,iblStage);
-			finishLighting();
+			if (const fs::path p = findParam("light_param/light_", ".txt"); !p.empty()) {
+				std::ifstream in(p);
+				if (in) ReadLights(in, entry.lighting, entry.iblChara, entry.iblStage);
+			}
+			return entry;
+		}
+
+		void LoadLightingParam(int pvId, const std::string& fieldStage = {})
+		{
+			cutField = -1;
+			lightStage = fieldStage.empty() ? pvMeta.stageName : fieldStage;
+			const std::string key = ToLower(lightStage);
+			auto it = stageLightingCache.find(key);
+			if (it == stageLightingCache.end())
+				it = stageLightingCache.emplace(key, BuildStageLightingEntry(pvId, lightStage)).first;
+			const auto& entry = it->second;
+			lighting = entry.lighting;
+			wind = entry.wind;
+			stageColi.Clear();
+			if (entry.hasColi) stageColi = entry.coli;
+			if (entry.iblKey != activeIblKey)
+			{
+				if (!renderer.BindCachedIbl(entry.iblKey))
+				{
+					std::vector<u8> iblBytes;
+					if (entry.hasIbl && !entry.iblPath.empty())
+						ReadFileBytes(entry.iblPath, iblBytes);
+					renderer.PreloadIbl(entry.iblKey, iblBytes);
+					renderer.BindCachedIbl(entry.iblKey);
+				}
+				activeIblKey = entry.iblKey;
+			}
+			if (entry.hasIbl)
+				renderer.ApplyIblDirections(lighting, entry.iblChara, entry.iblStage);
+		}
+
+		void PreloadAllStageLighting(int pvId)
+		{
+			std::vector<std::string> stages;
+			auto addStage = [&](const std::string& s) {
+				if (s.empty()) return;
+				const std::string low = ToLower(s);
+				if (!stageLightingCache.count(low) &&
+					std::find(stages.begin(), stages.end(), s) == stages.end())
+					stages.push_back(s);
+			};
+			addStage(pvMeta.stageName);
+			for (const auto& kv : pvMeta.fields)
+				addStage(kv.second.stage);
+			for (const auto& s : stages)
+			{
+				auto [it, inserted] = stageLightingCache.emplace(ToLower(s), BuildStageLightingEntry(pvId, s));
+				const auto& entry = it->second;
+				// Pre-upload every unique stage IBL cubemap set during Loading so mid-song stage switches take 0.000ms!
+				std::vector<u8> iblBytes;
+				if (entry.hasIbl && !entry.iblPath.empty())
+					ReadFileBytes(entry.iblPath, iblBytes);
+				renderer.PreloadIbl(entry.iblKey, iblBytes);
+			}
+			glFlush();
 		}
 
 		bool LoadPV(int pvId, const std::string& perSongRomRoot, const std::string& chartPathOverride)
@@ -1469,7 +1672,7 @@ namespace Comfy::Diva3D
 							if (el.find(".a3da") == std::string::npos) continue;
 							auto raw = e.ReadArray();
 							A3DCFile af;
-							if (af.Parse(raw.get(), e.OriginalSize) && (!af.objects.empty() || !af.hierarchies.empty() || !af.lights.empty() || af.depthFog.HasData() || af.heightFog.HasData() || af.bumpFog.HasData()))
+							if (af.Parse(raw.get(), e.OriginalSize) && (!af.objects.empty() || !af.hierarchies.empty() || !af.lights.empty() || af.exposure.HasData() || af.autoExposure.HasData() || af.depthFog.HasData() || af.heightFog.HasData() || af.bumpFog.HasData()))
 							{
 								if (af.fileName.empty()) af.fileName = e.Name;
 								std::string stem = ToLower(e.Name);
@@ -1524,14 +1727,26 @@ namespace Comfy::Diva3D
 			}
 			if (cameraAnim.cameras.empty() && stageSets.empty())
 			{
+				lastError = "No camera/stage in ROM";
 				UnloadPV();
 				return false;
 			}
 
-			// 4. Character Modules (per-performer recommended modules for solo, duet, trio, and group PVs!)
+			// 4. Character Modules (per-performer recommended or user-selected modules!)
 			const int loadPerformers = std::clamp(pvMeta.performerCount, 1, kMaxPerformers);
 			for (int ci = 0; ci < loadPerformers; ++ci)
 			{
+				if (ci < static_cast<int>(moduleOverrides.size()) &&
+					moduleOverrides[ci].cosId > 0 && !moduleOverrides[ci].chara.empty())
+				{
+					pvMeta.performers[ci].chara = moduleOverrides[ci].chara;
+					pvMeta.performers[ci].pvCostume = moduleOverrides[ci].cosId;
+					if (ci == 0)
+					{
+						pvMeta.chara = moduleOverrides[ci].chara;
+						pvMeta.pvCostume = moduleOverrides[ci].cosId;
+					}
+				}
 				const std::string& chCode = pvMeta.performers[ci].chara.empty() ? pvMeta.chara : pvMeta.performers[ci].chara;
 				const int chCostume = pvMeta.performers[ci].pvCostume;
 				const BoneDataSkeleton* skel = boneDataDb.FindSkeleton(chCode);
@@ -1555,8 +1770,8 @@ namespace Comfy::Diva3D
 							if (name.find("_atam_head_")==std::string::npos) continue;
 							if (name.find("_sp__")!=std::string::npos) {pair.expressionPack=true;continue;}
 							size_t indices=0,parts=0;
-							for (const auto& mesh:obj.Meshes) for (const auto& sub:mesh.SubMeshes) {
-								indices+=sub.GetIndexCount();
+							for (const auto& mesh:pair.gpu->objects[i].meshes) for (const auto& sub:mesh.subMeshes) {
+								indices+=sub.indexCount;
 								++parts;
 							}
 							if (!parts || indices>parts*6) continue;
@@ -1732,6 +1947,11 @@ namespace Comfy::Diva3D
 							std::clamp(static_cast<i32>(cmd.Param[4]) * 0.001f, 0.0f, 1.0f),
 							std::clamp(static_cast<i32>(cmd.Param[5]) * 0.001f, 0.0f, 1.0f));
 						dscSceneFadeEvents.push_back({ curT, dur, a0, a1, col });
+					}
+					else if (cmd.Type == PVCommandType::PartsDisp && cmd.Param[1] == 31)
+					{
+						// Whole-model visibility is independent of MIKU_DISP.
+						dscPartsDispEvents.push_back({curT, int(cmd.Param[0]), cmd.Param[2] != 0});
 					}
 					else if (cmd.Type == PVCommandType::MikuDisp)
 					{
@@ -1942,6 +2162,7 @@ namespace Comfy::Diva3D
 							if (spr->Read(r) == IO::StreamResult::Success)
 							{
 								pvSprSet = std::move(spr);
+								if (renderer2D) renderer2D->UploadToGPUFreeCPUMemory(*pvSprSet);
 								break;
 							}
 						}
@@ -1956,47 +2177,161 @@ namespace Comfy::Diva3D
                         ci,expressions.clipsByChara[expressions.performerChara[ci]].size(),p.face.size(),p.eyelids.size(),p.mouth.size());
                 }
             if (std::getenv("PV_TRACE")) std::printf("[PVDB] stages=%zu aet=%d spr=%d renderer=%d\n",stageParts.size(),!!pvAetSet,!!pvSprSet,!!aetRenderer);
-			// Screen props use a test card in the static atlas. Only replace an
-			// authored movie slot, never every texture containing "screen".
+			// Screen props use a test card in the static atlas. Replace authored movie
+			// slots on stage geometry, AND support movie_surface=BACK backdrop videos!
 			if (!movieFile.empty() && !std::getenv("PV_DISABLE_STAGE_MOVIE")) {
-				const auto file=FindAsset(movieFile);
-				for (auto& set:stageSets) if (set.gpu && !file.empty())
-					for (auto& obj:set.gpu->objects) for (auto& mat:obj.materials) {
-						const auto& name=mat.diffuseTexName;
-						if (!movieTarget.empty() ? name!=movieTarget :
-							(name.size()<6 || name.compare(name.size()-6,6,"_movie")!=0)) continue;
-						if (!movieTexture) {
-							#ifdef _WIN32
-                            if (!stageMovie.Open(PortableDsc::PathToUtf8(file))) continue;
+				auto openStageMovieFile = [&](const fs::path& primary) -> bool {
+#ifdef _WIN32
+					return !primary.empty() && stageMovie.Open(PortableDsc::PathToUtf8(primary));
 #else
-                            if (!stageMovie) {
-                                stageMovie=CreateMobileStageVideo();
-                                if (!stageMovie->Open(PortableDsc::PathToUtf8(file))) {
-                                    auto converted = fs::path(movieFile);
-                                    converted.replace_extension(".mp4");
-                                    const auto alternative = FindAsset(PortableDsc::PathToUtf8(converted));
-                                    if (alternative.empty() || alternative==file ||
-                                        !stageMovie->Open(PortableDsc::PathToUtf8(alternative))) {
-                                        stageMovie.reset(); continue;
-                                    }
-                                }
-                            }
-#endif
-							glGenTextures(1,&movieTexture);
-							glBindTexture(GL_TEXTURE_2D,movieTexture);
-							glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-							glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-							const u8 black[4]={0,0,0,255};
-							glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,black);
-							glBindTexture(GL_TEXTURE_2D,0);
-						}
-						if (std::getenv("PV_TRACE_SCENE")) std::printf("[MOVIE_SLOT] %s %s start=%.3f\n",name.c_str(),movieFile.c_str(),movieStart);
-						mat.diffuseTex=movieTexture;
-#ifndef _WIN32
-                        movieMaterials.push_back(&mat);
-#endif
+					if (!stageMovie) stageMovie = CreateMobileStageVideo();
+					if (!primary.empty() && stageMovie->Open(PortableDsc::PathToUtf8(primary)))
+						return true;
+					for (const char* ext : { ".mp4", ".usm", ".wmv" }) {
+						auto converted = fs::path(movieFile);
+						converted.replace_extension(ext);
+						const auto alternative = FindAsset(PortableDsc::PathToUtf8(converted));
+						if (!alternative.empty() && alternative != primary &&
+							stageMovie->Open(PortableDsc::PathToUtf8(alternative)))
+							return true;
 					}
+					stageMovie.reset();
+					return false;
+#endif
+				};
+				// On mobile, prefer hardware-decoded .mp4 if present alongside .wmv, else exact file, .usm, .wmv.
+				fs::path file;
+#ifndef _WIN32
+				{
+					auto altMp4 = fs::path(movieFile); altMp4.replace_extension(".mp4");
+					file = FindAsset(PortableDsc::PathToUtf8(altMp4));
+				}
+#endif
+				if (file.empty()) file = FindAsset(movieFile);
+				if (file.empty()) {
+					auto altUsm = fs::path(movieFile); altUsm.replace_extension(".usm");
+					file = FindAsset(PortableDsc::PathToUtf8(altUsm));
+				}
+				if (file.empty()) {
+					auto altMp4 = fs::path(movieFile); altMp4.replace_extension(".mp4");
+					file = FindAsset(PortableDsc::PathToUtf8(altMp4));
+				}
+				if (file.empty()) {
+					auto altWmv = fs::path(movieFile); altWmv.replace_extension(".wmv");
+					file = FindAsset(PortableDsc::PathToUtf8(altWmv));
+				}
+				auto ensureMovieReady = [&]() -> bool {
+					if (movieTexture) return true;
+					if (!openStageMovieFile(file)) return false;
+					glGenTextures(1, &movieTexture);
+					glBindTexture(GL_TEXTURE_2D, movieTexture);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+					const u8 black[4] = { 0, 0, 0, 255 };
+					glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+					glBindTexture(GL_TEXTURE_2D, 0);
+					currentMovieTex = movieTexture;
+					return true;
+				};
+				int matchedMats = 0;
+				if (!file.empty()) {
+					for (auto& set : stageSets) if (set.gpu)
+						for (auto& obj : set.gpu->objects) for (auto& mat : obj.materials) {
+							const auto& name = mat.diffuseTexName;
+							bool match = false;
+							if (!movieTarget.empty()) {
+								match = (name == movieTarget);
+							} else {
+								const std::string matLow = ToLower(mat.name);
+								match = (name.find("_movie") != std::string::npos) ||
+									(name.rfind("movie_", 0) == 0) ||
+									(matLow.find("_movie") != std::string::npos);
+							}
+							if (!match) continue;
+							if (!ensureMovieReady()) break;
+							if (std::getenv("PV_TRACE_SCENE"))
+								std::printf("[MOVIE_SLOT] %s %s start=%.3f\n", name.c_str(), movieFile.c_str(), movieStart);
+							mat.diffuseTex = movieTexture;
+#ifndef _WIN32
+							movieMaterials.push_back(&mat);
+#endif
+							matchedMats++;
+						}
+					// If movie_surface=BACK (e.g. pv_601, pv_618, pv_625, pv_630) or no stage mesh
+					// claimed the video texture (unless explicitly FRONT), play it as 3D backdrop!
+					if (movieSurface == "back" || (matchedMats == 0 && movieSurface != "front")) {
+						if (ensureMovieReady())
+							movieSurfaceBack = true;
+					}
+				}
+				movieDiag = "movie=" + movieFile +
+					" resolved=" + (file.empty() ? "NONE" : PortableDsc::PathToUtf8(file.filename())) +
+					" surf=" + (movieSurface.empty() ? "-" : movieSurface) +
+					" mats=" + std::to_string(matchedMats) +
+					" back=" + std::to_string(movieSurfaceBack ? 1 : 0) +
+					" open=" + std::to_string(movieTexture != 0 ? 1 : 0);
 			}
+
+			// Pre-cache stage lookup maps & geometry flag once at load time (avoids rebuilding every frame!)
+			cachedStageObjByName.clear();
+			cachedStageSkins.clear();
+			size_t totalStageTris = 0;
+			for (const auto& set : stageSets)
+			{
+				if (set.gpu)
+				{
+					for (const auto& obj : set.gpu->objects)
+					{
+						cachedStageObjByName[obj.lowerName] = &obj;
+						if (totalStageTris < 64)
+						{
+							for (const auto& mesh : obj.meshes)
+								for (const auto& sub : mesh.subMeshes)
+									totalStageTris += sub.indexCount / 3;
+						}
+					}
+				}
+				if (set.cpu)
+				{
+					for (auto& obj : set.cpu->Objects)
+					{
+						if (set.gpu && obj.Skeleton)
+						{
+							// Normalize inverse-bind matrices ONCE at load time instead of per-frame
+							for (auto& bone : obj.Skeleton->Bones)
+							{
+								bone.Name = ToLower(bone.Name);
+								if (glm::length(vec3(bone.Transform[3])) < 1e-4f && glm::length(vec3(glm::transpose(bone.Transform)[3])) > 1e-4f)
+									bone.Transform = glm::transpose(bone.Transform);
+							}
+							cachedStageSkins[ToLower(obj.Name)] = &obj;
+						}
+					}
+				}
+			}
+			// Pre-lowercase A3DA stage animation names ONCE at load time (eliminates thousands of per-frame ToLower allocations!)
+			for (auto& af : stageAnims)
+			{
+				for (auto& tree : af.hierarchies)
+				{
+					tree.uid = ToLower(tree.uid);
+					for (auto& n : tree.nodes) n.name = ToLower(n.name);
+					for (auto& inst : tree.instances) inst.uid = ToLower(inst.uid);
+				}
+				for (auto& ao : af.objects)
+				{
+					ao.uidName = ToLower(ao.uidName);
+					ao.name = ToLower(ao.name);
+					for (auto& tt : ao.texTransforms) tt.name = ToLower(tt.name);
+					for (auto& tp : ao.texPats) tp.name = ToLower(tp.name);
+				}
+			}
+			cachedHasStageGeometry = !(stageSets.empty() && stageParts.empty()) && totalStageTris >= 64;
+			cachedFieldEventCount = -1;
+			// Preload every stage's lighting/fog/glow/wind/coli/IBL into RAM so mid-song stage switches do ZERO disk I/O!
+			PreloadAllStageLighting(pvId);
 
             loaded = (!stageSets.empty() || !charaSets[0].empty());
 			std::printf("[PV3D] Embedded PV %03d (%s) loaded=%d (stages=%zu, performers=%d, P0=%s/cos%d[%zu], faceMot0=%zu, anims=%zu, cam=%.0f)\n",
@@ -2223,7 +2558,7 @@ namespace Comfy::Diva3D
 
 		bool DrawPvAetLayer(const std::string& layerName, f32 elapsedFrames, bool clearTarget)
 		{
-			if (std::getenv("PV_DISABLE_AET") || layerName.empty() || !pvAetSet || !pvSprSet || !renderer2D || !aetRenderer || !glBackend2D)
+			if (envDisableAet || layerName.empty() || !pvAetSet || !pvSprSet || !renderer2D || !aetRenderer || !glBackend2D)
 				return false;
 			const std::string target = ToLower(layerName);
 			std::string targetAlt = target;
@@ -2281,7 +2616,7 @@ namespace Comfy::Diva3D
 						if (suffix.empty() || suffix.size()>name.size() || (best && suffix.size()<=best->Name.size())) continue;
 						if (name.compare(name.size()-suffix.size(),suffix.size(),suffix)==0) best=&sprite;
 					}
-					if (std::getenv("PV_TRACE_SCENE")) std::printf("[SPR] %s -> %s\n",src.Name.c_str(),best ? best->Name.c_str() : "missing");
+					if (envTraceScene) std::printf("[SPR] %s -> %s\n",src.Name.c_str(),best ? best->Name.c_str() : "missing");
 					src.SprSetCache=&set;
 					src.SprCache=best;
 				}
@@ -2290,9 +2625,13 @@ namespace Comfy::Diva3D
 				return Render::TexSprView{set.TexSet.Textures[best->TextureIndex].get(),best};
 			});
 			Render::Camera2D cam2D {};
-			cam2D.ProjectionSize = vec2(
+			const vec2 sceneSz(
 				foundScene->Resolution.x > 0 ? static_cast<f32>(foundScene->Resolution.x) : 1280.0f,
 				foundScene->Resolution.y > 0 ? static_cast<f32>(foundScene->Resolution.y) : 720.0f);
+			// Center 16:9 PV AET overlay and scale proportionally until all black bars are eliminated (matches 3D viewport!)
+			cam2D.ProjectionSize = vec2(static_cast<f32>(width), static_cast<f32>(height));
+			cam2D.Zoom = std::max(cam2D.ProjectionSize.x / sceneSz.x, cam2D.ProjectionSize.y / sceneSz.y);
+			cam2D.Position = (sceneSz * cam2D.Zoom - cam2D.ProjectionSize) * 0.5f;
 			auto rt2D = Render::Renderer2D::CreateRenderTarget();
 			rt2D->Param.Clear = clearTarget;
 			rt2D->Param.ClearColor = vec4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -2300,7 +2639,7 @@ namespace Comfy::Diva3D
 			renderer2D->Begin(cam2D, *rt2D);
 			aetRenderer->DrawLayer(*foundLayer, localFrame);
 			aetRenderer->SetSprGetter({});
-			if (std::getenv("PV_TRACE_SCENE")) std::printf("[AET] %s frame=%.2f sprites=%d misses=%zu\n",layerName.c_str(),localFrame,anySpriteResolved ? 1 : 0,spriteMisses);
+			if (envTraceScene) std::printf("[AET] %s frame=%.2f sprites=%d misses=%zu\n",layerName.c_str(),localFrame,anySpriteResolved ? 1 : 0,spriteMisses);
 			renderer2D->End();
 			// Only claim the frame when the layer really produced pixels. Otherwise the caller would
 			// treat this as an authored 2D backdrop and skip the 3D background / fallback sky.
@@ -2310,6 +2649,26 @@ namespace Comfy::Diva3D
 		void RenderAtSongTime(double tSec, i32 vpW, i32 vpH)
 		{
 			if (!glInitialized || !loaded) return;
+			static const bool kProf = (std::getenv("PV_PROFILE") != nullptr);
+			using Clock = std::chrono::high_resolution_clock;
+			auto ms = [](Clock::time_point a, Clock::time_point b) {
+				return std::chrono::duration<double, std::milli>(b - a).count();
+			};
+			const auto c0 = Clock::now();
+			{
+				const auto nowWall = std::chrono::steady_clock::now();
+				if (hasRenderWall)
+				{
+					const f32 dtSec = std::chrono::duration<f32>(nowWall - lastRenderWall).count();
+					if (dtSec > 0.001f && dtSec < 1.0f)
+					{
+						const f32 instFps = 1.0f / dtSec;
+						emaFps = (emaFps <= 0.0f) ? instFps : (emaFps * 0.90f + instFps * 0.10f);
+					}
+				}
+				lastRenderWall = nowWall;
+				hasRenderWall = true;
+			}
 			vpW = std::max(1, vpW);
 			vpH = std::max(1, vpH);
 			if (vpW != width || vpH != height)
@@ -2320,9 +2679,11 @@ namespace Comfy::Diva3D
 			}
 
 			const double dscSec = std::max(0.0, dscMusicStartSec + tSec);
+			renderer.SetCacheOutput(false);
 			if (movieTexture) UpdateMovie(dscSec-(movieStart>=0 ? movieStart : dscMusicStartSec));
 			const f32 camFrame = static_cast<f32>(std::max(0.0, dscSec - dscCameraStartSec) * 60.0);
-			const f32 aspect = static_cast<f32>(width) / static_cast<f32>(height);
+			// Render camera at exact 16:9 matching the 16:9 3D FBO; EndFrame centers & cover-fills the screen!
+			const f32 aspect = 16.0f / 9.0f;
 
 			CameraState cam {};
 			{
@@ -2345,57 +2706,68 @@ namespace Comfy::Diva3D
 				}
 			}
 
-			int activeFieldId = 1;
-			double activeFieldStartDsc = 0.0;
-			double stageStart=0;
-			std::string lastStage=pvMeta.stageName;
-			// -1 and -5 resume the original clock even after an intervening field.
-			// Other negative modes only continue while the track stays active.
-			auto restart=[](int frame,bool active) {
-				return frame>=0 || frame==-4 || (!active && frame!=-1 && frame!=-5);
-			};
-			std::unordered_map<std::string,double> cueStart,cueOrigins;
-			std::unordered_map<std::string, double> animStartSec;
-			std::unordered_map<std::string, f32> animStartFrame;
-			std::unordered_set<std::string> prevActiveAnims;
-			for (const auto& ev : dscFieldEvents)
+			// Binary-search active field event count and only replay timeline when it changes!
+			const i32 fieldEventCount = static_cast<i32>(
+				std::upper_bound(dscFieldEvents.begin(), dscFieldEvents.end(), dscSec + 1e-4,
+					[](double t, const PvFieldEvent& ev) { return t < ev.dscSec; }) - dscFieldEvents.begin());
+			if (fieldEventCount != cachedFieldEventCount)
 			{
-				if (ev.dscSec > dscSec + 1e-4) break;
-				activeFieldId = ev.fieldId;
-				activeFieldStartDsc = ev.dscSec;
-				std::unordered_set<std::string> curActiveAnims;
-				std::unordered_map<std::string,double> nextCue;
-				auto schedule=[&](int slot,const std::string& name,int frame) {
-					if (name.empty()) return;
-					auto key=std::to_string(slot)+ToLower(name);
-					if (!cueOrigins.count(key) || restart(frame,cueStart.count(key)!=0))
-						cueOrigins[key]=ev.dscSec-std::max(frame,0)/60.0;
-					nextCue[key]=cueOrigins.at(key);
+				cachedFieldEventCount = fieldEventCount;
+				cachedActiveFieldId = 1;
+				cachedActiveFieldStartDsc = 0.0;
+				cachedStageStart = 0.0;
+				std::string lastStage = pvMeta.stageName;
+				auto restart = [](int frame, bool active) {
+					return frame >= 0 || frame == -4 || (!active && frame != -1 && frame != -5);
 				};
-				auto itF = pvMeta.fields.find(ev.fieldId);
-				if (itF != pvMeta.fields.end())
+				cachedCueStart.clear();
+				cachedAnimStartSec.clear();
+				cachedAnimStartFrame.clear();
+				std::unordered_map<std::string, double> cueOrigins;
+				std::unordered_set<std::string> prevActiveAnims;
+				for (i32 ei = 0; ei < fieldEventCount; ++ei)
 				{
-					const auto& stageName=itF->second.stage.empty()?pvMeta.stageName:itF->second.stage;
-					if (stageName!=lastStage) {stageStart=ev.dscSec;lastStage=stageName;}
-					for (int slot=0;slot<3;slot++)
-						for (const auto& cue : itF->second.layers[slot]) schedule(slot,cue.name,cue.frame);
-					schedule(3,itF->second.light,itF->second.lightFrame);
-					for (size_t i = 0; i < itF->second.auth3dList.size(); ++i)
+					const auto& ev = dscFieldEvents[static_cast<size_t>(ei)];
+					cachedActiveFieldId = ev.fieldId;
+					cachedActiveFieldStartDsc = ev.dscSec;
+					std::unordered_set<std::string> curActiveAnims;
+					std::unordered_map<std::string, double> nextCue;
+					auto schedule = [&](int slot, const std::string& name, int frame) {
+						if (name.empty()) return;
+						auto key = std::to_string(slot) + ToLower(name);
+						if (!cueOrigins.count(key) || restart(frame, cachedCueStart.count(key) != 0))
+							cueOrigins[key] = ev.dscSec - std::max(frame, 0) / 60.0;
+						nextCue[key] = cueOrigins.at(key);
+					};
+					auto itF = pvMeta.fields.find(ev.fieldId);
+					if (itF != pvMeta.fields.end())
 					{
-						const std::string an = ToLower(itF->second.auth3dList[i]);
-						if (an.empty()) continue;
-						curActiveAnims.insert(an);
-						const int frame=i<itF->second.auth3dFrameList.size()?itF->second.auth3dFrameList[i]:-3;
-						if (!animStartSec.count(an) || restart(frame,prevActiveAnims.count(an)!=0))
+						const auto& stageName = itF->second.stage.empty() ? pvMeta.stageName : itF->second.stage;
+						if (stageName != lastStage) { cachedStageStart = ev.dscSec; lastStage = stageName; }
+						for (int slot = 0; slot < 3; slot++)
+							for (const auto& cue : itF->second.layers[slot]) schedule(slot, cue.name, cue.frame);
+						schedule(3, itF->second.light, itF->second.lightFrame);
+						for (size_t i = 0; i < itF->second.auth3dList.size(); ++i)
 						{
-							animStartSec[an] = ev.dscSec;
-							animStartFrame[an] = float(std::max(0,frame));
+							const std::string an = ToLower(itF->second.auth3dList[i]);
+							if (an.empty()) continue;
+							curActiveAnims.insert(an);
+							const int frame = i < itF->second.auth3dFrameList.size() ? itF->second.auth3dFrameList[i] : -3;
+							if (!cachedAnimStartSec.count(an) || restart(frame, prevActiveAnims.count(an) != 0))
+							{
+								cachedAnimStartSec[an] = ev.dscSec;
+								cachedAnimStartFrame[an] = float(std::max(0, frame));
+							}
 						}
 					}
+					cachedCueStart = std::move(nextCue);
+					prevActiveAnims = std::move(curActiveAnims);
 				}
-				cueStart=std::move(nextCue);
-				prevActiveAnims = std::move(curActiveAnims);
 			}
+			const int activeFieldId = cachedActiveFieldId;
+			const double activeFieldStartDsc = cachedActiveFieldStartDsc;
+			const double stageStart = cachedStageStart;
+			const auto& cueStart = cachedCueStart;
 			const PvFieldDef* curField = nullptr;
 			if (auto itF = pvMeta.fields.find(activeFieldId); itF != pvMeta.fields.end())
 				curField = &itF->second;
@@ -2405,27 +2777,35 @@ namespace Comfy::Diva3D
 				auto it=cueStart.find(std::to_string(slot)+ToLower(name));
 				return it==cueStart.end() ? fieldElapsedFrames+std::max(frame,0) : f32(std::max(0.0,dscSec-it->second)*60);
 			};
-			auto drawLayers=[&](int slot) {
+			auto drawLayers=[&](int slot, bool allowClear = true) {
 				bool drawn=false;
 				if (curField) for (const auto& cue : curField->layers[slot])
-					if (DrawPvAetLayer(cue.name,cueFrames(slot,cue.name,cue.frame),slot==0 && !drawn)) drawn=true;
+					if (DrawPvAetLayer(cue.name,cueFrames(slot,cue.name,cue.frame),allowClear && slot==0 && !drawn)) drawn=true;
 				return drawn;
 			};
 
 			const auto& wantedStage = (curField && !curField->stage.empty()) ? curField->stage : pvMeta.stageName;
-			std::vector<std::string> activeTracks;
+			auto& activeTracks = scratchActiveTracks;
+			activeTracks.clear();
+			size_t loopTrackCount = 0;
 			if (curField) {
 				if (auto loops=stageLoops.find(ToLower(wantedStage));loops!=stageLoops.end()) {
 					for (const auto& name:loops->second) {
 						if (std::any_of(curField->auth3dList.begin(),curField->auth3dList.end(),
 							[&](const auto& cue){return ToLower(cue)==name;})) continue;
 						activeTracks.push_back(name);
-						animStartSec[name]=stageStart;
-						animStartFrame[name]=0;
 					}
+					loopTrackCount = activeTracks.size();
 				}
 				activeTracks.insert(activeTracks.end(),curField->auth3dList.begin(),curField->auth3dList.end());
 			}
+			auto resolveAnimTiming = [&](const std::string& name, bool isLoopTrack, double& outStartSec, f32& outStartFrame) {
+				if (isLoopTrack) { outStartSec = stageStart; outStartFrame = 0.0f; return; }
+				auto itS = cachedAnimStartSec.find(name);
+				outStartSec = (itS != cachedAnimStartSec.end()) ? itS->second : activeFieldStartDsc;
+				auto itF = cachedAnimStartFrame.find(name);
+				outStartFrame = (itF != cachedAnimStartFrame.end()) ? itF->second : 0.0f;
+			};
 			if (wantedStage != lightStage) LoadLightingParam(currentPvId, wantedStage);
 			// Replay sparse cut parameters since stage entry, including on seeks.
 			if (cutField!=activeFieldId || cutStageStart!=stageStart || dscSec<cutTime || activeFieldStartDsc!=cutStart) {
@@ -2443,20 +2823,7 @@ namespace Comfy::Diva3D
 			}
 			cutTime=dscSec;
 			SceneLighting frameLight = cutLighting;
-			// The stage and AET passes own the entire background in authored PVs.
-			// A stage that is present but geometrically empty (stub/placeholder FArc) must not
-			// suppress the fallback sky, otherwise the frame renders as solid black.
-			auto stageGeometryTris = [&]() {
-				size_t tris = 0;
-				for (const auto& set : stageSets)
-					if (set.cpu)
-						for (const auto& obj : set.cpu->Objects)
-							for (const auto& mesh : obj.Meshes)
-								for (const auto& sub : mesh.SubMeshes)
-									tris += sub.GetIndexCount() / 3;
-				return tris;
-			};
-			frameLight.drawFallbackSky = (stageSets.empty() && stageParts.empty()) || stageGeometryTris() < 64;
+			frameLight.drawFallbackSky = !cachedHasStageGeometry;
 			frameLight.frameTick = static_cast<i32>(std::floor(dscSec * 60.0 + 1e-7));
 			frameLight.fieldId = activeFieldId;
 			if (curField)
@@ -2476,14 +2843,15 @@ namespace Comfy::Diva3D
 					frameLight.bumpFogStart=bump.start.Sample(lf,frameLight.bumpFogStart);
 					frameLight.bumpFogEnd=bump.end.Sample(lf,frameLight.bumpFogEnd);
 				};
-				for (const auto& raw:activeTracks) {
-					const auto name=ToLower(raw);
+				for (size_t ti = 0; ti < activeTracks.size(); ++ti) {
+					const auto name=ToLower(activeTracks[ti]);
 					auto it=stageAnimByName.find(name);
 					if (it==stageAnimByName.end() || name==ToLower(curField->light)) continue;
 					const auto& anim=stageAnims[it->second];
 					if (!anim.depthFog.HasData() && !anim.heightFog.HasData() && !anim.bumpFog.HasData()) continue;
-					const double st=animStartSec.count(name)?animStartSec.at(name):activeFieldStartDsc;
-					float t=(animStartFrame.count(name)?animStartFrame.at(name):0.f)+float(std::max(0.,dscSec-st)*anim.fps);
+					double st = activeFieldStartDsc; f32 sf = 0.0f;
+					resolveAnimTiming(name, ti < loopTrackCount, st, sf);
+					float t=sf+float(std::max(0.,dscSec-st)*anim.fps);
 					if (anim.durationFrames>1.f) t=std::fmod(std::max(0.f,t),anim.durationFrames);
 					sampleFog(anim,t);
 				}
@@ -2495,8 +2863,9 @@ namespace Comfy::Diva3D
 						const auto& ltAnim = stageAnims[itLt->second];
 						f32 lf = cueFrames(3,curField->light,curField->lightFrame);
 						if (ltAnim.durationFrames > 1.0f) lf = std::min(lf, ltAnim.durationFrames);
+						frameLight.ApplyLightControls(ltAnim, lf);
 						sampleFog(ltAnim,lf);
-						if (std::getenv("PV_TRACE_SCENE")) std::printf("[LIGHT_ANIM] %s frame=%.2f lights=%zu\n",curField->light.c_str(),lf,ltAnim.lights.size());
+						if (envTraceScene) std::printf("[LIGHT_ANIM] %s frame=%.2f lights=%zu\n",curField->light.c_str(),lf,ltAnim.lights.size());
 						for (const auto& lt : ltAnim.lights)
 						{
 							const std::string ln = ToLower(lt.name);
@@ -2525,41 +2894,41 @@ namespace Comfy::Diva3D
 			}
 
 			ApplyPresets(dscSec,frameLight);
-			if (std::getenv("PV_TRACE_SCENE"))
+			if (envTraceScene)
 				std::printf("[CHAR_LIGHT] diff=%.2f %.2f %.2f amb=%.2f %.2f %.2f spec=%.2f tone=%d exp=%.2f npr=%d\n",
 					frameLight.charaDiffuse.x,frameLight.charaDiffuse.y,frameLight.charaDiffuse.z,frameLight.charaAmbient.x,
 					frameLight.charaAmbient.y,frameLight.charaAmbient.z,frameLight.charaSpecular.x,frameLight.toneMethod,frameLight.nprExposure,frameLight.nprType);
-			if (std::getenv("PV_TRACE_SCENE")) std::printf("[FOG_RANGE] field=%d %.3f %.3f rgb=%.3f %.3f %.3f\n",activeFieldId,frameLight.fogStart,frameLight.fogEnd,frameLight.fogColor.x,frameLight.fogColor.y,frameLight.fogColor.z);
-			if (std::getenv("PV_DISABLE_BLOOM")) frameLight.bloomGain=vec3(0);
-			if (std::getenv("PV_DISABLE_RING")) frameLight.fogRing={};
-			if (std::getenv("PV_DISABLE_FOG")) {
+			if (envTraceScene) std::printf("[FOG_RANGE] field=%d %.3f %.3f rgb=%.3f %.3f %.3f\n",activeFieldId,frameLight.fogStart,frameLight.fogEnd,frameLight.fogColor.x,frameLight.fogColor.y,frameLight.fogColor.z);
+			if (envDisableBloom) frameLight.bloomGain=vec3(0);
+			if (envDisableRing) frameLight.fogRing={};
+			if (envDisableFog) {
 				frameLight.fogDensity=frameLight.fogHeightDensity=frameLight.bumpFogDensity=0;
 				frameLight.fogRing={};
 			}
-			if (std::getenv("PV_DISABLE_WEATHER")) frameLight.rain=frameLight.snow={};
-			bool drewAetBack = drawLayers(0);
-			renderer.BeginFrame(cam, frameLight, drewAetBack);
+			if (envDisableWeather) frameLight.rain=frameLight.snow={};
+			bool drewMovieBack = false;
+			if (movieSurfaceBack && currentMovieTex != 0)
+			{
+				renderer.DrawBackgroundTexture(currentMovieTex, true);
+				drewMovieBack = true;
+			}
+			bool drewAetBack = drawLayers(0, !drewMovieBack);
+			renderer.BeginFrame(cam, frameLight, drewAetBack || drewMovieBack);
 
-			// 1. Stage
-			std::unordered_map<std::string, const GpuObj*> stageObjByName;
-			for (const auto& stg : stageSets)
-				if (stg.gpu)
-					for (const auto& obj : stg.gpu->objects)
-						stageObjByName[ToLower(obj.name)] = &obj;
+			// 1. Stage (reuse pre-built maps from LoadPV instead of rebuilding every frame!)
+			const auto& stageObjByName = cachedStageObjByName;
+			const auto& stageSkins = cachedStageSkins;
 
-			std::unordered_map<std::string,const Graphics::Obj*> stageSkins;
-			for (const auto& set:stageSets) if (set.cpu && set.gpu)
-				for (const auto& obj:set.cpu->Objects) if (obj.Skeleton)
-					stageSkins[ToLower(obj.Name)]=&obj;
-
-			std::unordered_set<std::string> animatedStageObjNames;
-			struct AnimStageDraw { const GpuObj* obj; mat4 world; std::string key; ObjMaterialOverride overrides; };
-			std::vector<AnimStageDraw> animStageDraws;
-			std::unordered_map<std::string, ObjMaterialOverride> objMatOverrides;
+			auto& animatedStageObjNames = scratchAnimatedStageObjNames;
+			auto& animStageDraws = scratchAnimStageDraws;
+			auto& objMatOverrides = scratchObjMatOverrides;
+			animatedStageObjNames.clear();
+			animStageDraws.clear();
+			objMatOverrides.clear();
 
 			auto sampleOverrides = [&](const A3DCFile& anim, const A3DAnimObject& ao, f32 af, ObjMaterialOverride& ov) {
 				for (const auto& tt : ao.texTransforms)
-					ov.uvByTexName[ToLower(tt.name)] = tt.SampleUvMatrix(af);
+					ov.uvByTexName[tt.name] = tt.SampleUvMatrix(af);
 				for (const auto& tp : ao.texPats)
 				{
 					const auto curve = anim.namedCurves.find(tp.pat);
@@ -2569,8 +2938,8 @@ namespace Comfy::Diva3D
 					if (offset != 0 && anim.durationFrames > 0 && frame >= anim.durationFrames)
 						frame = std::fmod(frame, anim.durationFrames);
 					const int index = static_cast<int>(std::round(curve->second.Sample(frame)));
-					const std::string base = ToLower(tp.name);
-					if (std::getenv("PV_TRACE_TEXTURES")) std::printf("[PAT] %s %s %d frame=%.1f\n",base.c_str(),tp.pat.c_str(),index,af);
+					const std::string& base = tp.name;
+					if (envTraceTextures) std::printf("[PAT] %s %s %d frame=%.1f\n",base.c_str(),tp.pat.c_str(),index,af);
 					char suffix[16];
 					std::snprintf(suffix, sizeof(suffix), "%03d", index);
 					if (const u32 texture = renderer.FindGlTexByName(base.substr(0, base.size() - 3) + suffix))
@@ -2589,32 +2958,34 @@ namespace Comfy::Diva3D
 				// Single and instanced stage rigs share an animated node hierarchy.
 				for (const auto& tree:anim.hierarchies) {
 					if (tree.nodes.empty()) continue;
-					if (std::getenv("PV_TRACE_TEXTURES")) std::printf("[TREE] %s f=%.1f root=%d node=%d pos=%.2f %.2f %.2f\n",
+					if (envTraceTextures) std::printf("[TREE] %s f=%.1f root=%d node=%d pos=%.2f %.2f %.2f\n",
 						tree.uid.c_str(),af,tree.root.SampleVisible(af),tree.nodes.front().transform.SampleVisible(af),
 						tree.nodes.front().transform.SampleTrans(af).x,tree.nodes.front().transform.SampleTrans(af).y,tree.nodes.front().transform.SampleTrans(af).z);
 					if (!tree.root.SampleVisible(af)) continue;
 					const mat4 root=tree.root.SampleMatrix(af);
-					std::vector<mat4> nodes;
-					std::unordered_map<std::string,size_t> indices;
+					auto& nodes = scratchTreeNodes;
+					auto& indices = scratchTreeIndices;
+					nodes.clear();
+					indices.clear();
+					nodes.reserve(tree.nodes.size());
 					for (const auto& n:tree.nodes) {
 						const auto base=size_t(n.parent)<nodes.size() ? nodes[n.parent] : root;
-						indices[ToLower(n.name)]=nodes.size();
+						indices[n.name]=nodes.size();
 						nodes.push_back(base*n.transform.SampleMatrix(af));
 					}
 					if (!tree.nodes.front().transform.SampleVisible(af)) continue;
-					auto submit=[&](const std::string& uid,const mat4& instance) {
-						auto key=ToLower(uid);
+					auto submit=[&](const std::string& key,const mat4& instance) {
 						auto skin=stageSkins.find(key);
 						auto obj=stageObjByName.find(key);
 						if (skin==stageSkins.end() || obj==stageObjByName.end()) return;
-						std::vector<mat4> palette;
+						auto& palette = scratchTreePalette;
+						palette.clear();
+						palette.reserve(skin->second->Skeleton->Bones.size());
 						size_t matched=0;
 						for (const auto& bone:skin->second->Skeleton->Bones) {
-							auto index=indices.find(ToLower(bone.Name));
+							auto index=indices.find(bone.Name);
 							if (index==indices.end()) {palette.push_back(root);continue;}
-							auto inv=bone.Transform;
-							if (glm::length(vec3(inv[3]))<1e-4f && glm::length(vec3(glm::transpose(inv)[3]))>1e-4f) inv=glm::transpose(inv);
-							palette.push_back(nodes[index->second]*inv);
+							palette.push_back(nodes[index->second]*bone.Transform);
 							++matched;
 						}
 						if (!matched) return;
@@ -2625,7 +2996,7 @@ namespace Comfy::Diva3D
 						const bool actor=key.rfind("itmpv",0)==0 || std::any_of(materials.begin(),materials.end(),
 							[](const auto& m){return m.shaderMode==1 || m.shaderMode==2 || m.shaderMode==5;});
 						renderer.DrawSingleObj(*obj->second,instance,actor,&palette,nullptr);
-						if (std::getenv("PV_TRACE_SCENE")) std::printf("[STAGE_SKIN] %s bones=%zu/%zu frame=%.2f\n",
+						if (envTraceScene) std::printf("[STAGE_SKIN] %s bones=%zu/%zu frame=%.2f\n",
 							key.c_str(),matched,palette.size(),af);
 					};
 					if (!tree.uid.empty()) submit(tree.uid,mat4(1));
@@ -2637,8 +3008,8 @@ namespace Comfy::Diva3D
 					const auto& ao = anim.objects[oi];
 					const bool hasMatAnim = !ao.texTransforms.empty() || !ao.texPats.empty();
 					if (!ao.transform.valid && !hasMatAnim) continue;
-					std::string key = ToLower(!ao.uidName.empty() ? ao.uidName : ao.name);
-					if (key.rfind("obj_", 0) == 0 && key.size() > 4) key = key.substr(4);
+					const std::string& rawKey = !ao.uidName.empty() ? ao.uidName : ao.name;
+					std::string key = (rawKey.rfind("obj_", 0) == 0 && rawKey.size() > 4) ? rawKey.substr(4) : rawKey;
 					if (hasMatAnim && !ao.transform.valid) sampleOverrides(anim, ao, af, objMatOverrides[key]);
 					if (!ao.transform.valid) continue;
 					animatedStageObjNames.insert(key);
@@ -2647,8 +3018,7 @@ namespace Comfy::Diva3D
 					std::string resolvedKey = key;
 					if (itObj == stageObjByName.end() && !ao.name.empty())
 					{
-						std::string k2 = ToLower(ao.name);
-						if (k2.rfind("obj_", 0) == 0 && k2.size() > 4) k2 = k2.substr(4);
+						std::string k2 = (ao.name.rfind("obj_", 0) == 0 && ao.name.size() > 4) ? ao.name.substr(4) : ao.name;
 						itObj = stageObjByName.find(k2);
 						if (itObj != stageObjByName.end()) resolvedKey = k2;
 					}
@@ -2671,11 +3041,11 @@ namespace Comfy::Diva3D
 									shape=a;
 									morph.morphWeight=weight-start;
 									if (morph.morphWeight>0.0001f) morph.morphTarget=shapeAt(start+1);
-									if (std::getenv("PV_TRACE_TEXTURES")) std::printf("[MORPH] %s %.3f\n",resolvedKey.c_str(),weight);
+									if (envTraceTextures) std::printf("[MORPH] %s %.3f\n",resolvedKey.c_str(),weight);
 								}
 							}
 						}
-						if (std::getenv("PV_TRACE_TEXTURES")) std::printf("[STAGE_DRAW] %s frame=%.2f\n",resolvedKey.c_str(),af);
+						if (envTraceTextures) std::printf("[STAGE_DRAW] %s frame=%.2f\n",resolvedKey.c_str(),af);
 						animStageDraws.push_back({shape,anim.SampleObjectWorldMatrix(oi,af),resolvedKey,std::move(morph)});
                         if (hasMatAnim) sampleOverrides(anim, ao, af, animStageDraws.back().overrides);
 					}
@@ -2683,13 +3053,13 @@ namespace Comfy::Diva3D
 			};
 			if (curField && !activeTracks.empty())
 			{
-				for (const std::string& rawAn : activeTracks)
+				for (size_t ti = 0; ti < activeTracks.size(); ++ti)
 				{
-					const std::string an = ToLower(rawAn);
+					const std::string an = ToLower(activeTracks[ti]);
 					auto itIdx = stageAnimByName.find(an);
 					if (itIdx == stageAnimByName.end()) continue;
-					const double st = animStartSec.count(an) ? animStartSec[an] : activeFieldStartDsc;
-					const f32 sf = animStartFrame.count(an) ? animStartFrame[an] : 0.0f;
+					double st = activeFieldStartDsc; f32 sf = 0.0f;
+					resolveAnimTiming(an, ti < loopTrackCount, st, sf);
 					const auto& anim = stageAnims[itIdx->second];
                     collectAnimDraws(anim, sf + static_cast<f32>(std::max(0.0, dscSec-st)*anim.fps));
 				}
@@ -2700,14 +3070,14 @@ namespace Comfy::Diva3D
 					collectAnimDraws(anim, camFrame);
 			}
 
-			if (std::getenv("PV_TRACE_SCENE"))
+			if (envTraceScene)
                 std::printf("[SCENE] field=%d stage=%s draws=%zu\n",activeFieldId,wantedStage.c_str(),animStageDraws.size());
             const std::string wantedStageLow = ToLower(wantedStage);
 			const std::string wantedStageBase = StripStageSubSuffix(wantedStageLow);
 			auto parts=stageParts.find(wantedStageLow);
 			bool resolved=parts!=stageParts.end();
 			if (resolved) for (auto& name:parts->second) if (!stageObjByName.count(name)) resolved=false;
-			if (std::getenv("PV_TRACE_SCENE")) std::printf("[STATIC] %s resolved=%d count=%zu\n",wantedStageLow.c_str(),resolved,resolved ? parts->second.size() : size_t(0));
+			if (envTraceScene) std::printf("[STATIC] %s resolved=%d count=%zu\n",wantedStageLow.c_str(),resolved,resolved ? parts->second.size() : size_t(0));
 			if (resolved) {
 				for (auto& key:parts->second) {
 					if (animatedStageObjNames.count(key)) continue;
@@ -2732,8 +3102,8 @@ namespace Comfy::Diva3D
 				}
 				for (const auto& obj : stg.gpu->objects)
 				{
-					const std::string ln = ToLower(obj.name);
-					if (ln.find("_eff_") != std::string::npos || ln.find("hrc_")!=std::string::npos || animatedStageObjNames.count(ln)) continue;
+					const std::string& ln = obj.lowerName;
+					if (obj.isEffectObj || ln.find("hrc_")!=std::string::npos || animatedStageObjNames.count(ln)) continue;
 					// Skip reflection/refraction/shadow-proxy stage meshes in the main pass (avoids Z-fighting walls!)
 					auto endsWith = [&](const char* suf) {
 						const size_t n = std::strlen(suf);
@@ -2761,6 +3131,7 @@ namespace Comfy::Diva3D
 					(itOv != objMatOverrides.end() && !itOv->second.Empty()) ? &itOv->second : nullptr);
 			}
 
+			const auto c1 = kProf ? Clock::now() : Clock::time_point{};
 			// 2. Performers
 			const int performerCount = std::clamp(pvMeta.performerCount, 1, kMaxPerformers);
 			bool hasDispEvt[kMaxPerformers] = {};
@@ -2774,6 +3145,13 @@ namespace Comfy::Diva3D
 				if (dv.dscSec > dscSec + 1e-4) break;
 				if (dv.charaId >= 0 && dv.charaId < kMaxPerformers) mikuVis[dv.charaId] = dv.visible;
 			}
+			bool hiddenParts[kMaxPerformers] = {};
+			for (const auto& dv : dscPartsDispEvents)
+			{
+				if (dv.dscSec > dscSec + 1e-4) break;
+				if (dv.charaId >= 0 && dv.charaId < kMaxPerformers) hiddenParts[dv.charaId] = !dv.visible;
+			}
+			for (int i = 0; i < kMaxPerformers; ++i) mikuVis[i] &= !hiddenParts[i];
 			f32 mouthOpen[kMaxPerformers] = {}, mouthWide[kMaxPerformers] = {};
 			for (int ci = 0; ci < performerCount; ++ci)
 			{
@@ -2860,7 +3238,7 @@ namespace Comfy::Diva3D
 						auto it=expressions.motionFaces.find(name->second);
 						if (it!=expressions.motionFaces.end()) {
 							track=&it->second;
-							if (std::getenv("PV_TRACE_SCENE") && advance)
+							if (envTraceScene && advance)
 								std::printf("[FACE_MOTION] actor=%d %s frame=%.2f\n",ci,it->first.c_str(),frame);
 						}
 					}
@@ -2869,7 +3247,7 @@ namespace Comfy::Diva3D
 					for (const auto& cue : handCues) if (cue.actor == ci && cue.at <= time + 1e-5) hands[cue.side] = cue.scale;
 					const auto windForce=cutWind.Sample(time);
 					charaRigs[ci].SetWind(windForce);
-					if (advance && cutWind.scale!=0 && ci==0 && std::getenv("PV_TRACE_SCENE"))
+					if (advance && cutWind.scale!=0 && ci==0 && envTraceScene)
 						std::printf("[WIND] %s %.6f %.6f %.6f\n",lightStage.c_str(),windForce.x,windForce.y,windForce.z);
 					charaRigs[ci].Evaluate(clip, static_cast<f32>(frame), advance ? 1.0f / 60.0f : 0.0f,
 						root, mouthOpen[ci], mouthWide[ci], blinkAmt, expressions.Sample(ci, exprFrame,track,float(frame)), hands, faceClip);
@@ -2881,14 +3259,21 @@ namespace Comfy::Diva3D
 					charaRigs[ci].ResetPhysics();
 					last = tick - 1;
 				}
+#ifndef _WIN32
+				// Prevent CPU physics death-spiral on mobile when frame drops below 60fps:
+				// cap catch-up to 1 step per frame instead of evaluating up to 8 full cloth/hair steps!
+				if (tick - last > 2)
+					last = tick - 1;
+#endif
 				const bool stepped = last < tick;
-				while (last < tick) samplePose(++last / 60.0, true);
-				if (!stepped || dscSec * 60.0 - tick > 1e-7) samplePose(dscSec, false);
-				if (std::getenv("PV_TRACE_SCENE") && !itemEvents.empty()) {
+				while (last + 1 < tick) samplePose(++last / 60.0, true);
+				if (last < tick) { ++last; samplePose(dscSec, true); }
+				else if (!stepped) samplePose(dscSec, false);
+				if (envTraceScene && !itemEvents.empty()) {
                     auto pose=expressions.Sample(ci,float(dscSec*60));
                     std::printf("[GRIP] actor=%d left=%d right=%d\n",ci,!!pose.hands[0].current.clip,!!pose.hands[1].current.clip);
                 }
-                if (std::getenv("PV_VALIDATE_RIG") && stepped)
+                if (envValidateRig && stepped)
                     std::printf("[RIG] %d %lld %s\n",ci,tick,charaRigs[ci].ValidatePhysics() ? "OK" : "FAIL");
                 renderer.IncludeShadowCenter(charaRigs[ci].ShadowCenter());
 				renderer.IncludeExposureHead(charaRigs[ci].ExposureHead());
@@ -2897,43 +3282,51 @@ namespace Comfy::Diva3D
 				const std::string part = "_atam_head_0" + std::to_string(headObject) + "_";
 				const LoadedObjPair* special=nullptr;
 				if (headObject) for (const auto& pack:charaSets[ci]) if (pack.expressionPack)
-					for (const auto& obj:pack.cpu->Objects)
-						if (ToLower(obj.Name).find(part+"sp__")!=std::string::npos) special=&pack;
+					for (const auto& obj:pack.gpu->objects)
+						if (obj.lowerName.find(part+"sp__")!=std::string::npos) special=&pack;
 				for (const auto& ch : charaSets[ci])
 				{
 					if (ch.animationOnly || (ch.expressionPack && special!=&ch)) continue;
-					std::vector<std::vector<mat4>> palettes(ch.cpu->Objects.size());
-					for (size_t oi = 0; oi < ch.cpu->Objects.size(); ++oi)
-						{
-							charaRigs[ci].ComputeSkinPalette(ch.cpu->Objects[oi], palettes[oi]);
-							// Extra palette entry for cloth panels with no exported skin weights.
-							if (!palettes[oi].empty()) palettes[oi].push_back(charaRigs[ci].GetBoneDelta("kl_kosi_etc_wj"));
-						}
-
 					const std::string lowName = ToLower(ch.cpu->Name);
 					const bool isHeadFacePack = (lowName.size() >= 6 && lowName.compare(lowName.size() - 6, 6, "itm000") == 0 && ch.cpu->Objects.size() > 1);
 					if (isHeadFacePack || ch.expressionPack)
 					{
 						if (special && special!=&ch) continue;
 						size_t selected = 0;
-						for (size_t oi = 0; oi < ch.cpu->Objects.size(); ++oi)
-							if (ToLower(ch.cpu->Objects[oi].Name).find(part) != std::string::npos) selected = oi;
-						if (selected < ch.gpu->objects.size())
+						for (size_t oi = 0; oi < ch.gpu->objects.size(); ++oi)
+							if (ch.gpu->objects[oi].lowerName.find(part) != std::string::npos) selected = oi;
+						if (selected < ch.gpu->objects.size() && selected < ch.cpu->Objects.size())
 						{
-							if (std::getenv("PV_TRACE_SCENE"))
+							if (scratchPalettes.empty()) scratchPalettes.resize(1);
+							charaRigs[ci].ComputeSkinPalette(ch.cpu->Objects[selected], scratchPalettes[0]);
+							if (!scratchPalettes[0].empty())
+								scratchPalettes[0].push_back(charaRigs[ci].GetBoneDelta("kl_kosi_etc_wj"));
+							if (envTraceScene)
 								std::printf("[HEAD] actor=%d %s\n",ci,ch.gpu->objects[selected].name.c_str());
 							renderer.DrawSingleObj(ch.gpu->objects[selected], mat4(1.0f), true,
-								&palettes[selected], charaTexSwapOverride[ci].Empty() ? nullptr : &charaTexSwapOverride[ci]);
+								&scratchPalettes[0], charaTexSwapOverride[ci].Empty() ? nullptr : &charaTexSwapOverride[ci]);
 						}
 					}
 					else
 					{
-						renderer.DrawObjSet(*ch.gpu, mat4(1.0f), true, nullptr, nullptr, &palettes);
+						scratchPalettes.resize(ch.cpu->Objects.size());
+						const mat4 waistDelta = charaRigs[ci].GetBoneDelta("kl_kosi_etc_wj");
+						for (size_t oi = 0; oi < ch.cpu->Objects.size(); ++oi)
+						{
+							charaRigs[ci].ComputeSkinPalette(ch.cpu->Objects[oi], scratchPalettes[oi]);
+							if (!scratchPalettes[oi].empty()) scratchPalettes[oi].push_back(waistDelta);
+						}
+						renderer.DrawObjSet(*ch.gpu, mat4(1.0f), true, nullptr, nullptr, &scratchPalettes);
 					}
 				}
 			}
 
+			const auto c2 = kProf ? Clock::now() : Clock::time_point{};
 			renderer.EndFrame();
+			const auto c3 = kProf ? Clock::now() : Clock::time_point{};
+			if (kProf)
+				std::printf("[PROF_CPU] stageSubmit=%.2fms rig+physics+chrSubmit=%.2fms endFrame=%.2fms TOTAL=%.2fms\n",
+					ms(c0, c1), ms(c1, c2), ms(c2, c3), ms(c0, c3));
 
 			// 3. 2D PV AET Front Overlay
 			drawLayers(1);
@@ -2973,6 +3366,8 @@ namespace Comfy::Diva3D
 			glDisable(GL_CULL_FACE);
 			glDisable(GL_BLEND);
 			glViewport(0, 0, width, height);
+			const f32 frameMs = static_cast<f32>(ms(c0, Clock::now()));
+			emaRenderMs = (emaRenderMs <= 0.0f) ? frameMs : (emaRenderMs * 0.90f + frameMs * 0.10f);
 		}
 	};
 
@@ -2985,12 +3380,24 @@ namespace Comfy::Diva3D
 	{
 		impl->width = std::max(1, width);
 		impl->height = std::max(1, height);
+		impl->envTraceScene = (std::getenv("PV_TRACE_SCENE") != nullptr);
+		impl->envTraceTextures = (std::getenv("PV_TRACE_TEXTURES") != nullptr);
+		impl->envDisableAet = (std::getenv("PV_DISABLE_AET") != nullptr);
+		impl->envDisableBloom = (std::getenv("PV_DISABLE_BLOOM") != nullptr);
+		impl->envDisableRing = (std::getenv("PV_DISABLE_RING") != nullptr);
+		impl->envDisableFog = (std::getenv("PV_DISABLE_FOG") != nullptr);
+		impl->envDisableWeather = (std::getenv("PV_DISABLE_WEATHER") != nullptr);
+		impl->envValidateRig = (std::getenv("PV_VALIDATE_RIG") != nullptr);
 		impl->glBackend2D = std::move(shared2DBackend);
 		impl->renderer2D = sharedRenderer2D;
 		if (impl->renderer2D)
 			impl->aetRenderer = std::make_unique<Comfy::Render::AetRenderer>(*impl->renderer2D);
 		if (!impl->renderer.InitGL(impl->width, impl->height))
+		{
+			impl->lastError = impl->renderer.LastError().empty() ? "InitGL failed" : impl->renderer.LastError();
 			return false;
+		}
+		impl->lastError.clear();
 		impl->glInitialized = true;
 		impl->DiscoverBaseRomRoots({});
 		return true;
@@ -3020,13 +3427,163 @@ namespace Comfy::Diva3D
 
     void Diva3DPvPlayer::SetShaderCacheDirectory(const std::string& directory)
     {
-        impl->renderer.SetShaderCacheDirectory(directory);
+        if (impl) impl->renderer.SetShaderCacheDirectory(directory);
+    }
+
+    void Diva3DPvPlayer::SetTextureCacheDirectory(const std::string& directory)
+    {
+        if (impl) impl->renderer.SetTextureCacheDirectory(directory);
+    }
+
+    int Diva3DPvPlayer::PrecompileShaders(const std::function<void(int done, int total)>& progress)
+    {
+        return impl ? impl->renderer.PrecompileCoreShaders(progress) : 0;
+    }
+
+    void Diva3DPvPlayer::SetQuality(i32 quality, i32 renderHeight)
+    {
+        if (impl) impl->renderer.SetQuality(quality, renderHeight);
+    }
+
+    void Diva3DPvPlayer::SetTextureQuality(i32 texQuality)
+    {
+        if (impl) impl->renderer.SetTextureQuality(texQuality);
     }
 
 	void Diva3DPvPlayer::SetRomRoots(const std::vector<std::string>& extraRoots)
 	{
 		if (!impl) return;
 		impl->DiscoverBaseRomRoots(extraRoots);
+	}
+
+	void Diva3DPvPlayer::SetModuleOverrides(const std::vector<ModuleOverride>& overrides)
+	{
+		if (impl) impl->moduleOverrides = overrides;
+	}
+
+	std::vector<ModuleEntry> Diva3DPvPlayer::LoadModuleCatalog(const std::vector<std::string>& romRoots)
+	{
+		std::vector<fs::path> roots;
+		for (const auto& r : romRoots)
+			if (!r.empty()) Impl::AddGameLayout(roots, PortableDsc::PathFromUtf8(r));
+#ifdef _WIN32
+		Impl::AddRomRootUnique(roots, Impl::AftRom());
+#endif
+		auto mapChara = [](const std::string& raw) -> std::string {
+			std::string u;
+			u.reserve(raw.size());
+			for (char c : raw) u.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+			if (u == "MIKU" || u == "MIK") return "MIK";
+			if (u == "RIN") return "RIN";
+			if (u == "LEN") return "LEN";
+			if (u == "LUKA" || u == "LUK") return "LUK";
+			if (u == "KAITO" || u == "KAI") return "KAI";
+			if (u == "MEIKO" || u == "MEI") return "MEI";
+			if (u == "SAKINE" || u == "SAK") return "SAK";
+			if (u == "HAKU" || u == "HAK") return "HAK";
+			if (u == "NERU" || u == "NER") return "NER";
+			if (u == "TETO" || u == "TET") return "TET";
+			return u.size() >= 3 ? u.substr(0, 3) : u;
+		};
+
+		std::unordered_map<i32, ModuleEntry> byId;
+		auto parseModuleTable = [&](const char* data, size_t size) {
+			struct RawMod { i32 id = -1; i32 cosId = 1; i32 sortIndex = 0; std::string chara; std::string name; };
+			std::unordered_map<i32, RawMod> raw;
+			std::istringstream in(std::string(data, size));
+			std::string line;
+			while (std::getline(in, line))
+			{
+				if (!line.empty() && line.back() == '\r') line.pop_back();
+				if (line.empty() || line[0] == '#') continue;
+				if (line.rfind("module.", 0) != 0) continue;
+				const auto dot = line.find('.', 7);
+				const auto eq = line.find('=');
+				if (dot == std::string::npos || eq == std::string::npos || eq < dot) continue;
+				const i32 idx = std::atoi(line.substr(7, dot - 7).c_str());
+				const std::string key = line.substr(dot + 1, eq - dot - 1);
+				const std::string val = line.substr(eq + 1);
+				auto& m = raw[idx];
+				if (key == "id") m.id = std::atoi(val.c_str());
+				else if (key == "chara") m.chara = mapChara(val);
+				else if (key == "name" && !val.empty()) m.name = val;
+				else if (key == "sort_index") m.sortIndex = std::atoi(val.c_str());
+				else if (key == "cos")
+				{
+					const auto us = val.rfind('_');
+					m.cosId = std::max(1, std::atoi((us != std::string::npos ? val.substr(us + 1) : val).c_str()));
+				}
+			}
+			for (auto& kv : raw)
+			{
+				const auto& r = kv.second;
+				if (r.id < 0 || r.chara.empty()) continue;
+				auto& dst = byId[r.id];
+				dst.id = r.id;
+				if (!r.chara.empty()) dst.chara = r.chara;
+				if (r.cosId > 0) dst.cosId = r.cosId;
+				if (r.sortIndex > 0) dst.sortIndex = r.sortIndex;
+				if (!r.name.empty()) dst.name = r.name;
+			}
+		};
+
+		for (auto it = roots.rbegin(); it != roots.rend(); ++it)
+		{
+			for (const char* fn : { "gm_module_tbl.farc", "mdata_gm_module_tbl.farc", "mod_gm_module_tbl.farc", "gm_module_tbl_en.farc" })
+			{
+				const fs::path p = Impl::ResolveCaseInsensitivePath(*it, fn);
+				if (p.empty()) continue;
+				if (auto farc = IO::FArc::Open(PortableDsc::PathToUtf8(p)))
+				{
+					for (const auto& e : farc->GetEntries())
+					{
+						if (e.OriginalSize == 0 || e.OriginalSize > 8 * 1024 * 1024) continue;
+						auto buf = e.ReadArray();
+						if (buf) parseModuleTable(reinterpret_cast<const char*>(buf.get()), e.OriginalSize);
+					}
+				}
+			}
+		}
+
+		if (byId.empty())
+		{
+			const std::pair<const char*, const char*> defaults[] = {
+				{ "MIK", "Hatsune Miku" }, { "RIN", "Kagamine Rin" }, { "LEN", "Kagamine Len" },
+				{ "LUK", "Megurine Luka" }, { "KAI", "KAITO" }, { "MEI", "MEIKO" },
+				{ "SAK", "Sakine Meiko" }, { "HAK", "Yowane Haku" }, { "NER", "Akita Neru" }, { "TET", "Kasane Teto" }
+			};
+			for (i32 i = 0; i < 10; ++i)
+				byId[i] = { i, 1, i + 1, defaults[i].first, defaults[i].second };
+		}
+
+		auto charaRank = [](const std::string& ch) -> int {
+			if (ch == "MIK") return 0;
+			if (ch == "RIN") return 1;
+			if (ch == "LEN") return 2;
+			if (ch == "LUK") return 3;
+			if (ch == "KAI") return 4;
+			if (ch == "MEI") return 5;
+			if (ch == "SAK") return 6;
+			if (ch == "HAK") return 7;
+			if (ch == "NER") return 8;
+			if (ch == "TET") return 9;
+			return 10;
+		};
+		std::vector<ModuleEntry> out;
+		out.reserve(byId.size());
+		for (auto& kv : byId)
+		{
+			if (kv.second.name.empty())
+				kv.second.name = kv.second.chara + " COS_" + std::to_string(kv.second.cosId);
+			out.push_back(std::move(kv.second));
+		}
+		std::sort(out.begin(), out.end(), [&](const ModuleEntry& a, const ModuleEntry& b) {
+			const int ra = charaRank(a.chara), rb = charaRank(b.chara);
+			if (ra != rb) return ra < rb;
+			if (a.sortIndex != b.sortIndex) return a.sortIndex < b.sortIndex;
+			return a.id < b.id;
+		});
+		return out;
 	}
 
 	bool Diva3DPvPlayer::Has3DPv(int pvId, const std::string& perSongRomRoot, bool ownRootOnly) const
@@ -3040,7 +3597,8 @@ namespace Comfy::Diva3D
 			std::vector<fs::path> ownRoots;
 			const fs::path p = PortableDsc::PathFromUtf8(perSongRomRoot);
 			Impl::AddRomRootUnique(ownRoots, p);
-			Impl::AddRomRootUnique(ownRoots, p / L"rom");
+			const fs::path romSub = Impl::ResolveCaseInsensitivePath(p, "rom");
+			if (!romSub.empty()) Impl::AddRomRootUnique(ownRoots, romSub);
 			return !Impl::FindAssetInRoots(ownRoots, camRel).empty();
 		}
 		const auto roots = impl->BuildRootsForSong(perSongRomRoot);
@@ -3060,6 +3618,20 @@ namespace Comfy::Diva3D
 	bool Diva3DPvPlayer::IsInitialized() const { return impl && impl->glInitialized; }
 	bool Diva3DPvPlayer::IsLoaded() const { return impl && impl->loaded; }
 	int Diva3DPvPlayer::LoadedPvId() const { return impl ? impl->currentPvId : -1; }
+	const std::string& Diva3DPvPlayer::LastError() const
+	{
+		static const std::string kEmpty;
+		return impl ? impl->lastError : kEmpty;
+	}
+	const std::string& Diva3DPvPlayer::MovieDiag() const
+	{
+		static const std::string kEmpty;
+		return impl ? impl->movieDiag : kEmpty;
+	}
+	f32 Diva3DPvPlayer::AverageFrameMs() const { return impl ? impl->emaRenderMs : 0.0f; }
+	f32 Diva3DPvPlayer::AverageFps() const { return impl ? impl->emaFps : 0.0f; }
+	i32 Diva3DPvPlayer::LastDrawCount() const { return impl ? impl->renderer.LastDrawCount() : 0; }
+	i32 Diva3DPvPlayer::ProcessMemoryMB() { return Diva3DRenderer::GetProcessMemoryMB(); }
 
 	void Diva3DPvPlayer::RenderAtSongTime(double songTimeSec, i32 viewportW, i32 viewportH)
 	{

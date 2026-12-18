@@ -22,6 +22,91 @@ int main(int argc, char** argv)
     using namespace Comfy;
     using namespace Comfy::PortableDsc;
     if (argc < 2) return 2;
+    if (std::string(argv[1]) == "--module-inspect" && argc >= 4) {
+        SetDevRomRoot(argv[2]);
+        SetAssetLanguage(AssetLanguage::English);
+        const std::string outPrefix = argv[3];
+        // 1. Dump exact AET transforms/children for aet_nswgam_custom.bin
+        if (auto aet = IO::File::Load<Graphics::Aet::AetSet>("dev_rom/2d/aet_nswgam_custom.bin")) {
+            if (!aet->GetScenes().empty()) {
+                const auto scene = aet->GetScenes().front();
+                auto dumpLayer = [&](const char* name) {
+                    const auto l = scene->FindLayer(name);
+                    if (!l) { std::printf("LAYER %s: MISSING\n", name); return; }
+                    const frame_t fr = l->FindMarkerFrame("st_lp").value_or(l->FindMarkerFrame("ed_in").value_or(10.0f));
+                    std::printf("LAYER %s (end=%.1f st_in=%.1f ed_in=%.1f st_lp=%.1f ed_lp=%.1f use=%.1f):\n",
+                        name, l->EndFrame,
+                        l->FindMarkerFrame("st_in").value_or(-1.0f),
+                        l->FindMarkerFrame("ed_in").value_or(-1.0f),
+                        l->FindMarkerFrame("st_lp").value_or(-1.0f),
+                        l->FindMarkerFrame("ed_lp").value_or(-1.0f), fr);
+                    Graphics::Aet::Util::ObjCache cache;
+                    Graphics::Aet::Util::GetAddObjectsAt(cache, *l, fr);
+                    for (const auto& o : cache) {
+                        std::printf("  obj %-34s pos=(%.1f,%.1f) sc=(%.2f,%.2f) op=%.2f sz=(%d,%d) vis=%d\n",
+                            o.SourceLayer->GetName().c_str(),
+                            o.Transform.Position.x, o.Transform.Position.y,
+                            o.Transform.Scale.x, o.Transform.Scale.y, o.Transform.Opacity,
+                            o.Video ? o.Video->Size.x : 0, o.Video ? o.Video->Size.y : 0, (int)o.IsVisible);
+                    }
+                };
+                for (const char* ln : { "bg_image_01", "mdl_chara_list_loop", "choice_list_loop",
+                    "choice_list_mdl_base_f", "choice_list_mdl_base_t_sel", "choice_list_mdl_base_f_sel",
+                    "info_song", "info_set", "info_set_2", "info_custom", "info_vp",
+                    "name_plate_module", "chara_vocal", "chara_guest_01", "filter_txt_all" })
+                    dumpLayer(ln);
+            }
+        }
+        // 2. Render ModuleSelect & SongSelect PNGs
+        auto software = std::make_shared<SoftwareRender2DBackend>();
+        Render::Renderer2D renderer;
+        SetRenderer2DBackend(renderer, software);
+        Studio::Editor::TargetRenderHelper helper;
+        helper.SetGameTheme(Studio::Editor::GameTheme::PS4FutureTone);
+        if (!WaitTargetRenderHelperLoaded(helper, renderer)) { std::fprintf(stderr, "WaitLoaded failed\n"); return 1; }
+        auto rt = Render::Renderer2D::CreateRenderTarget();
+        rt->Param.Resolution = ivec2(1920, 1080);
+        rt->Param.Clear = true;
+        Render::Camera2D camera;
+        camera.ProjectionSize = vec2(1920, 1080);
+        RenderFrontendData data;
+        data.showMobileNav = true;
+        data.showAlphabetTabs = true;
+        data.animElapsed = 1.5;
+        data.selectionElapsed = 1.5;
+        data.moduleSongTitle = "Abnormality Dancin Girl";
+        data.modulePerformerCount = 2;
+        data.modulePerformerSlot = 0;
+        data.moduleCharaFilter = 1; // Miku
+        data.recommendedModules[0] = { "MIK", 1, 1, "Hatsune Miku" };
+        data.selectedModules[0] = { "MIK", 1, 1, "Hatsune Miku" };
+        data.recommendedModules[1] = { "RIN", 1, 14, "Kagamine Rin" };
+        data.selectedModules[1] = { "RIN", 1, 14, "Kagamine Rin" };
+        for (int i = 0; i < 15; ++i) {
+            data.moduleCatalog.push_back({ i + 1, i + 1, "MIK", "Module " + std::to_string(i + 1) });
+            data.filteredModuleIndices.push_back(i);
+        }
+        data.moduleCursor = 4;
+        data.mode = FrontendMode::ModuleSelect;
+        renderer.Begin(camera, *rt);
+        DrawFrontendUI(renderer, helper, data);
+        renderer.End();
+        software->SavePNG(outPrefix + "_module.png");
+
+        SongSelectorEntry s;
+        s.pvId = 96; s.difficulty = 3; s.displayTitle = "Abnormality Dancin Girl"; s.hasRecord = true;
+        s.bestScore = 482310; s.bestPercent = 96.42; s.clearRank = 4; s.isFavorite = true;
+        for (int d = 0; d < 5; ++d) { s.availableDifficulties[d] = true; s.ratings[d] = 7.5f + d * 0.5f; }
+        data.songs.push_back(s);
+        data.selectedFavorite = true;
+        data.mode = FrontendMode::SongSelect;
+        renderer.Begin(camera, *rt);
+        DrawFrontendUI(renderer, helper, data);
+        renderer.End();
+        software->SavePNG(outPrefix + "_songselect.png");
+        std::printf("Saved %s_module.png and %s_songselect.png\n", outPrefix.c_str(), outPrefix.c_str());
+        return 0;
+    }
     if ((std::string(argv[1]) == "--mod" || std::string(argv[1]) == "--mod-list") && argc > 2) {
         std::string root = argv[2];
         if (std::string(argv[1]) == "--mod-list") {

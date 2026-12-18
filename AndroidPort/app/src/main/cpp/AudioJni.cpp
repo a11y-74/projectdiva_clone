@@ -10,15 +10,21 @@ namespace
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_org_comfy_port_ButtonSoundPlayer_create(JNIEnv*, jobject, jint rate, jint burst)
+Java_org_comfy_port_ButtonSoundPlayer_create(JNIEnv*, jobject, jint rate, jint burst, jboolean captureSafe)
 {
     try
     {
-        auto out = std::make_unique<NativeAudio>(rate, burst);
+        auto out = std::make_unique<NativeAudio>(rate, burst, captureSafe == JNI_TRUE);
         if (!out->Open()) return 0;
         return reinterpret_cast<jlong>(out.release());
     }
     catch (...) { return 0; }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_comfy_port_ButtonSoundPlayer_setCaptureSafe(JNIEnv*, jobject, jlong handle, jboolean enabled)
+{
+    if (auto* out = Get(handle)) out->SetCaptureSafe(enabled == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT jlong JNICALL

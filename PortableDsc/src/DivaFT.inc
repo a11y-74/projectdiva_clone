@@ -352,16 +352,8 @@ void apply_stage_shadow(sampler2D shadow0_tex,
     in const vec3 texcoord_shadow0, in const vec3 texcoord_shadow1,
     inout vec4 diff, inout vec4 spec) {
     if (SHADER_FLAGS_NUM_SHADOWMAP == 0) {
-        vec4 shadow = vec4(1.0);
-        vec3 p = texcoord_shadow0;
-        if (all(greaterThan(p,vec3(0.0))) && all(lessThan(p,vec3(1.0)))) {
-            vec2 pixel = 1.0 / vec2(textureSize(shadow_depth_tex, 0));
-            float visible = 0.0;
-            for (int y=-1; y<=1; ++y)
-                for (int x=-1; x<=1; ++x)
-                    visible += step(p.z,texture(shadow_depth_tex,p.xy + vec2(x,y)*pixel*1.5).r);
-            shadow.rgb = vec3(visible/9.0);
-        }
+        vec4 shadow = get_shadow_stage(shadow0_tex,
+            shadow_depth_tex, texcoord_shadow0);
 
         spec *= shadow;
         diff *= g_shadow_ambient1 * shadow + g_shadow_ambient;
@@ -1417,16 +1409,8 @@ void apply_stage_shadow(sampler2D shadow0_tex,
     in const vec3 texcoord_shadow0, in const vec3 texcoord_shadow1,
     inout vec4 diff, inout vec4 spec) {
     if (SHADER_FLAGS_NUM_SHADOWMAP == 0) {
-        vec4 shadow = vec4(1.0);
-        vec3 p = texcoord_shadow0;
-        if (all(greaterThan(p,vec3(0.0))) && all(lessThan(p,vec3(1.0)))) {
-            vec2 pixel = 1.0 / vec2(textureSize(shadow_depth_tex, 0));
-            float visible = 0.0;
-            for (int y=-1; y<=1; ++y)
-                for (int x=-1; x<=1; ++x)
-                    visible += step(p.z,texture(shadow_depth_tex,p.xy + vec2(x,y)*pixel*1.5).r);
-            shadow.rgb = vec3(visible/9.0);
-        }
+        vec4 shadow = get_shadow_stage(shadow0_tex,
+            shadow_depth_tex, texcoord_shadow0);
 
         spec *= shadow;
         diff *= g_shadow_ambient1 * shadow + g_shadow_ambient;
@@ -10433,8 +10417,6 @@ static const char ft52[] = R"FTGL(#version 430 core
 
 layout(binding = 0) uniform sampler2D g_diffuse;
 layout(binding = 2) uniform sampler2D g_normal;
-layout(binding = 3) uniform sampler2D g_specular;
-layout(binding = 10) uniform samplerCube g_gloss;
 layout(binding = 4) uniform sampler2D g_transparency;
 layout(binding = 19) uniform sampler2D g_shadow_depth0;
 #ifndef COMMON_SHADER
@@ -10844,7 +10826,7 @@ void main() {
     col_dark += col_edge;
     col_light += col_edge;
 
-    float col_mix = pow(clamp(dot(normal, normalize(g_light_chara_dir.xyz)), 0.0, 1.0), 0.3) * lc.y;
+    float col_mix = pow(clamp(dot(normal, normalize(vec3(0.6, 1.0, 0.3))), 0.0, 1.0), 0.3) * lc.y;
     vec3 col = mix(col_dark, col_light, col_mix);
 
     vec3 diff = g_light_env_chara_diffuse.rgb;
@@ -10862,20 +10844,7 @@ void main() {
         col = mix(col, amb, aniso_mix * aniso_mix_coef);
     }
 
-
-    // Restore the material's specular texture and a second strand lobe in NPR lighting.
-    vec3 light = normalize(g_light_chara_dir.xyz);
-    vec3 halfVector = normalize(eye + light);
-    vec3 strand = normalize(frg_aniso_tangent + normal*0.18);
-    float strandDot = dot(strand,halfVector);
-    float band = pow(max(0.0,1.0-strandDot*strandDot),34.0);
-    float rim = pow(1.0-clamp(dot(eye,normal),0.0,1.0),3.0);
-    vec3 mask = SHADER_FLAGS_TEX_SPECULAR!=0 ? texture(g_specular,frg_texcoord.xy).rgb : vec3(0.35);
-    vec3 reflection = textureLod(g_gloss,vec4(reflect(-eye,normal),0.0)*g_normal_tangent_transforms,0.0).rgb;
-    float facing = clamp(dot(normal,light)*0.7+0.3,0.0,1.0);
-    col += mask * (reflection*(0.075+0.18*rim)+g_light_env_chara_specular.rgb*band*facing*0.46)
-        * (0.25+0.75*lc.z);
-    result.rgb = apply_fog_chara(col,frg_fog_color.rgb,frg_texcoord_shadow0.w);
+    result.rgb = col;
     result.a = col0.a;
 }
 )FTGL";
@@ -12106,16 +12075,8 @@ void apply_stage_shadow(sampler2D shadow0_tex,
     in const vec3 texcoord_shadow0, in const vec3 texcoord_shadow1,
     inout vec4 diff, inout vec4 spec) {
     if (SHADER_FLAGS_NUM_SHADOWMAP == 0) {
-        vec4 shadow = vec4(1.0);
-        vec3 p = texcoord_shadow0;
-        if (all(greaterThan(p,vec3(0.0))) && all(lessThan(p,vec3(1.0)))) {
-            vec2 pixel = 1.0 / vec2(textureSize(shadow_depth_tex, 0));
-            float visible = 0.0;
-            for (int y=-1; y<=1; ++y)
-                for (int x=-1; x<=1; ++x)
-                    visible += step(p.z,texture(shadow_depth_tex,p.xy + vec2(x,y)*pixel*1.5).r);
-            shadow.rgb = vec3(visible/9.0);
-        }
+        vec4 shadow = get_shadow_stage(shadow0_tex,
+            shadow_depth_tex, texcoord_shadow0);
 
         spec *= shadow;
         diff *= g_shadow_ambient1 * shadow + g_shadow_ambient;
@@ -19231,9 +19192,6 @@ void main() {
     spec_ratio.rgb += g_texture_specular_offset.rgb;
 
     diff += ibl_spec * spec_ratio.rgb;
-    vec3 h = normalize(org_eye + g_light_chara_dir.xyz);
-    float highlight = pow(clamp(dot(org_normal,h),0.0,1.0),64.0);
-    diff += g_light_env_chara_specular.rgb * (0.23 * lc.z * highlight);
 
     result.rgb = apply_fog_chara(diff, frg_fog_color.rgb, frg_texcoord_shadow0.w);
 }
@@ -21570,9 +21528,9 @@ void main() {
 
     if (spec > 0.99) {
         vec3 tone_curve = vec3(0.0);
-
-        if (SHADER_FLAGS_TONE_CURVE == 1)
-            tone_curve = get_tone_curve(org_normal);
+        // Missing!
+        //if (SHADER_FLAGS_TONE_CURVE == 1)
+        //    tone_curve = get_tone_curve(org_normal);
         diff += tone_curve;
     }
 
@@ -22299,16 +22257,8 @@ void apply_stage_shadow(sampler2D shadow0_tex,
     in const vec3 texcoord_shadow0, in const vec3 texcoord_shadow1,
     inout vec4 diff, inout vec4 spec) {
     if (SHADER_FLAGS_NUM_SHADOWMAP == 0) {
-        vec4 shadow = vec4(1.0);
-        vec3 p = texcoord_shadow0;
-        if (all(greaterThan(p,vec3(0.0))) && all(lessThan(p,vec3(1.0)))) {
-            vec2 pixel = 1.0 / vec2(textureSize(shadow_depth_tex, 0));
-            float visible = 0.0;
-            for (int y=-1; y<=1; ++y)
-                for (int x=-1; x<=1; ++x)
-                    visible += step(p.z,texture(shadow_depth_tex,p.xy + vec2(x,y)*pixel*1.5).r);
-            shadow.rgb = vec3(visible/9.0);
-        }
+        vec4 shadow = get_shadow_stage(shadow0_tex,
+            shadow_depth_tex, texcoord_shadow0);
 
         spec *= shadow;
         diff *= g_shadow_ambient1 * shadow + g_shadow_ambient;
@@ -24312,24 +24262,11 @@ void main() {
     #elif YCC_EXPONENT_DEF
         vec3 ybr;
         ybr.y = dot(sum.rgb, to_ybr);
-        if (g_texcoord_transforms[0].z > 0.0) {
-            float y = ybr.y * frg_exposure.x;
-            float excess = max(y - 1.35, 0.0);
-            float mapped = min(y, 1.35) + 2.4 * excess / (2.4 + excess);
-            if (excess > 0.0) {
-                sum.rgb *= mapped / y;
-                ybr.y *= mapped / y;
-            }
-        }
         ybr.xz = sum.rb - ybr.y;
         col.yx = texture(g_tone_map, vec2(ybr.y * frg_exposure.y, 0.0)).yw;
         col.xz = col.x * frg_exposure.x * ybr.xz;
         res.rb = col.xz + col.y;
         res.g = dot(col.rgb, to_rgb);
-        if (g_texcoord_transforms[0].z > 0.0) {
-            vec3 excess = max(res.rgb - 0.84, vec3(0.0));
-            res.rgb = min(res.rgb, vec3(0.84)) + 0.16 * excess / (0.16 + excess);
-        }
     #else
         res.rgb = sum.rgb;
     #endif

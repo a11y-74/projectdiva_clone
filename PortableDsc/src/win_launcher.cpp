@@ -260,23 +260,77 @@ namespace
 		bool hasSongAudio = false;
 		bool showVideo = true;
 		bool enable3d = true;
+		int quality3d = 1;
+		int textureQuality = 2; // 0=Low(512), 1=Medium(1024), 2=High(2048), 3=Max(4096)
 		int videoScaling = 0;
+		int renderHeight = -1; // -1 = Auto (follows 3D quality preset)
+		int windowHeight = 720;
+		inline static constexpr int heights[] = {0, 540, 720, 900, 1080, 1440, 2160};
+		inline static constexpr int renderHeights[] = {-1, 0, 540, 720, 900, 1080, 1440, 2160};
+
+		static bool ValidHeight(int h) {
+			return std::find(std::begin(heights), std::end(heights), h) != std::end(heights);
+		}
+
+		static bool ValidRenderHeight(int h) {
+			return std::find(std::begin(renderHeights), std::end(renderHeights), h) != std::end(renderHeights);
+		}
+
+		static int StepHeight(int h, int dir) {
+			const int count = int(std::size(heights));
+			const int index = int(std::find(std::begin(heights), std::end(heights), h) - std::begin(heights));
+			return heights[(index + count + (dir < 0 ? -1 : 1)) % count];
+		}
+
+		static int StepRenderHeight(int h, int dir) {
+			const int count = int(std::size(renderHeights));
+			const auto it = std::find(std::begin(renderHeights), std::end(renderHeights), h);
+			const int index = (it == std::end(renderHeights)) ? 0 : int(it - std::begin(renderHeights));
+			return renderHeights[(index + count + (dir < 0 ? -1 : 1)) % count];
+		}
+
+		void ApplyWindowSize(int dir) {
+			MONITORINFO monitor { sizeof(MONITORINFO) };
+			if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+			const RECT work = monitor.rcWork;
+			// Skip sizes whose frame would extend beyond this monitor's work area.
+			while (windowHeight > 0) {
+				RECT box {0, 0, windowHeight * 16 / 9, windowHeight};
+				AdjustWindowRectEx(&box, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_ACCEPTFILES);
+				const int w = box.right - box.left, h = box.bottom - box.top;
+				if (w <= work.right - work.left && h <= work.bottom - work.top) {
+					if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+					SetWindowPos(hwnd, nullptr, (work.left + work.right - w) / 2,
+						(work.top + work.bottom - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+					return;
+				}
+				windowHeight = dir ? StepHeight(windowHeight, dir) : 0;
+			}
+			ShowWindow(hwnd, SW_MAXIMIZE);
+		}
 
 		void LoadRendererSettings()
 		{
 			std::ifstream input(ExeDir() / L"video.cfg");
-			int enabled = 1, scaling = 0;
+			int enabled = 1, scaling = 0, q = 1;
 			if (input >> enabled >> scaling) {
 				enable3d = enabled != 0;
 				videoScaling = std::clamp(scaling, 0, 2);
+				if (input >> q) quality3d = std::clamp(q, 0, 2);
+				int h;
+				if (input >> h && ValidRenderHeight(h)) renderHeight = h;
+				if (input >> h && ValidHeight(h)) windowHeight = h;
 			}
+			pv3dPlayer.SetQuality(quality3d, renderHeight);
+			pv3dPlayer.SetTextureQuality(textureQuality);
 		}
 
-		void ApplyRendererSettings() const
+		void ApplyRendererSettings()
 		{
+			pv3dPlayer.SetQuality(quality3d, renderHeight);
+			pv3dPlayer.SetTextureQuality(textureQuality);
 			std::ofstream output(ExeDir() / L"video.cfg");
-			output << int(enable3d) << ' ' << videoScaling << '\n';
-
+			output << int(enable3d) << ' ' << videoScaling << ' ' << quality3d << ' ' << renderHeight << ' ' << windowHeight << '\n';
 		}
 		bool autoplay = false;
 		bool vocalActive = true;
@@ -378,6 +432,7 @@ namespace
 			ps.pause.language = uiLanguage;
 			ps.autoplay = autoplay;
 			ps.noFail = modifiers.noFail;
+			ps.textureQuality = textureQuality;
 			settingsStore.Save(ps);
 		}
 
@@ -389,6 +444,7 @@ namespace
 			ps.pause = globalSettings;
 			ps.autoplay = autoplay;
 			ps.noFail = modifiers.noFail;
+			ps.textureQuality = textureQuality;
 			if (!settingsStore.Load(ps))
 				return;
 			globalSettings = ps.pause;
@@ -396,10 +452,10 @@ namespace
 			modifiers.noFail = ps.noFail;
 			autoplay = ps.autoplay;
 			gameTheme = ps.theme;
+			textureQuality = std::clamp(ps.textureQuality, 0, 3);
+			pv3dPlayer.SetTextureQuality(textureQuality);
 			if (renderHelper)
 				renderHelper->SetGameTheme(gameTheme);
-			if (ps.language != uiLanguage)
-				SetUiLanguage(ps.language);
 			SyncGlobalVolumes();
 			ApplyCustomization();
 		}
@@ -847,6 +903,10 @@ namespace
 			data.settings = globalSettings;
             data.rendererOptions = true;
             data.enable3d = enable3d;
+            data.quality3d = quality3d;
+            data.textureQuality = textureQuality;
+            data.renderHeight = renderHeight;
+            data.windowHeight = windowHeight;
             data.videoScaling = videoScaling;
             for (const auto& root : modRoots) data.mountLabels.push_back(PathToUtf8(PathFromUtf8(root).filename()));
 			data.animElapsed = frontendAnimElapsed;
@@ -1684,9 +1744,15 @@ namespace
 		{
             if (row >= 7) {
                 if (row == 7) enable3d = !enable3d;
-                else if (row == 8) videoScaling = (videoScaling + (dir < 0 ? 2 : 1)) % 3;
+                else if (row == 8) quality3d = (quality3d + (dir < 0 ? 2 : 1)) % 3;
+                else if (row == 9) renderHeight = StepRenderHeight(renderHeight, dir);
+                else if (row == 10) {
+                    windowHeight = StepHeight(windowHeight, dir);
+                    ApplyWindowSize(dir);
+                }
+                else if (row == 11) videoScaling = (videoScaling + (dir < 0 ? 2 : 1)) % 3;
                 else {
-                    const int index = row - 9;
+                    const int index = row - 12;
                     const int destination = index + (dir < 0 ? -1 : 1);
                     if (index >= 0 && index < int(modRoots.size()) && destination >= 0 && destination < int(modRoots.size())) {
                         std::swap(modRoots[index], modRoots[destination]);
@@ -1700,8 +1766,10 @@ namespace
 
 			switch (row)
 			{
-			case 0: // Language EN <-> JP
-				SetUiLanguage(uiLanguage == UiLanguage::English ? UiLanguage::Japanese : UiLanguage::English);
+			case 0: // Texture Quality: Low(512) / Medium(1024) / High(2048) / Max(4096)
+				textureQuality = (textureQuality + (dir < 0 ? 3 : 1)) % 4;
+				pv3dPlayer.SetTextureQuality(textureQuality);
+				SaveSettings();
 				TriggerUiSfx("se_ft_sys_vp_change_01");
 				break;
 			case 1: // Control Mode: Standard (PS4 FT) -> Tap Mode -> Classic Pads
@@ -1923,15 +1991,16 @@ namespace
 
 			if (appScreen == AppScreen::Options)
 			{
+				const int optionCount = 12 + std::max(2, int(modRoots.size()));
 				switch (vk)
 				{
 				case VK_UP: case 'W':
-					optionCursor = (optionCursor + 13) % 14;
+					optionCursor = (optionCursor + optionCount - 1) % optionCount;
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_sys_select_01");
 					break;
 				case VK_DOWN: case 'S':
-					optionCursor = (optionCursor + 1) % 14;
+					optionCursor = (optionCursor + 1) % optionCount;
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_sys_select_01");
 					break;
@@ -2115,6 +2184,11 @@ namespace
 				} else {
 					ActivateMainMenu(hit.index);
 				}
+				break;
+			case FrontendHitKind::OptionPage:
+				optionCursor = (optionCursor >= 7) ? 0 : 7;
+				frontendSelectionElapsed = 0.0;
+				TriggerUiSfx("se_ft_sys_select_01");
 				break;
 			case FrontendHitKind::Option:
 				// 1st click selects the row; arrows (< / >) on the selected row change its value.
@@ -2742,12 +2816,32 @@ int main(int argc, char**)
 	const std::string argVideo = positional.size() > 3 ? positional[3] : std::string();
 	if (wargv) LocalFree(wargv);
 
+	// Always ensure local assets/ and mods/ directories exist next to the executable on launch.
+	{
+		std::error_code dirEc;
+		const fs::path exeDir = ExeDir();
+		fs::create_directories(exeDir / L"assets", dirEc);
+		dirEc.clear();
+		fs::create_directories(exeDir / L"mods", dirEc);
+	}
+
 	LauncherApp app;
 	app.bypassLoadingScreen = smokeGuiOnly;
 	app.settingsStore.SetPath(WideToUtf8((ExeDir() / L"settings.cfg").wstring()));
 	const auto packagedMounts = ExeDir() / L"mods" / L"mounts.txt";
 	std::vector<fs::path> mountFiles {ExeDir() / L"mods.txt", ExeDir().parent_path() / L"mods.txt"};
 	if (fs::is_regular_file(packagedMounts)) mountFiles = {packagedMounts};
+	auto normalizeModRoot = [](const fs::path& p) -> fs::path {
+		std::error_code ec;
+		const fs::path nested = p / L"rom";
+		if (fs::is_directory(nested, ec) &&
+			(fs::is_regular_file(nested / L"stage_data.bin", ec) ||
+			 fs::is_regular_file(nested / L"pv_db.txt", ec) ||
+			 fs::is_regular_file(nested / L"mod_pv_db.txt", ec) ||
+			 fs::is_regular_file(nested / L"pv_db_switch.txt", ec)))
+			return nested;
+		return p;
+	};
 	for (const auto& config : mountFiles) {
 		std::istringstream lines(IO::File::ReadAllText(WideToUtf8(config.wstring())));
 		std::string line;
@@ -2757,10 +2851,26 @@ int main(int argc, char**)
 			if (begin == line.npos || line[begin] == '#') continue;
 			line = line.substr(begin, line.find_last_not_of(" \t\r") - begin + 1);
 			const auto root = PathFromUtf8(line);
-			app.modRoots.push_back(PathToUtf8(root.is_absolute() ? root : config.parent_path() / root));
+			const auto resolved = normalizeModRoot(root.is_absolute() ? root : config.parent_path() / root);
+			app.modRoots.push_back(PathToUtf8(resolved));
 		}
 	}
-	app.modRoots.insert(app.modRoots.end(), modArguments.begin(), modArguments.end());
+	for (const auto& argMod : modArguments)
+		app.modRoots.push_back(PathToUtf8(normalizeModRoot(PathFromUtf8(argMod))));
+	if (app.modRoots.empty())
+	{
+		std::error_code ec;
+		const fs::path modsDir = ExeDir() / L"mods";
+		if (fs::is_directory(modsDir, ec))
+		{
+			std::vector<fs::path> subdirs;
+			for (const auto& entry : fs::directory_iterator(modsDir, ec))
+				if (entry.is_directory(ec)) subdirs.push_back(entry.path());
+			std::sort(subdirs.begin(), subdirs.end());
+			for (const auto& dir : subdirs)
+				app.modRoots.push_back(PathToUtf8(normalizeModRoot(dir)));
+		}
+	}
 	app.devRomDir = FindDevRomDir(argDevRom);
 	if (app.devRomDir.empty())
 	{
@@ -2803,7 +2913,7 @@ int main(int argc, char**)
 	app.LoadCustomSfxOverrides();
 
 	const std::string initialChart = FindDefaultChart(argChart);
-	if (initialChart.empty())
+	if (initialChart.empty() && app.modRoots.empty())
 	{
 		if (!selfTestOnly)
 			MessageBoxW(nullptr, L"No .dsc chart found in chart/ or AndroidPort/app/src/main/assets/.", L"Project Diva Future Tone", MB_ICONERROR);
@@ -2920,7 +3030,7 @@ int main(int argc, char**)
 		nullptr, nullptr, hInst, &app);
 	if (!app.hwnd) return 1;
 	app.LoadRendererSettings();
-	app.ApplyRendererSettings();
+	if (!smokeGuiOnly) app.ApplyWindowSize(0);
 
 	app.hdc = GetDC(app.hwnd);
 	PIXELFORMATDESCRIPTOR pfd {};
@@ -2966,7 +3076,7 @@ int main(int argc, char**)
 
 	using PFNWGLSWAPINTERVALEXTPROC = BOOL(WINAPI*)(int);
 	if (auto wglSwapInterval = reinterpret_cast<PFNWGLSWAPINTERVALEXTPROC>(wglGetProcAddress("wglSwapIntervalEXT")))
-		wglSwapInterval(1);
+		wglSwapInterval(0);
 
 	app.glBackend = std::make_shared<DesktopGlRender2DBackend>();
 	if (!app.glBackend->InitGL())
@@ -2978,7 +3088,10 @@ int main(int argc, char**)
 	SetRenderer2DBackend(*app.renderer, app.glBackend);
 	app.renderTarget = Render::Renderer2D::CreateRenderTarget();
 	app.renderHelper = std::make_unique<Studio::Editor::TargetRenderHelper>();
-	if (app.pv3dPlayer.InitGL(1280, 720, app.glBackend, app.renderer.get()))
+	app.pv3dPlayer.SetShaderCacheDirectory(PathToUtf8(ExeDir() / L".shader_cache"));
+	RECT initialClient {};
+	GetClientRect(app.hwnd, &initialClient);
+	if (app.pv3dPlayer.InitGL(initialClient.right, initialClient.bottom, app.glBackend, app.renderer.get()))
 	{
 		// Pass only official/base Mega Mix+ ROM roots to baseRomRoots so third-party mods
 		// (like custom song packs reusing official PV IDs) never pollute official 3D PVs.

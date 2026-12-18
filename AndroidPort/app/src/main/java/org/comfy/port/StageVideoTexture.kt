@@ -15,8 +15,11 @@ class StageVideoTexture {
     private var texture = 0
     private var framebuffer = 0
     private var program = 0
+    private var movieLoc = -1
+    private var transformLoc = -1
     private var vao = 0
     private var lastTime = Double.NaN
+    private var lastUploadNanos = 0L
     private val ready = AtomicBoolean(false)
 
     fun open(path: String): Boolean {
@@ -40,7 +43,7 @@ class StageVideoTexture {
             media.setSurface(surface)
             media.setVolume(0f, 0f)
             media.prepare()
-            val ratio = minOf(1f, 1024f / maxOf(media.videoWidth, media.videoHeight).coerceAtLeast(1))
+            val ratio = minOf(1f, 640f / maxOf(media.videoWidth, media.videoHeight).coerceAtLeast(1))
             val width = (media.videoWidth * ratio).toInt().coerceAtLeast(1)
             val height = (media.videoHeight * ratio).toInt().coerceAtLeast(1)
             GL.glGenTextures(1, ids, 0)
@@ -95,6 +98,8 @@ class StageVideoTexture {
             val status = IntArray(1)
             GL.glGetProgramiv(program, GL.GL_LINK_STATUS, status, 0)
             check(status[0] != 0)
+            movieLoc = GL.glGetUniformLocation(program, "movie")
+            transformLoc = GL.glGetUniformLocation(program, "transform")
             GL.glGenVertexArrays(1, ids, 0)
             vao = ids[0]
             videoWidth = width
@@ -114,12 +119,15 @@ class StageVideoTexture {
         val media = player ?: return 0
         val changed = lastTime.isNaN() || kotlin.math.abs(seconds - lastTime) > 0.0001
         if (changed) {
-            if (lastTime.isNaN() || seconds < lastTime || kotlin.math.abs(media.currentPosition / 1000.0 - seconds) > 0.25)
+            if (lastTime.isNaN() || seconds < lastTime - 0.1 || kotlin.math.abs(media.currentPosition / 1000.0 - seconds) > 0.35)
                 media.seekTo((seconds.coerceAtLeast(0.0) * 1000).toInt())
             if (!media.isPlaying) media.start()
         } else if (media.isPlaying) media.pause()
         lastTime = seconds
+        val nowNanos = android.os.SystemClock.elapsedRealtimeNanos()
+        if (lastUploadNanos != 0L && (nowNanos - lastUploadNanos) < 33_000_000L) return texture
         if (!ready.getAndSet(false)) return texture
+        lastUploadNanos = nowNanos
         surfaceTexture?.updateTexImage()
         val transform = FloatArray(16)
         surfaceTexture?.getTransformMatrix(transform)
@@ -135,8 +143,8 @@ class StageVideoTexture {
         GL.glUseProgram(program)
         GL.glActiveTexture(GL.GL_TEXTURE0)
         GL.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, external)
-        GL.glUniform1i(GL.glGetUniformLocation(program, "movie"), 0)
-        GL.glUniformMatrix4fv(GL.glGetUniformLocation(program, "transform"), 1, false, transform, 0)
+        GL.glUniform1i(movieLoc, 0)
+        GL.glUniformMatrix4fv(transformLoc, 1, false, transform, 0)
         GL.glBindVertexArray(vao)
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
         GL.glBindVertexArray(0)
@@ -157,7 +165,9 @@ class StageVideoTexture {
         if (vao != 0) GL.glDeleteVertexArrays(1, intArrayOf(vao), 0)
         if (program != 0) GL.glDeleteProgram(program)
         texture = 0; external = 0; framebuffer = 0; vao = 0; program = 0
+        movieLoc = -1; transformLoc = -1
         lastTime = Double.NaN
+        lastUploadNanos = 0L
         ready.set(false)
     }
 }
