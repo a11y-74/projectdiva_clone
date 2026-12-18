@@ -1,23 +1,39 @@
-# Project Diva FT • 19 декабря 2026
+# Project Diva FT • December 19, 2026
 
-В этом обновлении улучшен 3D-рендер, добавлена поддержка 120 FPS и расширена совместимость с графическими процессорами Android. На Android и iOS теперь можно искать и скачивать паки песен прямо в игре через Diva Mod Archive (DMA).
+**PPD charts now work directly on Windows, Android and iOS.** You can play them without converting them to DSC. This release also improves 3D rendering, adds support for 120 FPS, expands Android GPU compatibility and brings Diva Mod Archive (DMA) song downloads to Android and iOS.
 
-**Поддерживаются PPD-чарты** на Windows, Android и iOS. Конвертировать их в DSC не нужно.
+[Join our Discord](https://discord.gg/584Zu9uRX) · [Support the project on DonationAlerts](https://www.donationalerts.com/r/quwerix)
 
-[Присоединиться к Discord](https://discord.gg/584Zu9uRX) · [Поддержать проект на DonationAlerts](https://www.donationalerts.com/r/quwerix)
+## What's new
 
-## Как установить PPD-чарты
+### 3D rendering
 
-1. Распакуйте архив. Для каждой песни создайте отдельную папку. Положите в неё аудио и хотя бы один бинарный PPD-чарт. Игра распознаёт имена `easy.ppd`, `normal.ppd`, `hard.ppd` и `extreme.ppd`.
-2. Скопируйте папку песни целиком по пути для вашей платформы. Если папки `PPD` нет, создайте её.
+The engine renders 3D scenes during gameplay. This update improves character shaders, lighting, fog, shadows, bloom and color processing. It also fixes character placement in duets and physics for long skirts. On Windows, you can choose the rendering resolution in **Settings**.
 
-| Платформа | Пример пути |
+### 120 FPS
+
+Windows now runs without a frame rate cap. Android requests the highest available display refresh rate, and iOS supports up to 120 FPS. To see 120 distinct frames per second, you need a display that supports at least 120 Hz and a device that can sustain that frame rate.
+
+### Android GPU compatibility
+
+The launcher can now check graphics capabilities and precompile shaders. Tap **ANGLE** to see which features your GPU supports. The check uses ANGLE over Vulkan when available and falls back to the system OpenGL ES driver. OpenGL ES 3.0 is required. Vulkan is optional.
+
+### Song downloads through the DMA API
+
+On Android and iOS, open **DMA Song Packs**, search for a pack and select it to download. The game extracts ZIP archives into your mods folder automatically. On Android, you can also track the download queue.
+
+## Installing PPD songs
+
+1. Extract the song archive. Keep each song in its own folder. Put at least one binary PPD chart and the matching audio file together. Use `easy.ppd`, `normal.ppd`, `hard.ppd` or `extreme.ppd` for the difficulties you have.
+2. Copy the entire song folder into the location below. Create `PPD` if necessary.
+
+| Platform | Example song folder |
 | --- | --- |
-| Windows | `mods/PPD/My Song/` рядом с `dsc-win.exe` |
-| Android | По умолчанию `Android/data/org.comfy.port/files/rom/mods/PPD/My Song/`. Если вы выбрали другую папку вместо `rom`, откройте в ней `mods/PPD/`. |
-| iOS / iPadOS | «Файлы» → «На iPhone» или «На iPad» → Project Diva FT → `Mods/PPD/My Song/` |
+| Windows | `mods/PPD/My Song/` next to `dsc-win.exe` |
+| Android | `Android/data/org.comfy.port/files/rom/mods/PPD/My Song/` by default. If you changed the song root, use `mods/PPD/My Song/` inside it. |
+| iOS / iPadOS | Files → On My iPhone or iPad → Project Diva FT → `Mods/PPD/My Song/` |
 
-Пример песни с двумя уровнями сложности
+For example, a song with two difficulties can look like this.
 
 ```text
 My Song/
@@ -28,37 +44,21 @@ My Song/
 └── data.ini
 ```
 
-Для звука рекомендуем OGG. При поиске песен игра также распознаёт MP3 и WAV. Видео и `data.ini` необязательны. В `data.ini` можно указать название песни (`title`) и автора (`authorname`). Если название не задано, в меню появится имя папки. Файл `pv_db.txt` для PPD не нужен.
+Use OGG audio for the widest compatibility. The scanner also recognizes MP3 and WAV. The video and `data.ini` are optional. Set `title` and `authorname` in `data.ini` to supply metadata. Without a title, the game uses the folder name. PPD songs do not require `pv_db.txt`.
 
-Если на Windows уже задан список модов, добавьте отдельную строку `PPD` в `mods/mounts.txt` или `mods/PPD` в `mods.txt` рядом с игрой. Сохраните остальные строки. Перезапустите игру и найдите песню в меню выбора.
+On Windows, if you already use an explicit list of mod folders, add a line containing `PPD` to `mods/mounts.txt`, or `mods/PPD` to `mods.txt` next to the executable. Keep the other entries. Restart the game and look for the song in the selector.
 
-## 3D-рендер
+## Release files
 
-Движок воспроизводит 3D-сцены во время игры. Обновлены шейдеры персонажей, освещение, туман, тени, свечение и обработка цвета. Исправлены позиционирование персонажей в дуэтах и физика длинных юбок. На Windows разрешение рендера можно выбрать в Settings.
-
-## 120 FPS
-
-На Windows снято ограничение частоты кадров. На Android игра запрашивает максимальную доступную частоту обновления экрана, а на iOS поддерживает до 120 FPS. Для отображения 120 кадров в секунду нужны экран с частотой от 120 Гц и достаточная производительность устройства.
-
-## Совместимость с GPU на Android
-
-Добавлены проверка графических возможностей устройства и предварительная компиляция шейдеров. Кнопка **ANGLE** в лаунчере показывает, какие возможности доступны на конкретном GPU. Для диагностики используется ANGLE через Vulkan, если он доступен, или системный OpenGL ES. Требуется OpenGL ES 3.0. Vulkan необязателен.
-
-## Загрузка песен через DMA
-
-Откройте каталог **DMA Song Packs** на Android или iOS, найдите нужный пак и выберите загрузку. Игра автоматически распаковывает ZIP-архивы в папку модов. На Android можно следить за очередью загрузок.
-
-## Файлы релиза
-
-| Платформа | Файл | Установка |
+| Platform | File | Installation |
 | --- | --- | --- |
-| Windows | `dsc-win.exe` | Поместите файл в папку игры с ресурсами. |
-| Android | `ProjectDivaFT-Android.apk` | Установите APK. В сборку включены arm64-v8a, armeabi-v7a, x86 и x86_64. |
-| iOS / iPadOS | `ProjectDivaFT-iOS.ipa` | Подпишите IPA для своего устройства перед установкой. |
+| Windows | `dsc-win.exe` | Place the executable in the game folder alongside your assets. |
+| Android | `ProjectDivaFT-Android.apk` | Install the APK. It includes arm64-v8a, armeabi-v7a, x86 and x86_64 builds. |
+| iOS / iPadOS | `ProjectDivaFT-iOS.ipa` | Sign the IPA for your device before installing it. |
 
-Для игры нужны базовые ресурсы. Инструкции по расположению файлов есть в [README](https://github.com/a11y-74/projectdiva_clone/blob/main/README.md).
+You need the base game assets to play. See the [README](https://github.com/a11y-74/projectdiva_clone/blob/main/README.md) for setup instructions.
 
-### Контрольные суммы SHA-256
+### SHA-256 checksums
 
 ```text
 02dcb7c466659b25f0af62173793f737d01783356f47078a9000911d1a80ef2e  dsc-win.exe
