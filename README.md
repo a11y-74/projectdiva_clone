@@ -98,6 +98,7 @@ On Windows, if you already use an explicit list of mod folders, add a line conta
 
 - **Game Development, Design & Ports:** `quwerix`
 - **Gameplay Code & Core Mechanics:** `samyuu` *(based on GPLv3 open-source ComfyStudio / ComfyEngine code)*
+- **Base of 3D Render:** `korenkoder` *(based on DivaGL)*
 - **Links:**
   - Telegram: [@qwrxw](https://t.me/qwrxw)
   - YouTube: [@qwrxw](https://www.youtube.com/@qwrxw)
