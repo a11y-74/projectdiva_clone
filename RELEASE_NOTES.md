@@ -16,9 +16,7 @@ Windows now runs without a frame rate cap. Android requests the highest availabl
 
 ### Android GPU compatibility
 
-The Android APK now bundles ANGLE for all four supported CPU architectures. The game tries ANGLE over Vulkan first and falls back to system OpenGL ES 3 if it cannot open an ANGLE window. Devices with 16 KB memory pages use system GLES.
-
-Tap **ANGLE** in the launcher to test the driver and choose **Use ANGLE** or **System GLES**. The selection applies when you start the game. Use **3D Shaders** to precompile shaders for your selected driver. If you already installed the earlier APK from this release, download the updated APK manually because the release tag has stayed the same.
+The launcher can now check graphics capabilities and precompile shaders. Tap **ANGLE** to see which features your GPU supports. The check uses ANGLE over Vulkan when available and falls back to the system OpenGL ES driver. OpenGL ES 3.0 is required. Vulkan is optional.
 
 ### Song downloads through the DMA API
 
@@ -64,6 +62,6 @@ You need the base game assets to play. See the [README](https://github.com/a11y-
 
 ```text
 02dcb7c466659b25f0af62173793f737d01783356f47078a9000911d1a80ef2e  dsc-win.exe
-dc70f5d05c08be7a993141f2bad36b31b7cf5cfb0821422b72c07adfcec92446  ProjectDivaFT-Android.apk
+20cf9c565f7a637edae6eaf37954fad6f4c2c8bec327105041b77bece473c34e  ProjectDivaFT-Android.apk
 b02e0e226a4331ff3fb56af002954940ca27185de5acdc377a62adf86cbf8b3a  ProjectDivaFT-iOS.ipa
 ```
