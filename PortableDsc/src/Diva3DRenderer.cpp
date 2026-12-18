@@ -30,6 +30,9 @@
 #include <filesystem>
 #include <fstream>
 #include <chrono>
+#ifdef __ANDROID__
+#include "AndroidGl.h"
+#endif
 
 // OpenGL 3.3 Core constants not in Windows' legacy <GL/gl.h>
 #ifndef GL_CLAMP_TO_EDGE
@@ -299,6 +302,12 @@ namespace Comfy::Diva3D
 #elif defined(__APPLE__)
                 fn = reinterpret_cast<T>(dlsym(RTLD_DEFAULT, name));
 #else
+#ifdef __ANDROID__
+                if (Comfy::Android::bundledAngle) {
+                    fn = reinterpret_cast<T>(Comfy::Android::AngleProc(name));
+                    return fn != nullptr;
+                }
+#endif
                 fn = reinterpret_cast<T>(dlsym(RTLD_DEFAULT, name));
                 if (!fn) fn = reinterpret_cast<T>(eglGetProcAddress(name));
 #endif
@@ -369,7 +378,11 @@ namespace Comfy::Diva3D
 			}
 		};
 
+#ifdef __ANDROID__
+		thread_local GlApi gl;
+#else
 		GlApi gl;
+#endif
 
 		struct DivaVertex
 		{

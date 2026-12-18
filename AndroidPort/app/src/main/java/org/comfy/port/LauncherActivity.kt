@@ -400,7 +400,7 @@ class LauncherActivity : AppCompatActivity() {
             val cacheDir = java.io.File(LauncherPrefs.defaultModsDir(this), ".shader_cache")
             setBusy(true, "Compiling Future Tone 3D shaders on-device...")
             thread(name = "ShaderPrecompile") {
-                val count = runCatching { GraphicsCheck.precompileShaders(cacheDir.absolutePath, true) }.getOrDefault(0)
+                val count = runCatching { GraphicsCheck.precompileShaders(cacheDir.absolutePath, GraphicsCheck.preferAngle(this)) }.getOrDefault(0)
                 runOnUiThread {
                     setBusy(false)
                     val msg = if (count > 0) "Compiled and cached $count 3D shaders."
@@ -415,9 +415,12 @@ class LauncherActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed)
                         androidx.appcompat.app.AlertDialog.Builder(this)
-                            .setTitle("ANGLE / 3D compatibility")
-                            .setMessage(result)
-                            .setPositiveButton("OK", null)
+                            .setTitle("Graphics driver")
+                            .setMessage("Bundled ANGLE test\n$result\n\nSelected: " +
+                                if (GraphicsCheck.preferAngle(this)) "ANGLE with automatic fallback" else "System GLES")
+                            .setPositiveButton("Use ANGLE") { _, _ -> GraphicsCheck.setAngle(this, true) }
+                            .setNegativeButton("System GLES") { _, _ -> GraphicsCheck.setAngle(this, false) }
+                            .setNeutralButton("Cancel", null)
                             .show()
                 }
             }.start()

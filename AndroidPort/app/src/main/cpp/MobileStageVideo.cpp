@@ -52,3 +52,38 @@ extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* javaVM,void*) {
 namespace Comfy::Diva3D {
 std::unique_ptr<MobileStageVideo> CreateMobileStageVideo() { return std::make_unique<AndroidStageVideo>(); }
 }
+
+#include "AndroidGl.h"
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_comfy_port_StageVideoTexture_isBundled(JNIEnv*, jobject) {
+    return Comfy::Android::bundledAngle;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_org_comfy_port_StageVideoTexture_uploadFrame(JNIEnv* env, jobject, jint id,
+                                                 jint width, jint height, jobject buffer) {
+    auto pixels = env->GetDirectBufferAddress(buffer);
+    if (!pixels || width <= 0 || height <= 0 ||
+        env->GetDirectBufferCapacity(buffer) < jlong(width) * height * 4) return 0;
+    GLint old;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &old);
+    GLuint texture = id;
+    if (!texture) glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    if (!id) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindTexture(GL_TEXTURE_2D, old);
+    return texture;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_comfy_port_StageVideoTexture_freeFrame(JNIEnv*, jobject, jint id) {
+    GLuint texture = id;
+    glDeleteTextures(1, &texture);
+}

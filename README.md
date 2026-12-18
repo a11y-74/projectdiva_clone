@@ -35,6 +35,13 @@ Song charts and music are likewise user-supplied via external mod / song packs (
 ## How to Install & Run
 
 ### Android
+
+**Graphics driver.** The APK includes [ANGLE from AOSP](https://android.googlesource.com/platform/packages/modules/ANGLE/+/9a0834cc8a5f3427dae2f6e87de4dfae50cb781c/). By default the game tries ANGLE over Vulkan and falls back to system OpenGL ES 3 if it cannot create the ANGLE context or window. Devices with 16 KB memory pages use system GLES because these ANGLE binaries have 4 KB alignment.
+
+Tap **ANGLE** in the launcher to run an off-screen test and select **Use ANGLE** or **System GLES** for the next game session. The test checks a separate surface. To see which driver opened the game window, run `adb logcat -s ComfyANGLE` while launching the game. After switching drivers, use **3D Shaders** to warm the selected driver's cache.
+
+For Android builds, Gradle downloads the pinned ANGLE libraries on the first online build and checks them against `AndroidPort/angle.sha256`. The cache lives in `AndroidPort/prebuilt/angle/`. An offline build needs all eight verified files.
+
 1. Install the **Project Diva FT** APK.
 2. Open launcher
 3. Under **Game assets (Required)**, tap **Import assets ZIP** and choose `ProjectDivaFT_Assets.zip` (or tap **Select assets folder** to point to your extracted folder).

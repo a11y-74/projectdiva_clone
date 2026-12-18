@@ -8,6 +8,13 @@ import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
 
 class StageVideoTexture {
+    // Android MediaPlayer and SurfaceTexture always use the framework GLES
+    // context. Only bridge updated frames when the game uses a separate driver.
+    private external fun isBundled(): Boolean
+    private external fun uploadFrame(texture: Int, width: Int, height: Int, pixels: java.nio.ByteBuffer): Int
+    private external fun freeFrame(texture: Int)
+    private var transfer: java.nio.ByteBuffer? = null
+    private var gameTexture = 0
     private var player: MediaPlayer? = null
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
@@ -46,6 +53,7 @@ class StageVideoTexture {
             val ratio = minOf(1f, 640f / maxOf(media.videoWidth, media.videoHeight).coerceAtLeast(1))
             val width = (media.videoWidth * ratio).toInt().coerceAtLeast(1)
             val height = (media.videoHeight * ratio).toInt().coerceAtLeast(1)
+            if (isBundled()) transfer = java.nio.ByteBuffer.allocateDirect(width * height * 4)
             GL.glGenTextures(1, ids, 0)
             texture = ids[0]
             GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
@@ -125,8 +133,8 @@ class StageVideoTexture {
         } else if (media.isPlaying) media.pause()
         lastTime = seconds
         val nowNanos = android.os.SystemClock.elapsedRealtimeNanos()
-        if (lastUploadNanos != 0L && (nowNanos - lastUploadNanos) < 33_000_000L) return texture
-        if (!ready.getAndSet(false)) return texture
+        if (lastUploadNanos != 0L && (nowNanos - lastUploadNanos) < 33_000_000L) return if (transfer != null) gameTexture else texture
+        if (!ready.getAndSet(false)) return if (transfer != null) gameTexture else texture
         lastUploadNanos = nowNanos
         surfaceTexture?.updateTexImage()
         val transform = FloatArray(16)
@@ -147,13 +155,20 @@ class StageVideoTexture {
         GL.glUniformMatrix4fv(transformLoc, 1, false, transform, 0)
         GL.glBindVertexArray(vao)
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+        transfer?.let { pixels ->
+            GL.glReadPixels(0, 0, videoWidth, videoHeight, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, pixels)
+            gameTexture = uploadFrame(gameTexture, videoWidth, videoHeight, pixels)
+        }
         GL.glBindVertexArray(0)
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, previous[0])
         GL.glViewport(viewport[0], viewport[1], viewport[2], viewport[3])
-        return texture
+        return if (transfer != null) gameTexture else texture
     }
 
     fun close() {
+        if (gameTexture != 0 && isBundled()) freeFrame(gameTexture)
+        gameTexture = 0
+        transfer = null
         player?.release()
         player = null
         surface?.release()

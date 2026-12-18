@@ -11,6 +11,9 @@
 #endif
 #include <algorithm>
 #include <vector>
+#ifdef __ANDROID__
+#include "AndroidGl.h"
+#endif
 
 namespace Comfy::Android
 {

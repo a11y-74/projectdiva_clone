@@ -29,6 +29,6 @@ namespace Comfy::Android
     std::string RunAngleGraphicsCheck(bool preferAngleVulkan = true);
 
     // Precompiles core Future Tone 3D shaders on-device into cacheDir using an off-screen
-    // ANGLE/GLES3 context so first gameplay has zero shader compilation stutters.
+    // context for the selected graphics driver.
     int PrecompileDeviceShaders(const std::string& cacheDir, bool preferAngleVulkan = true);
 }

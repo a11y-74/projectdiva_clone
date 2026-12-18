@@ -10,10 +10,6 @@
         android:label="${appLabel}"
         android:allowAudioPlaybackCapture="true"
         android:theme="@style/Theme.ProjectDivaFT.Launcher">
-        <!-- Prefer Android's ANGLE (OpenGL ES over Vulkan) driver for consistent GPU rendering -->
-        <meta-data
-            android:name="com.android.graphics.driver.prefer_angle"
-            android:value="true" />
         <provider
             android:name=".GameFilesProvider"
             android:authorities="${applicationId}.files"

@@ -12,6 +12,9 @@
 #endif
 
 #include "Diva3DPvPlayer.h"
+#ifdef __ANDROID__
+#include "AndroidGl.h"
+#endif
 #ifdef _WIN32
 #include "WinMediaPlayer.h"
 #else
