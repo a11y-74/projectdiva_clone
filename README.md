@@ -1,5 +1,7 @@
 # Project Diva FT
 
+[Download the latest release](https://github.com/a11y-74/projectdiva_clone/releases/latest) · [Join Discord](https://discord.gg/584Zu9uRX) · [Donate via DonationAlerts](https://www.donationalerts.com/r/quwerix)
+
 An open-source multi-platform rhythm game engine and portable client (**Windows PC**, **Android**, and **iOS / iPadOS**) built on top of GPLv3 ComfyEngine / ComfyStudio gameplay mechanics with Future Tone UI support, Tap Mode, Classic Mode and full controller support.
 
 ---
@@ -17,6 +19,8 @@ Song charts and music are likewise user-supplied via external mod / song packs (
 ---
 
 ## Features
+
+- **PPD chart support** on Windows, Android and iOS. [Install PPD songs](#installing-ppd-songs) directly without converting them to DSC.
 
 - **Authentic Future Tone Frontend & HUD**: AET-driven menus, song selector with alphabetical/category filtering, favorites, difficulty switcher (`Default` / `Extra`), alternate vocal/cover selector, animated Modifiers drawer (`No fail`, `Autoplay`), and results screen.
 - **Control Schemes**:
@@ -54,6 +58,32 @@ Song charts and music are likewise user-supplied via external mod / song packs (
 3. Run `PortableDsc\build-pc\dsc-win.exe`.
 
 ---
+
+## Installing PPD songs
+
+1. Extract the song archive. Keep each song in its own folder. Put at least one binary PPD chart and the matching audio file together. Use `easy.ppd`, `normal.ppd`, `hard.ppd` or `extreme.ppd` for the difficulties you have.
+2. Copy the entire song folder into the location below. Create `PPD` if necessary.
+
+| Platform | Example song folder |
+| --- | --- |
+| Windows | `mods/PPD/My Song/` next to `dsc-win.exe` |
+| Android | `Android/data/org.comfy.port/files/rom/mods/PPD/My Song/` by default. If you changed the song root, use `mods/PPD/My Song/` inside it. |
+| iOS / iPadOS | Files → On My iPhone or iPad → Project Diva FT → `Mods/PPD/My Song/` |
+
+For example, a song with two difficulties can look like this.
+
+```text
+My Song/
+├── normal.ppd
+├── extreme.ppd
+├── song.ogg
+├── movie.mp4
+└── data.ini
+```
+
+Use OGG audio for the widest compatibility. The scanner also recognizes MP3 and WAV. The video and `data.ini` are optional. Set `title` and `authorname` in `data.ini` to supply metadata. Without a title, the game uses the folder name. PPD songs do not require `pv_db.txt`.
+
+On Windows, if you already use an explicit list of mod folders, add a line containing `PPD` to `mods/mounts.txt`, or `mods/PPD` to `mods.txt` next to the executable. Keep the other entries. Restart the game and look for the song in the selector.
 
 ## Credits
 
