@@ -132,9 +132,7 @@ namespace Comfy::Android
             burst * (captureSafe ? 3 : 4));
         AAudioStream_setBufferSizeInFrames(stream, std::max(burst * 2, targetBuf));
         lastXruns = 0;
-        lastTsFrame = 0;
-        lastTsTimeNs = 0;
-        hasValidTimestamp = false;
+        presentation = {};
         // Reset stream-relative timeline anchor while preserving current song frame & play state.
         written.store(0, std::memory_order_release);
         timeline.Add({0, songFrame, playing, true});
@@ -553,30 +551,20 @@ namespace Comfy::Android
     {
         if (seeksApplied.load(std::memory_order_acquire) != seeksSent) return pendingSeek;
         if (!stream) return lastPosition;
-        int64_t frame = 0, timeNs = 0;
-        if (AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &timeNs) == AAUDIO_OK &&
-            frame >= 0 && timeNs > 0)
+        int64_t frame = -1, timeNs = 0;
+        if (AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &timeNs) != AAUDIO_OK)
+            frame = -1;
+        const int64_t consumed = AAudioStream_getFramesRead(stream);
+        // Avoid pairing the previous mix count with a newly submitted burst.
+        int64_t mixed = 0, submitted = 0;
+        for (int i = 0; i < 3; ++i)
         {
-            lastTsFrame = frame;
-            lastTsTimeNs = timeNs;
-            hasValidTimestamp = true;
+            mixed = written.load(std::memory_order_acquire);
+            submitted = AAudioStream_getFramesWritten(stream);
+            if (mixed == written.load(std::memory_order_acquire)) break;
         }
-        const int64_t when = eventNs > 0 ? eventNs : Now();
-        const double maxWritten = static_cast<double>(written.load(std::memory_order_acquire));
-        double audible = 0.0;
-        if (hasValidTimestamp)
-        {
-            // Clamp extrapolation window so stale HAL timestamps or clock glitches can never jump.
-            const double dtSec = std::clamp(static_cast<double>(when - lastTsTimeNs) * 1e-9, -0.25, 0.5);
-            audible = std::clamp(static_cast<double>(lastTsFrame) + dtSec * static_cast<double>(rate),
-                0.0, maxWritten);
-        }
-        else
-        {
-            // Smooth fallback before the first HAL hardware timestamp arrives.
-            const int64_t readFrames = std::max<int64_t>(0, AAudioStream_getFramesRead(stream));
-            audible = std::clamp(static_cast<double>(readFrames), 0.0, maxWritten);
-        }
+        const double audible = presentation.Sample(rate, AAudioStream_getBufferCapacityInFrames(stream),
+            AAudioStream_getBufferSizeInFrames(stream), mixed, submitted, consumed, frame, timeNs, Now(), eventNs);
         const double value = timeline.SongFrame(audible) / rate;
         if (!eventNs) lastPosition = value;
         return value;

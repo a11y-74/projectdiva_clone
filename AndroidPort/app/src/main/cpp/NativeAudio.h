@@ -1,5 +1,6 @@
 #pragma once
 #include "AudioTimeline.h"
+#include "PresentationClock.h"
 #include <aaudio/AAudio.h>
 #include <string>
 #include <vector>
@@ -94,9 +95,7 @@ namespace Comfy::Android
         float musicGain = 1, buttonGain = 1, effectGain = 1;
         float vocalGain = 1, vocalTarget = 1;
         int64_t lastService = 0;
-        int64_t lastTsFrame = 0;
-        int64_t lastTsTimeNs = 0;
-        bool hasValidTimestamp = false;
+        PresentationClock presentation;
         double lastPosition = 0;
         double pendingSeek = 0;
         std::atomic<uint64_t> seeksApplied {0};

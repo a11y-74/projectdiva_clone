@@ -108,7 +108,6 @@ class MainActivity : Activity() {
     private var startupOverlayDismissed = false
     private lateinit var buttonSounds: ButtonSoundPlayer
 
-    private var startNano = 0L
     private var songOffset = 0.0
     private var movieOffset = 0.0
     private var musicStarted = false
@@ -202,10 +201,11 @@ class MainActivity : Activity() {
                     // clock or note judgement runs during OGG/USM preparation.
                     menuSetPlaying(true)
                     transportPlaying = true
-                    clockAnchor = SystemClock.elapsedRealtimeNanos()
+                    clockAnchor = System.nanoTime()
                     lastFrameTime = Double.NaN
-                    if (songOffset >= 0.0) {
-                        buttonSounds.seekSeconds(songOffset)
+                    val start = audioAt(transportTime)
+                    if (start >= 0.0) {
+                        buttonSounds.seekSeconds(start)
                         buttonSounds.setPlaying(true)
                         musicStarted = true
                     }
@@ -575,7 +575,7 @@ class MainActivity : Activity() {
         videoWarmupStartedAt = 0L
         transportTime = 0.0
         transportPlaying = false
-        clockAnchor = SystemClock.elapsedRealtimeNanos()
+        clockAnchor = System.nanoTime()
         if (video.isNotEmpty() && !video.endsWith(".usm", true)) {
             movie.setMediaItem(MediaItem.fromUri(video))
             movie.prepare()
@@ -627,13 +627,13 @@ class MainActivity : Activity() {
                         buttonSounds.discardSong(decoded)
                     } else {
                         buttonSounds.installSong(decoded)
-                        buttonSounds.seekSeconds((transportTime + songOffset).coerceAtLeast(0.0))
+                        buttonSounds.seekSeconds(audioAt(transportTime).coerceAtLeast(0.0))
                         if (preparedVideo != null) {
                             movie.setMediaItem(MediaItem.fromUri(android.net.Uri.fromFile(preparedVideo)))
                             movie.prepare()
                         }
                         musicReady = true
-                        clockAnchor = SystemClock.elapsedRealtimeNanos()
+                        clockAnchor = System.nanoTime()
                     }
                 }
             } catch (e: Exception) {
@@ -892,18 +892,16 @@ class MainActivity : Activity() {
                 0, 1 -> {
                     if (!flag) transportTime = chartTime()
                     transportPlaying = flag
-                    clockAnchor = SystemClock.elapsedRealtimeNanos()
+                    clockAnchor = System.nanoTime()
                     if (musicStarted) buttonSounds.setPlaying(flag)
                 }
                 // SeekSong
                 2 -> {
-                    val position = ((time + songOffset) * 1000).toLong().coerceAtLeast(0L)
                     buttonSounds.setPlaying(false)
-                    buttonSounds.seekSeconds(position / 1000.0)
+                    buttonSounds.seekSeconds(audioAt(time).coerceAtLeast(0.0))
                     buttonSounds.setVocalsEnabled(true)
                     vocalsEnabled = true
-                    startNano = SystemClock.elapsedRealtimeNanos()
-                    clockAnchor = startNano
+                    clockAnchor = System.nanoTime()
                     transportTime = time
                     musicStarted = false
                     lastFrameTime = Double.NaN
@@ -948,25 +946,24 @@ class MainActivity : Activity() {
         } else lastPauseTouchTapAt = eventTime
     }
 
+    private fun audioAt(chart: Double) = chart + songOffset - gameTimingOffsetSeconds()
+
     private fun chartTime(): Double {
-        val now = SystemClock.elapsedRealtimeNanos()
+        val now = System.nanoTime()
         val delta = if (clockAnchor == 0L) 0.0 else (now - clockAnchor) / 1e9
         clockAnchor = now
-        if (!transportPlaying) return transportTime
-        if (!musicReady) return transportTime
+        if (!transportPlaying || !musicReady) return transportTime
+        val origin = gameTimingOffsetSeconds() - songOffset
         if (musicStarted) {
-            val pos = buttonSounds.positionSeconds()
-            // AAudio hardware timestamp is strictly authoritative at any refresh rate (60/90/120/144 Hz).
-            // NativeAudio::Mix continues advancing songFrame past audio EOF, so never ratchet with wall delta.
-            transportTime = pos - songOffset + gameTimingOffsetSeconds()
+            transportTime = buttonSounds.positionSeconds() + origin
         } else {
-            if (transportTime + songOffset < 0.0)
-                transportTime = min(transportTime + delta, -songOffset)
-            if (transportTime + songOffset >= 0.0) {
-                buttonSounds.seekSeconds((transportTime + songOffset).coerceAtLeast(0.0))
+            // Only the silent lead-in uses elapsed time. Once audio starts,
+            // both the chart and input use the same PCM presentation clock.
+            if (transportTime < origin) transportTime = min(transportTime + delta, origin)
+            if (transportTime >= origin) {
+                buttonSounds.seekSeconds(transportTime - origin)
                 buttonSounds.setPlaying(true)
                 musicStarted = true
-                Log.i("ComfyGame", "AAudio timestamp master active at $transportTime")
             }
         }
         return transportTime
@@ -977,7 +974,7 @@ class MainActivity : Activity() {
         // System.nanoTime() uses CLOCK_MONOTONIC on Android — the exact same clock domain as
         // AAudioStream_getTimestamp(CLOCK_MONOTONIC) (unlike elapsedRealtimeNanos / CLOCK_BOOTTIME).
         val nowNs = System.nanoTime()
-        val queuedMs = (SystemClock.uptimeMillis() - eventTimeMs).coerceIn(0L, 100L)
+        val queuedMs = (SystemClock.uptimeMillis() - eventTimeMs).coerceAtLeast(0L)
         return buttonSounds.positionSeconds(nowNs - queuedMs * 1_000_000L) - songOffset + gameTimingOffsetSeconds()
     }
 
