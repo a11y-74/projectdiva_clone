@@ -45,7 +45,8 @@ namespace Comfy::Graphics::Aet
 			}
 			else
 			{
-				static_assert(false);
+				static_assert(sizeof(FlagsStruct) == 1 || sizeof(FlagsStruct) == 2 ||
+					sizeof(FlagsStruct) == 4, "Unsupported flag size");
 			}
 		}
 
@@ -139,7 +140,8 @@ namespace Comfy::Graphics::Aet
 			else if constexpr (sizeof(FlagsStruct) == sizeof(u32))
 				writer.WriteU32(*reinterpret_cast<const u32*>(&flags));
 			else
-				static_assert(false);
+				static_assert(sizeof(FlagsStruct) == 1 || sizeof(FlagsStruct) == 2 ||
+					sizeof(FlagsStruct) == 4, "Unsupported flag size");
 		}
 
 		void WriteProperty1DPointer(const Property1D& property, StreamWriter& writer)
