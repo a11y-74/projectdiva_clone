@@ -247,16 +247,28 @@ int run(SDL_Window* window) {
             }
             }
         }
+        // A retry can seek during input dispatch. Never judge the restarted
+        // chart against the last audio timestamp of the previous song.
+        auto commands=game.Commands();
+        for (const auto& cmd:commands) {
+            if (cmd.type==int(PortableDsc::SessionCommandType::SeekSong)) {
+                chart=std::max(0.,cmd.time);
+                held.clear();
+                dragging=false;
+            }
+        }
         game.Update(chart,dt);
         if (game.ExitRequest()) {
             releaseAll();
             video.reset();
             game.Stop();
         }
-        auto commands=game.Commands();
+        auto updates=game.Commands();
+        commands.insert(commands.end(),updates.begin(),updates.end());
         if (video) {
             for (auto cmd:commands)
-                if (cmd.type==3) video->Seek(std::max(0.,cmd.time+offsets.movie));
+                if (cmd.type==int(PortableDsc::SessionCommandType::SeekMovie))
+                    video->Seek(std::max(0.,cmd.time+offsets.movie));
             if (game.Paused() || game.Finished()) video->Pause();
             else video->Resume();
             if (video->Failed()) {
@@ -289,8 +301,8 @@ int run(SDL_Window* window) {
                     ?bank.chainSlideNames[ids[2]]:fx.ChainNames(),fx.TouchNames());
         }
         for (auto cmd:commands) {
-            if (cmd.type==2) mix.frame=std::llround((cmd.time+offsets.song)*rate);
-            if (cmd.type==1) mix.active=cmd.flag;
+            if (cmd.type==int(PortableDsc::SessionCommandType::SeekSong))
+                mix.frame=std::llround((cmd.time+offsets.song)*rate);
         }
         mix.active=game.Playing() && !game.Paused() && !game.Finished();
         mix.sing=game.VocalsActive();

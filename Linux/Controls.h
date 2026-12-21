@@ -14,21 +14,25 @@ struct Binding {
 };
 
 inline Binding keyboard(SDL_Scancode key) {
-    // Physical positions keep the two diamonds independent across layouts.
+    // PlaySession uses the PC binding IDs to light the correct Classic cluster.
     const int id = 100 + int(key);
     switch (key) {
-    case SDL_SCANCODE_W: case SDL_SCANCODE_UP: return {id,0,Up};
-    case SDL_SCANCODE_A: case SDL_SCANCODE_LEFT: return {id,1,Left};
-    case SDL_SCANCODE_S: case SDL_SCANCODE_DOWN: return {id,2,Down};
-    case SDL_SCANCODE_D: case SDL_SCANCODE_RIGHT: return {id,3,Right};
-    case SDL_SCANCODE_I: return {id,0};
-    case SDL_SCANCODE_J: return {id,1,Back};
-    case SDL_SCANCODE_K: return {id,2,Confirm};
-    case SDL_SCANCODE_L: return {id,3};
-    case SDL_SCANCODE_Q: return {id,4,Previous};
-    case SDL_SCANCODE_U: return {id,4};
-    case SDL_SCANCODE_E: return {id,5,Next};
-    case SDL_SCANCODE_O: return {id,5,Options};
+    case SDL_SCANCODE_W: return {100,0,Up};
+    case SDL_SCANCODE_UP: return {101,0,Up};
+    case SDL_SCANCODE_I: return {102,0};
+    case SDL_SCANCODE_A: return {103,1,Left};
+    case SDL_SCANCODE_LEFT: return {104,1,Left};
+    case SDL_SCANCODE_J: return {105,1,Back};
+    case SDL_SCANCODE_S: return {106,2,Down};
+    case SDL_SCANCODE_DOWN: return {107,2,Down};
+    case SDL_SCANCODE_K: return {108,2,Confirm};
+    case SDL_SCANCODE_D: return {109,3,Right};
+    case SDL_SCANCODE_RIGHT: return {110,3,Right};
+    case SDL_SCANCODE_L: return {111,3};
+    case SDL_SCANCODE_Q: return {112,4,Previous};
+    case SDL_SCANCODE_U: return {113,4};
+    case SDL_SCANCODE_E: return {114,5,Next};
+    case SDL_SCANCODE_O: return {115,5,Options};
     case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE: return {id,-1,Confirm};
     case SDL_SCANCODE_ESCAPE: return {id,-1,Back};
     case SDL_SCANCODE_T: case SDL_SCANCODE_TAB: return {id,-1,Sort};
