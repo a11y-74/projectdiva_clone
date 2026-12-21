@@ -409,7 +409,7 @@ class LauncherActivity : AppCompatActivity() {
             val cacheDir = java.io.File(LauncherPrefs.defaultModsDir(this), ".shader_cache")
             setBusy(true, "Compiling Future Tone 3D shaders on-device...")
             thread(name = "ShaderPrecompile") {
-                val count = runCatching { GraphicsCheck.precompileShaders(cacheDir.absolutePath, GraphicsCheck.preferAngle(this)) }.getOrDefault(0)
+                val count = runCatching { GraphicsCheck.precompileShaders(cacheDir.absolutePath) }.getOrDefault(0)
                 runOnUiThread {
                     setBusy(false)
                     val msg = if (count > 0) "Compiled and cached $count 3D shaders."

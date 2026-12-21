@@ -39,9 +39,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import javax.microedition.khronos.egl.EGLConfig
-import javax.microedition.khronos.egl.EGL10
-import javax.microedition.khronos.egl.EGLDisplay
-import javax.microedition.khronos.egl.EGLSurface
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.min
@@ -91,9 +88,6 @@ class MainActivity : Activity() {
     private external fun menuSetLoading()
     private external fun menuSetDefaultStandardForGamepad()
 
-    private external fun openAngle(surface: android.view.Surface): Boolean
-    private external fun swapAngle(): Boolean
-    private external fun closeAngle()
     private external fun renderSurfaceCreated()
     private external fun renderSurfaceChanged(width: Int, height: Int)
     private external fun renderSurfaceDestroyed()
@@ -337,69 +331,22 @@ class MainActivity : Activity() {
         videoView = SurfaceView(this)
         movie.setVideoSurfaceView(videoView)
 
-        var preferAngle = GraphicsCheck.preferAngle(this)
-        var usingAngle = false
-        var angleReady = false
+        // One system GLES context owns the window, video textures and frame presentation.
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
             setEGLConfigChooser(8, 8, 8, 8, 0, 0)
             holder.setFormat(PixelFormat.TRANSLUCENT)
             setZOrderMediaOverlay(true)
-            // GLSurfaceView owns the system context used by SurfaceTexture.
-            // When ANGLE owns the window, keep that context on a small pbuffer.
-            preserveEGLContextOnPause = false
-            setEGLWindowSurfaceFactory(object : GLSurfaceView.EGLWindowSurfaceFactory {
-                override fun createWindowSurface(egl: EGL10, display: EGLDisplay, config: EGLConfig, nativeWindow: Any): EGLSurface {
-                    if (preferAngle) {
-                        val attrs = intArrayOf(EGL10.EGL_WIDTH, 1, EGL10.EGL_HEIGHT, 1, EGL10.EGL_NONE)
-                        val pb = egl.eglCreatePbufferSurface(display, config, attrs)
-                        if (pb != null && pb != EGL10.EGL_NO_SURFACE) {
-                            if (openAngle(holder.surface)) {
-                                usingAngle = true
-                                return pb
-                            }
-                            egl.eglDestroySurface(display, pb)
-                        }
-                        preferAngle = false
-                        Log.w("ComfyANGLE", "Falling back to system GLES")
-                    }
-                    return egl.eglCreateWindowSurface(display, config, nativeWindow, null)
-                }
-
-                override fun destroySurface(egl: EGL10, display: EGLDisplay, surface: EGLSurface) {
-                    if (usingAngle) {
-                        if (angleReady) renderSurfaceDestroyed()
-                        closeAngle()
-                        angleReady = false
-                        usingAngle = false
-                    }
-                    egl.eglDestroySurface(display, surface)
-                }
-            })
+            preserveEGLContextOnPause = true
             setRenderer(object : GLSurfaceView.Renderer {
                 override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-                    if (!usingAngle) renderSurfaceCreated()
+                    renderSurfaceCreated()
                 }
                 override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-                    if (usingAngle && !angleReady) {
-                        renderSurfaceCreated()
-                        angleReady = true
-                    }
                     renderSurfaceChanged(width, height)
                 }
                 override fun onDrawFrame(gl: GL10?) {
                     renderDrawFrame(!movieStarted)
-                    if (usingAngle && !swapAngle() && preferAngle) {
-                        Log.e("ComfyANGLE", "Window swap failed, requesting a new surface")
-                        preferAngle = false
-                        post {
-                            if (!isFinishing && !isDestroyed) {
-                                visibility = View.INVISIBLE
-                                postOnAnimation { visibility = View.VISIBLE }
-                            }
-                        }
-                        return
-                    }
                     if (!startupFirstFrameRendered) {
                         startupFirstFrameRendered = true
                         runOnUiThread { maybeDismissStartupOverlay() }
@@ -1297,6 +1244,7 @@ class MainActivity : Activity() {
         frameLoopActive = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         for (loader in songLoaders) loader.join()
+        glView.queueEvent { renderSurfaceDestroyed() }
 
         if (::buttonSounds.isInitialized) buttonSounds.release()
         menuAudio.release()
