@@ -108,12 +108,15 @@ static Track decode(const std::string& root, Scene scene, int theme, const std::
         return track;
     }
     const bool menu = scene == Scene::Menu;
-    auto load = [&](const char* filename) { return track.bgm.Load(root + "/" + filename); };
+    auto load = [&](const char* filename) {
+        return track.bgm.Load(root + "/" + filename) ||
+               track.bgm.Load(root + "/dev_rom/sound/bgm/" + filename);
+    };
     if (theme == 1) load(menu ? "music/ironia.mp3" : "music/shine.mp3");
     if (theme == 2) load(menu ? "music/deadheat.mp3" : "music/doitagain.mp3");
     if (!track.bgm.Loaded()) {
         if (menu) {
-            if (!load("menu_vox_ipad.mp3")) load("menu_vox.mp3");
+            if (!load("menu_vox.mp3")) load("menu_vox_ipad.mp3");
         } else if (scene != Scene::Fail || !load("result_fail_bgm.mp3")) {
             load("result_bgm.mp3");
         }

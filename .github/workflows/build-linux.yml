@@ -25,8 +25,9 @@ jobs:
           CXX: clang++
         run: |
           cmake -S Linux -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLINUX_SMOKE_TEST=ON
-          cmake --build build --target project-diva linux-smoke -j 4
+          cmake --build build --target project-diva linux-smoke -j 4 -- -k 0
           strip -o ProjectDivaFT-Linux-x86_64 build/project-diva
+          objcopy --add-section .libvpx_license=/usr/share/doc/libvpx-dev/copyright ProjectDivaFT-Linux-x86_64
           ./ProjectDivaFT-Linux-x86_64 --version
           ldd ProjectDivaFT-Linux-x86_64
       - name: Exercise audio, controls and USM with generated media

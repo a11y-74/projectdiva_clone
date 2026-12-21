@@ -2,7 +2,7 @@
 
 [Download the latest release](https://github.com/a11y-74/projectdiva_clone/releases/latest) · [Join Discord](https://discord.gg/584Zu9uRX) · [Donate via DonationAlerts](https://www.donationalerts.com/r/quwerix)
 
-An open-source multi-platform rhythm game engine and portable client (**Windows PC**, **Android**, and **iOS / iPadOS**) built on top of GPLv3 ComfyEngine / ComfyStudio gameplay mechanics with Future Tone UI support, Tap Mode, Classic Mode and full controller support.
+An open-source multi-platform rhythm game engine and portable client (**Windows PC**, **Linux**, **Android**, and **iOS / iPadOS**) built on top of GPLv3 ComfyEngine / ComfyStudio gameplay mechanics with Future Tone UI support, Tap Mode, Classic Mode and full controller support.
 
 ---
 
@@ -33,6 +33,23 @@ Song charts and music are likewise user-supplied via external mod / song packs (
 ---
 
 ## How to Install & Run
+
+### Linux x86_64
+
+Keep the executable beside your `assets/` and `mods/` folders. The game needs SDL2 and OpenGL ES 3. Run `chmod +x ProjectDivaFT-Linux-x86_64` once, then start it with `./ProjectDivaFT-Linux-x86_64`.
+
+Menu and result music come from the MP3 files in `assets/`. Keep `sfx/`, `menu_sfx/` and `music/` inside that folder. Song previews use OGG audio. Video playback supports unencrypted VP9 USM files.
+
+| Action | Keyboard |
+| --- | --- |
+| Triangle, Square, Cross, Circle | W A S D, I J K L, or ↑ ← ↓ → |
+| Slide left / right | Q / E or U / O |
+| Navigate menus | WASD or arrows |
+| Confirm / back | Enter or K / Esc or J |
+| Pause | Space or Esc |
+| Fullscreen | F11 or Alt+Enter |
+
+SDL2 gamepads use the face buttons and D-pad for notes, either stick for slides and Start to pause. Shoulder buttons and triggers follow your in-game bindings.
 
 ### Android
 

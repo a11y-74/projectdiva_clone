@@ -1,6 +1,7 @@
 #include "AetRenderer.h"
 #include "Renderer2D.h"
 #include "Misc/StringUtil.h"
+#include <climits>
 
 namespace Comfy::Render
 {

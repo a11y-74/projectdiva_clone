@@ -15,7 +15,6 @@ struct Binding {
 
 inline Binding keyboard(SDL_Scancode key) {
     // PlaySession uses the PC binding IDs to light the correct Classic cluster.
-    const int id = 100 + int(key);
     switch (key) {
     case SDL_SCANCODE_W: return {100,0,Up};
     case SDL_SCANCODE_UP: return {101,0,Up};
@@ -33,10 +32,10 @@ inline Binding keyboard(SDL_Scancode key) {
     case SDL_SCANCODE_U: return {113,4};
     case SDL_SCANCODE_E: return {114,5,Next};
     case SDL_SCANCODE_O: return {115,5,Options};
-    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE: return {id,-1,Confirm};
-    case SDL_SCANCODE_ESCAPE: return {id,-1,Back};
-    case SDL_SCANCODE_T: case SDL_SCANCODE_TAB: return {id,-1,Sort};
-    case SDL_SCANCODE_C: return {id,-1,Vocal};
+    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE: return {0,-1,Confirm};
+    case SDL_SCANCODE_ESCAPE: return {0,-1,Back};
+    case SDL_SCANCODE_T: case SDL_SCANCODE_TAB: return {0,-1,Sort};
+    case SDL_SCANCODE_C: return {0,-1,Vocal};
     default: return {};
     }
 }
