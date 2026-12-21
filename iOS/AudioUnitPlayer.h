@@ -74,6 +74,9 @@ public:
     double Duration() const;
     std::vector<std::string> HitSoundNames() const;
     void SetHitSoundIndex(int index);
+    std::vector<std::string> SlideSoundNames() const;
+    std::vector<std::string> ChainSoundNames() const;
+    void SetSlideSounds(int slide,int chain);
 private:
     static OSStatus Render(void* self, AudioUnitRenderActionFlags*, const AudioTimeStamp*,
                            UInt32, UInt32 frames, AudioBufferList* output);
@@ -111,6 +114,8 @@ private:
     std::vector<unsigned> hitSoundIDs_;
     std::atomic<int> selectedHitSound_ {0};
     int appliedHitSound_ = -1;
+    std::atomic<int> selectedSlide_ {-1}, selectedChain_ {-1};
+    int appliedSlide_=-1, appliedChain_=-1;
     struct QueuedSoundEvent {
         PortableDsc::SoundEventType type = PortableDsc::SoundEventType::OneShot;
         PortableDsc::ChainSoundSlot slot = PortableDsc::ChainSoundSlot::Left;

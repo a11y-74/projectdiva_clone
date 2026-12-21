@@ -104,6 +104,12 @@ $includes = @(
 $common = @('-std=c++17', '-O2', '-fms-extensions', '-Wno-abstract-final-class', '-Wno-switch', '-Wno-deprecated-declarations') + $includes
 $outDir = Join-Path $PSScriptRoot 'build-pc'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+$music = Join-Path $root 'AndroidPort\app\src\main\apk_assets\music'
+if (Test-Path $music) {
+    $musicOut = New-Item -ItemType Directory -Force -Path (Join-Path $outDir 'assets/music')
+    Copy-Item -Force -Path (Join-Path $music '*.mp3') -Destination $musicOut.FullName
+}
+
 
 $zlibObj = Join-Path $outDir 'comfy_zlib.lib'
 if (-not $WinOnly -or -not (Test-Path $zlibObj)) {

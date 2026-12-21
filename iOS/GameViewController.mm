@@ -336,7 +336,8 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
     bool _gpStickRight;
     bool _gpL2Down;
     bool _gpR2Down;
-    bool _displayLinkLocked60;
+    int _lastFpsLimit;
+    int _loadedSoundTheme;
     double _menuUnlockTime;
 }
 - (void)loadView {
@@ -605,7 +606,7 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
     [_menu addSubview:_spinner];
 
     _reloadButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_reloadButton setTitle:@"Проверить снова / Reload" forState:UIControlStateNormal];
+    [_reloadButton setTitle:@"Reload" forState:UIControlStateNormal];
     _reloadButton.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     [_reloadButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     _reloadButton.backgroundColor = [UIColor colorWithRed:10.0/255.0 green:115.0/255.0 blue:127.0/255.0 alpha:1.0];
@@ -617,7 +618,7 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
     [_menu addSubview:_reloadButton];
 
     _filesButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_filesButton setTitle:@"Открыть «Файлы» / Open Files" forState:UIControlStateNormal];
+    [_filesButton setTitle:@"Open Files" forState:UIControlStateNormal];
     _filesButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
     [_filesButton setTitleColor:[UIColor colorWithRed:0.45 green:0.88 blue:0.95 alpha:1.0] forState:UIControlStateNormal];
     _filesButton.layer.cornerRadius = 20.0;
@@ -666,6 +667,27 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
     NSURL* url = [NSURL URLWithString:[@"shareddocuments://" stringByAppendingString:docs]];
     if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
 }
+- (void)loadSoundTheme {
+    _loadedSoundTheme = _runtime->SoundTheme();
+    _audio.StopMenuMusic();
+    if (_loadedSoundTheme) {
+        NSString* root = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"music"];
+        const bool ft = _loadedSoundTheme == 2;
+        _audio.LoadMenuMusic([root stringByAppendingPathComponent:(ft ? @"deadheat.mp3" : @"ironia.mp3")].UTF8String);
+        _audio.LoadResultMusic([root stringByAppendingPathComponent:(ft ? @"doitagain.mp3" : @"shine.mp3")].UTF8String);
+    } else {
+        NSString* assetsRoot = [NSString stringWithUTF8String:Comfy::IOS::ResolveAssetsRoot().c_str()];
+        NSString* menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
+        if (![NSFileManager.defaultManager fileExistsAtPath:menuMusic])
+            menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox.mp3"];
+        if (!_audio.LoadMenuMusic(menuMusic.UTF8String))
+            NSLog(@"Menu music failed to decode: %@", menuMusic);
+        NSString* resultMusic = [assetsRoot stringByAppendingPathComponent:@"result_bgm.mp3"];
+        _audio.LoadResultMusic(resultMusic.UTF8String);
+        NSString* resultFailMusic = [assetsRoot stringByAppendingPathComponent:@"result_fail_bgm.mp3"];
+        _audio.LoadResultFailMusic(resultFailMusic.UTF8String);
+    }
+}
 - (void)initializeEngine {
     if (_runtime || ![_glView makeCurrent] || !_glView.framebufferWidth) return;
     _runtime = std::make_unique<Comfy::IOS::GameRuntime>();
@@ -688,18 +710,11 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
         // user-supplied menu WAV overrides from Files -> Project Diva FT -> Assets.
         _audio.LoadDevRomBank();
         _runtime->SetHitSoundNames(_audio.HitSoundNames());
+        _runtime->SetSlideNames(_audio.SlideSoundNames(),_audio.ChainSoundNames());
         _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
         _audio.LoadEffects([assetsRoot stringByAppendingPathComponent:@"sfx"].UTF8String);
         _audio.LoadEffects([assetsRoot stringByAppendingPathComponent:@"menu_sfx"].UTF8String);
-        NSString* menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
-        if (![NSFileManager.defaultManager fileExistsAtPath:menuMusic])
-            menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox.mp3"];
-        if (!_audio.LoadMenuMusic(menuMusic.UTF8String))
-            NSLog(@"Menu music failed to decode: %@", menuMusic);
-        NSString* resultMusic = [assetsRoot stringByAppendingPathComponent:@"result_bgm.mp3"];
-        _audio.LoadResultMusic(resultMusic.UTF8String);
-        NSString* resultFailMusic = [assetsRoot stringByAppendingPathComponent:@"result_fail_bgm.mp3"];
-        _audio.LoadResultFailMusic(resultFailMusic.UTF8String);
+        [self loadSoundTheme];
         [self resizeEngine];
         [_spinner stopAnimating];
         _spinner.hidden = YES;
@@ -749,6 +764,7 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
 }
 - (void)updateMenuAudio:(double)dt {
     if (!_runtime) return;
+    if (_loadedSoundTheme != _runtime->SoundTheme()) [self loadSoundTheme];
     _audio.SetVolumes(_runtime->ButtonVolume(), _runtime->SeVolume());
     _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
     // Only the main mode-selection menu (1) plays the looping VOX BGM;
@@ -759,7 +775,7 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
         if (_previewLoaded || _previewDecoding || !_previewPath.empty()) [self stopPreview];
         _audio.StopMenuMusic();
         _audio.SetResultMusicGain(0.55f);
-        if (_runtime->ResultFailed()) {
+        if (_loadedSoundTheme == 0 && _runtime->ResultFailed()) {
             _audio.StopResultMusic();
             if (!_audio.ResultFailMusicPlaying()) _audio.PlayResultFailMusic();
         } else {
@@ -967,6 +983,7 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
 - (void)startDisplayLink {
     if (_displayLink) return;
     _lastTick = mach_absolute_time();
+    _lastFpsLimit = -1;
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(draw:)];
     if (@available(iOS 15.0, *)) {
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
@@ -1006,12 +1023,15 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
         return;
     }
     if (_runtime) _videoScaleMode = _runtime->VideoScaling();
-    if (@available(iOS 15.0, *)) {
-        const NSInteger maxFps = std::max<NSInteger>(60, UIScreen.mainScreen.maximumFramesPerSecond);
-        if (!_displayLinkLocked60) {
-            _displayLinkLocked60 = true;
-            const float target = static_cast<float>(maxFps);
-            _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, target, target);
+    const int limit = _runtime ? _runtime->FpsLimit() : 0;
+    if (limit != _lastFpsLimit) {
+        _lastFpsLimit = limit;
+        const int maximum = (int)UIScreen.mainScreen.maximumFramesPerSecond;
+        const int target = limit ? std::min(limit, maximum) : maximum;
+        if (@available(iOS 15.0, *)) {
+            _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(std::min(60, target), target, target);
+        } else {
+            _displayLink.preferredFramesPerSecond = target;
         }
     }
     [_glView bindFramebuffer];
@@ -1097,7 +1117,12 @@ int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
     }
     if (_runtime && !_runtime->Playing()) _runtime->Update(0, dt);
     [self updateMenuAudio:dt];
-    if (_runtime) _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
+    if (_runtime) {
+        _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
+        _audio.SetSlideSounds(_runtime->SlideIndex(),_runtime->ChainIndex());
+        Comfy::PortableDsc::SoundEvent preview {};
+        if (_runtime->TakePreview(preview)) _audio.Handle(preview);
+    }
     glViewport(0, 0, _glView.framebufferWidth, _glView.framebufferHeight);
     glClearColor(0.004f, 0.035f, 0.075f, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);

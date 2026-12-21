@@ -250,6 +250,30 @@ int main(int argc, char** argv)
     CHECK(finishing.Frame().hud.modifiers.hiSpeed);
     finishing.ResultMenuDown();
     finishing.ResultMenuConfirm();
+    CHECK(finishing.TakeExitRequest() == PlayExitRequest::ReturnCurrentTime);
+    finishing.ResultMenuDown();
+    finishing.ResultMenuConfirm();
+    CHECK(finishing.IsPlaying());
+    CHECK(!finishing.Score().completed);
+
+    RenderFrontendData focus {};
+    using Hit = FrontendHitKind;
+    CHECK(MenuTouchState::Activate(focus, {Hit::Menu, 0}));
+    CHECK(!MenuTouchState::Activate(focus, {Hit::Menu, 1}));
+    CHECK(focus.mainMenuCursor == 1);
+    CHECK(MenuTouchState::Activate(focus, {Hit::Menu, 1}));
+    focus.mainMenuCursor = 0;
+    CHECK(!MenuTouchState::Activate(focus, {Hit::Menu, 1}));
+    CHECK(MenuTouchState::Activate(focus, {Hit::Back}));
+    focus.customPage = 1;
+    CHECK(!MenuTouchState::Activate(focus, {Hit::CustomOption, 32}));
+    CHECK(focus.customCursor == 2);
+    CHECK(MenuTouchState::Activate(focus, {Hit::CustomOption, 32}));
+    focus.soundCategory = 3;
+    focus.soundChoices.resize(2);
+    CHECK(!MenuTouchState::Activate(focus, {Hit::CustomOption, 1001}));
+    CHECK(focus.soundCursor == 1);
+    CHECK(MenuTouchState::Activate(focus, {Hit::CustomOption, 1001}));
     CHECK(finishing.Score().comboCount >= 0);
     bool commandSeen = false;
     for (const auto& command : rendering.Commands())

@@ -37,8 +37,14 @@ object LauncherPrefs {
         "dev_rom/sound/button.farc"
     )
 
-    fun defaultAssetsDir(context: Context): File =
-        File(context.getExternalFilesDir(null) ?: context.filesDir, "assets_data").apply { mkdirs() }
+    fun defaultAssetsDir(context: Context): File {
+        val base = context.getExternalFilesDir(null) ?: context.filesDir
+        val current = File(base, "assets")
+        val legacy = File(base, "assets_data")
+        if (!current.exists() && legacy.isDirectory && !legacy.renameTo(current)) return legacy
+        if (!hasRequiredAssets(current) && hasRequiredAssets(legacy)) return legacy
+        return current.apply { mkdirs() }
+    }
 
     fun defaultModsDir(context: Context): File =
         File(context.getExternalFilesDir(null) ?: context.filesDir, "rom").apply { mkdirs() }
@@ -111,8 +117,10 @@ object LauncherPrefs {
                 var entry = zis.nextEntry
                 while (entry != null) {
                     val norm = entry.name.replace('\\', '/').trimStart('/')
+                    if (norm.startsWith("dev_rom/") || norm.startsWith("rom/") ||
+                        norm.startsWith("MEGA/")) break
                     val idx = norm.indexOf("/dev_rom/")
-                    if (idx > 0 && norm.indexOf('/') == idx) {
+                    if (idx > 0) {
                         stripPrefix = norm.substring(0, idx + 1)
                         break
                     }
@@ -179,7 +187,6 @@ object LauncherPrefs {
         targetDir.mkdirs()
         val canonicalRoot = targetDir.canonicalPath + File.separator
         var extracted = 0
-        val buffer = ByteArray(64 * 1024)
 
         context.contentResolver.openInputStream(zipUri)?.use { raw ->
             ZipInputStream(BufferedInputStream(raw)).use { zis ->
@@ -199,11 +206,15 @@ object LauncherPrefs {
                             outFile.mkdirs()
                         } else {
                             outFile.parentFile?.mkdirs()
-                            FileOutputStream(outFile).use { fos ->
-                                var n: Int
-                                while (zis.read(buffer).also { n = it } > 0) {
-                                    fos.write(buffer, 0, n)
+                            // Replace only after the complete entry (including CRC) has been read.
+                            val tmp = File.createTempFile("import-", ".tmp", outFile.parentFile)
+                            try {
+                                FileOutputStream(tmp).use { fos ->
+                                    zis.copyTo(fos, 64 * 1024)
                                 }
+                                check(tmp.renameTo(outFile)) { "Cannot replace $rel" }
+                            } finally {
+                                tmp.delete()
                             }
                             extracted++
                             if (extracted % 10 == 0) onProgress(extracted)
@@ -249,7 +260,12 @@ object LauncherPrefs {
     private fun parsePvDbInFolder(folder: File): List<ModSongInfo> {
         val dbFiles = folder.listFiles().orEmpty()
             .filter { f ->
-                f.isFile && (f.name.equals("pv_db.txt", true) || f.name.lowercase().endsWith("_pv_db.txt"))
+                if (!f.isFile) return@filter false
+                val low = f.name.lowercase()
+                if (low.endsWith(".bak") || low.endsWith(".tmp") || low.endsWith(".orig") || low.endsWith(".disabled"))
+                    return@filter false
+                low == "pv_db.txt" || low == "pv_db" || low.contains("_pv_db") ||
+                    (low.startsWith("pv_db_") && low.endsWith(".txt"))
             }
             .sortedBy { it.name.lowercase() }
         if (dbFiles.isEmpty()) return emptyList()
@@ -264,7 +280,7 @@ object LauncherPrefs {
                         val eq = line.indexOf('=')
                         val dot = line.indexOf('.')
                         if (eq <= 0 || dot <= 3 || dot > eq) return@forEach
-                        val id = line.substring(3, dot).toIntOrNull() ?: return@forEach
+                        val id = line.substring(3, dot).toIntOrNull()?.takeIf { it >= 0 } ?: return@forEach
                         val key = line.substring(dot + 1, eq).trim()
                         val value = line.substring(eq + 1).trim()
                         records.getOrPut(id) { HashMap() }[key] = value

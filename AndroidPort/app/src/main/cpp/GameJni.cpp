@@ -5,6 +5,7 @@
 #include "PortableComfyPlatform.h"
 #include "PortableRenderer2D.h"
 #include "PortableRenderSession.h"
+#include "MobileCustomization.h"
 #include "RecordStore.h"
 #include "SettingsStore.h"
 #include "NativeAudio.h"
@@ -138,6 +139,8 @@ namespace
     bool captureSafeAudio = true;
     std::string packRootPath;
     Comfy::PortableDsc::RenderFrontendData frontend;
+    Comfy::PortableDsc::MenuTouchState menuInput;
+    Comfy::PortableDsc::MobileCustomization custom;
 
     void RefreshModLabels()
     {
@@ -186,15 +189,16 @@ namespace
             std::error_code ec;
             const auto p = std::filesystem::u8path(path);
             if (!std::filesystem::is_directory(p, ec)) return;
-            if (std::find(roots.begin(), roots.end(), path) == roots.end())
-                roots.push_back(path);
+            auto pushIfNew = [&](const std::filesystem::path& dir) {
+                std::error_code dec;
+                for (const auto& ex : roots)
+                    if (std::filesystem::equivalent(std::filesystem::u8path(ex), dir, dec) && !dec) return;
+                roots.push_back(dir.u8string());
+            };
+            pushIfNew(p);
             const auto nestedRom = p / "rom";
             if (std::filesystem::is_directory(nestedRom, ec))
-            {
-                const std::string romStr = nestedRom.u8string();
-                if (std::find(roots.begin(), roots.end(), romStr) == roots.end())
-                    roots.push_back(romStr);
-            }
+                pushIfNew(nestedRom);
         };
         addRoot(songRoot);
         if (!packRootPath.empty())
@@ -226,6 +230,9 @@ namespace
             const auto extPath = std::filesystem::u8path(extAssets);
             addRoot((extPath / "dev_rom").u8string());
             addRoot((extPath / "rom").u8string());
+            addRoot((extPath / "MEGA").u8string());
+            addRoot((extPath.parent_path() / "assets" / "rom").u8string());
+            addRoot((extPath.parent_path() / "assets" / "MEGA").u8string());
         }
         return roots;
     }
@@ -437,7 +444,16 @@ namespace
 
     void SetMenuScreen(int screen)
     {
+        if(menuScreen==6 && screen!=6) Comfy::Android::PreviewPreset(0,-1);
+        if(screen==6) {
+            frontend.customPage=frontend.soundCategory=frontend.customCursor=0;
+            custom.banks[0]=Comfy::Android::ButtonSfxPresetNames();
+            custom.banks[1]=Comfy::Android::SlideSfxPresetNames();
+            custom.banks[2]=Comfy::Android::ChainSfxPresetNames();
+            custom.Labels(frontend);
+        }
         menuScreen = screen;
+        if (screen == 3) frontend.optionCursor = Comfy::PortableDsc::OptionMenu::Sound;
         atomicMenuScreen.store(screen, std::memory_order_release);
         frontend.mode = screen == 1 ? Comfy::PortableDsc::FrontendMode::MainMenu :
             screen == 2 ? Comfy::PortableDsc::FrontendMode::SongSelect :
@@ -627,14 +643,16 @@ namespace
         }
         else if (menuScreen == 3)
         {
-            const int optionCount = 12;
-            if (action <= 1) frontend.optionCursor =
-                (frontend.optionCursor + (action == 0 ? optionCount - 1 : 1)) % optionCount;
-            else if (action == 5) SetMenuScreen(optionsReturnScreen);
-            else if (action == 2 || action == 3 || action == 4)
-            {
-                const int direction = action == 2 ? -1 : 1;
-                if (frontend.optionCursor == 0)
+            using Options = Comfy::PortableDsc::OptionMenu;
+        if (action <= 1) frontend.optionCursor = Options::Move(frontend.optionCursor, action == 0 ? -1 : 1);
+        else if (action == 5) {
+            if (!Options::Back(frontend.optionCursor)) SetMenuScreen(optionsReturnScreen);
+        } else if (action >= 2 && action <= 4) {
+            const int direction = action == 2 ? -1 : 1;
+            auto& s = frontend.settings;
+            if (Options::Adjust(frontend.optionCursor, direction, s)) {
+                frontend.selectionElapsed = 0;
+            } else if (frontend.optionCursor == 0)
                 {
                     frontend.textureQuality = (frontend.textureQuality + (direction < 0 ? 3 : 1)) % 4;
                     pv3dSettingsDirty.store(true, std::memory_order_release);
@@ -713,62 +731,14 @@ namespace
         }
         else if (menuScreen == 6)
         {
-            if (action <= 1) frontend.customCursor = (frontend.customCursor + (action == 0 ? 9 : 1)) % 10;
-            else if (action == 5) {
-                if (frontend.modifiersOpen) { frontend.modifiersOpen = false; return; }
-                SetMenuScreen(1);
-            }
-            else if (action == 2 || action == 3 || action == 4)
-            {
-                const int dir = action == 2 ? -1 : 1;
-                const auto& btnNames = Comfy::Android::ButtonSfxPresetNames();
-                const auto& sldNames = Comfy::Android::SlideSfxPresetNames();
-                const auto& chnNames = Comfy::Android::ChainSfxPresetNames();
-                auto stepList = [&](int& idx, const std::vector<std::string>& list)
-                {
-                    if (list.empty()) return;
-                    const int n = static_cast<int>(list.size());
-                    for (int k = 0; k < n; ++k) {
-                        idx = (idx + dir + n) % n;
-                        if (!list[idx].empty()) break;
-                    }
-                };
-                if (frontend.customCursor == 0)
-                {
-                    frontend.settings.noteIconStyle = static_cast<Comfy::PortableDsc::NoteIconStyle>(
-                        (static_cast<int>(frontend.settings.noteIconStyle) + dir + 4) % 4);
-                    if (renderHelper)
-                        Comfy::PortableDsc::SetTargetRenderHelperIconStyle(*renderHelper, frontend.settings.noteIconStyle);
-                }
-                else if (frontend.customCursor == 1)
-                {
-                    stepList(frontend.settings.hitSoundIndex, btnNames);
-                    if (!btnNames.empty()) frontend.hitSoundLabel = btnNames[frontend.settings.hitSoundIndex];
-                    Comfy::Android::SetCustomSfxPreset(frontend.settings.hitSoundIndex, frontend.settings.slideSoundIndex, frontend.settings.chainSlideSoundIndex);
-                }
-                else if (frontend.customCursor == 2)
-                {
-                    stepList(frontend.settings.slideSoundIndex, sldNames);
-                    if (!sldNames.empty()) frontend.slideSoundLabel = sldNames[frontend.settings.slideSoundIndex];
-                    Comfy::Android::SetCustomSfxPreset(frontend.settings.hitSoundIndex, frontend.settings.slideSoundIndex, frontend.settings.chainSlideSoundIndex);
-                }
-                else if (frontend.customCursor == 3)
-                {
-                    stepList(frontend.settings.chainSlideSoundIndex, chnNames);
-                    if (!chnNames.empty()) frontend.chainSlideSoundLabel = chnNames[frontend.settings.chainSlideSoundIndex];
-                    Comfy::Android::SetCustomSfxPreset(frontend.settings.hitSoundIndex, frontend.settings.slideSoundIndex, frontend.settings.chainSlideSoundIndex);
-                }
-                else if (frontend.customCursor == 4)
-                    frontend.settings.tapPadOpacity = std::clamp(frontend.settings.tapPadOpacity + dir * 10, 0, 100);
-                else if (frontend.customCursor == 5) SetMenuScreen(1);
-                else if (frontend.customCursor >= 6 && frontend.customCursor <= 9)
-                {
-                    auto* slot = (frontend.customCursor == 6) ? &frontend.settings.bindL1
-                        : (frontend.customCursor == 7) ? &frontend.settings.bindR1
-                        : (frontend.customCursor == 8) ? &frontend.settings.bindL2
-                        : &frontend.settings.bindR2;
-                    const int cnt = static_cast<int>(Comfy::PortableDsc::TriggerBind::Count);
-                    *slot = static_cast<Comfy::PortableDsc::TriggerBind>((static_cast<int>(*slot) + dir + cnt) % cnt);
+            if(!custom.Action(frontend,action)) SetMenuScreen(1);
+            else {
+                if(renderHelper) Comfy::PortableDsc::SetTargetRenderHelperIconStyle(*renderHelper,frontend.settings.noteIconStyle);
+                const auto& cfg=frontend.settings;
+                Comfy::Android::SetCustomSfxPreset(cfg.hitSoundIndex,cfg.slideSoundIndex,cfg.chainSlideSoundIndex);
+                if(custom.previewChanged) {
+                    Comfy::Android::PreviewPreset(custom.previewCategory,custom.previewId);
+                    custom.previewChanged=false;
                 }
                 SaveSettings();
             }
@@ -792,25 +762,10 @@ namespace
     }
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root, jboolean sharedMedia)
+static std::vector<std::string> CollectPackRoots(const std::string& path)
 {
-    if (!root) return JNI_FALSE;
-    const char* chars = env->GetStringUTFChars(root, nullptr);
-    if (!chars) return JNI_FALSE;
-    const std::string path(chars);
-    env->ReleaseStringUTFChars(root, chars);
-    std::vector<Comfy::PortableDsc::ModSong> songs;
-    std::string error;
-    const bool packLoaded = Comfy::PortableDsc::LoadModSongPack(path, songs, error);
-    if (!packLoaded)
-        __android_log_print(ANDROID_LOG_WARN, "ComfyGame", "Pack load notice: %s", error.c_str());
-    for (auto& song : songs)
-    {
-        for (auto& chart : song.charts)
-            chart.enabled = chart.enabled && std::filesystem::is_regular_file(chart.path);
-    }
-    // Preload module catalog OUTSIDE gameMutex so startup disk I/O never stalls the UI thread.
+    // Collect global mod/ROM roots BEFORE LoadModSongPack so cross-pack audio/chart/artwork/stage/module
+    // resources are immediately visible globally by pv_id across ALL mounted packs!
     std::vector<std::string> preRoots;
     {
         auto addPre = [&](const std::string& p) {
@@ -818,14 +773,17 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
             std::error_code ec;
             const auto fp = std::filesystem::u8path(p);
             if (!std::filesystem::is_directory(fp, ec)) return;
-            if (std::find(preRoots.begin(), preRoots.end(), p) == preRoots.end()) preRoots.push_back(p);
+            auto pushIfNew = [&](const std::filesystem::path& dir) {
+                std::error_code dec;
+                for (const auto& ex : preRoots)
+                    if (std::filesystem::equivalent(std::filesystem::u8path(ex), dir, dec) && !dec) return;
+                preRoots.push_back(dir.u8string());
+            };
+            pushIfNew(fp);
             const auto nr = fp / "rom";
-            if (std::filesystem::is_directory(nr, ec)) {
-                const std::string s = nr.u8string();
-                if (std::find(preRoots.begin(), preRoots.end(), s) == preRoots.end()) preRoots.push_back(s);
-            }
+            if (std::filesystem::is_directory(nr, ec))
+                pushIfNew(nr);
         };
-        if (!songs.empty()) addPre(songs.front().romRoot);
         const auto base = std::filesystem::u8path(path);
         const auto modsDir = base / "mods";
         std::error_code ec;
@@ -840,8 +798,56 @@ Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root
         if (!extAssets.empty()) {
             addPre(extAssets);
             addPre((std::filesystem::u8path(extAssets) / "dev_rom").u8string());
-            addPre((std::filesystem::u8path(extAssets) / "rom").u8string());
+            const auto ext = std::filesystem::u8path(extAssets);
+            for (const auto& dir : {ext, ext.parent_path() / "assets"})
+                for (const auto* name : {"rom", "MEGA"}) addPre((dir / name).u8string());
         }
+    }
+    return preRoots;
+
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_comfy_port_MainActivity_prepareSoundMods(JNIEnv* env,jobject,jstring root)
+{
+    const char* chars=env->GetStringUTFChars(root,nullptr);
+    if(!chars) return;
+    const std::string path(chars);
+    env->ReleaseStringUTFChars(root,chars);
+    Comfy::PortableDsc::SetGlobalModRoots(CollectPackRoots(path));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_comfy_port_MainActivity_openSongPack(JNIEnv* env, jobject, jstring root, jboolean sharedMedia)
+{
+    if (!root) return JNI_FALSE;
+    const char* chars = env->GetStringUTFChars(root, nullptr);
+    if (!chars) return JNI_FALSE;
+    const std::string path(chars);
+    env->ReleaseStringUTFChars(root, chars);
+    auto preRoots=CollectPackRoots(path);
+    Comfy::PortableDsc::SetGlobalModRoots(preRoots);
+
+    std::vector<Comfy::PortableDsc::ModSong> songs;
+    std::string error;
+    std::vector<std::string> assetPacks;
+    const auto ext = std::filesystem::u8path(Comfy::Android::GetExternalAssetsDir());
+    if (!ext.empty()) {
+        for (const auto* name : {"rom", "MEGA"}) {
+            std::error_code ec;
+            auto folder = ext.parent_path() / "assets" / name;
+            if (!std::filesystem::is_directory(folder, ec)) folder = ext / name;
+            if (!std::filesystem::is_directory(folder, ec)) continue;
+            assetPacks.push_back(folder.u8string());
+        }
+    }
+    const bool packLoaded = Comfy::PortableDsc::LoadModSongPack(path, songs, error, assetPacks);
+    if (!packLoaded)
+        __android_log_print(ANDROID_LOG_WARN, "ComfyGame", "Pack load notice: %s", error.c_str());
+    for (auto& song : songs)
+    {
+        for (auto& chart : song.charts)
+            chart.enabled = chart.enabled && std::filesystem::is_regular_file(chart.path);
     }
     const auto preloadedModules = Comfy::Diva3D::Diva3DPvPlayer::LoadModuleCatalog(preRoots);
 
@@ -901,6 +907,13 @@ Java_org_comfy_port_MainActivity_menuVideoScaling(JNIEnv*, jobject)
     return frontend.videoScaling;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_org_comfy_port_MainActivity_menuPresentation(JNIEnv*, jobject)
+{
+    std::lock_guard<std::mutex> lock(gameMutex);
+    return (frontend.settings.fpsLimit << 2) | frontend.settings.soundTheme;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_comfy_port_MainActivity_menuCaptureSafeAudio(JNIEnv*, jobject)
 {
@@ -928,6 +941,7 @@ Java_org_comfy_port_MainActivity_menuUpdate(JNIEnv*, jobject, jdouble dt)
         const double clamped = std::clamp(static_cast<double>(dt), 0.0, 0.1);
         frontend.animElapsed += clamped;
         frontend.selectionElapsed += clamped;
+        menuInput.Update(frontend,clamped);
         const float targetOpen = (menuScreen == 2 && frontend.modifiersOpen) ? 1.0f : 0.0f;
         const float step = static_cast<float>(clamped) * 5.5f;
         if (frontend.modifiersOpenAnim < targetOpen) frontend.modifiersOpenAnim = std::min(targetOpen, frontend.modifiersOpenAnim + step);
@@ -968,9 +982,13 @@ Java_org_comfy_port_MainActivity_menuTouch(JNIEnv*, jobject, jfloat x, jfloat y)
     frontend.viewportTop = vp.top;
     frontend.viewportBottom = vp.bottom;
     frontend.showMobileNav = true;
-    const auto hit = Comfy::PortableDsc::HitTestFrontendUI(
+    auto hit = Comfy::PortableDsc::HitTestFrontendUI(
         *renderHelper, frontend, vec2(x, y));
     using Comfy::PortableDsc::FrontendHitKind;
+    if (!menuInput.Activate(frontend,hit)) {
+        if(hit.kind==FrontendHitKind::CustomOption && hit.index>=1000) MenuAction(8);
+        return hit.kind==FrontendHitKind::None ? 0 : 2;
+    }
     switch (hit.kind)
     {
     case FrontendHitKind::Back:
@@ -1083,37 +1101,17 @@ Java_org_comfy_port_MainActivity_menuTouch(JNIEnv*, jobject, jfloat x, jfloat y)
         RefreshSongs();
         frontend.animElapsed = 0.0;
         return 3;
-    case FrontendHitKind::OptionPage:
-        frontend.optionCursor = (frontend.optionCursor >= 7) ? 0 : 7;
-        frontend.selectionElapsed = 0.0;
-        return 4;
     case FrontendHitKind::Option:
-        if (frontend.optionCursor != hit.index)
-        {
-            frontend.optionCursor = hit.index;
-            frontend.selectionElapsed = 0.0;
-            return 2;
-        }
-        if (hit.direction != 0)
-        {
-            MenuAction(hit.direction < 0 ? 2 : 3);
-            return 4;
-        }
-        return 0;
-    case FrontendHitKind::CustomOption:
-        if (frontend.customCursor != hit.index)
-        {
-            frontend.customCursor = hit.index;
-            frontend.selectionElapsed = 0.0;
-            return 2;
-        }
-        if (hit.index == 5) { MenuAction(4); return 5; }
-        if (hit.direction != 0)
-        {
-            MenuAction(hit.direction < 0 ? 2 : 3);
-            return 4;
-        }
-        return 0;
+        frontend.optionCursor = hit.index;
+        frontend.selectionElapsed = 0;
+        MenuAction(hit.direction < 0 ? 2 : 3);
+        return 4;
+    case FrontendHitKind::CustomOption: {
+        int action=custom.Tap(frontend,hit);
+        if(action>=0) MenuAction(action);
+        else if(frontend.soundCategory) MenuAction(8);
+        return 4;
+    }
     case FrontendHitKind::Favorite:
         if (const auto* song = CurrentSong())
         {
@@ -1436,6 +1434,17 @@ Java_org_comfy_port_MainActivity_gamePress(JNIEnv*, jobject, jint id, jint flags
             if (Comfy::PortableDsc::ResolveTriggerBind(bind, bf, sp, cm, rightSide))
                 game->Press({ id, bf, sp, cm }, time);
             return;
+        }
+        const bool face=id>=20096 && id<=20100;
+        if(face || (id>=20019 && id<=20022) || id==30003) {
+            for(int k=0;k<4;k++) if(flags==(1<<k)) {
+                Comfy::PortableDsc::ButtonFlags bf=0;
+                Comfy::PortableDsc::SlidePosition sp {};
+                u16 cm=0;
+                if(Comfy::PortableDsc::ResolveTriggerBind(game->Settings().padButtons[k+(face?0:4)],bf,sp,cm,face))
+                    game->Press({id,bf,sp,cm},time);
+                return;
+            }
         }
         // Map Android gamepad right-side face buttons (KEYCODE_BUTTON_A/B/X/Y = 96..100) to right Classic cluster,
         // D-pad/HAT to left Classic cluster!
@@ -1865,6 +1874,8 @@ Java_org_comfy_port_MainActivity_renderDrawFrame(JNIEnv*, jobject, jboolean draw
     i32 q3dNow = 1;
     i32 rhNow = -1;
     i32 texQNow = 1;
+    int aaNow=0;
+    bool megaMixNow = false;
     double songTimeNow = 0.0;
     bool needLoad3d = false;
     bool wantUnload3d = false;
@@ -1892,8 +1903,11 @@ Java_org_comfy_port_MainActivity_renderDrawFrame(JNIEnv*, jobject, jboolean draw
         q3dNow = frontend.quality3d;
         rhNow = frontend.renderHeight;
         texQNow = frontend.textureQuality;
+        aaNow=frontend.settings.antiAliasing;
+        megaMixNow = frontend.settings.megaMix;
         if (hasGame)
             songTimeNow = game->PlaybackTime() + currentChartSongOffset;
+        if (resultActive) pv3dAttempted = false;
         wantUnload3d = (!hasGame || resultActive || (curScreen != 4 && curScreen != 5));
         if ((curScreen == 4 || curScreen == 5) && hasGame && !resultActive && !pv3dAttempted)
         {
@@ -1978,6 +1992,8 @@ Java_org_comfy_port_MainActivity_renderDrawFrame(JNIEnv*, jobject, jboolean draw
     bool rendered3d = false;
     if (curScreen == 4 && hasGame && !resultActive && enable3dNow && pv3d.IsLoaded())
     {
+        pv3d.SetAntiAliasing(aaNow);
+        pv3d.SetMegaMix(megaMixNow);
         pv3d.RenderAtSongTime(songTimeNow, sw, sh);
         localBackend->SetViewport(sw, sh);
         rendered3d = true;

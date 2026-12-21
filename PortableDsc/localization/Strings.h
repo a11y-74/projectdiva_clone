@@ -4,31 +4,30 @@
 
 namespace Comfy::PortableDsc
 {
-    inline std::string_view UiText(UiLanguage language, std::string_view key)
+    inline std::string_view UiText(UiLanguage /*language*/, std::string_view key)
     {
-        const bool ru = language == UiLanguage::Russian;
-        if (key == "start") return ru ? "НАЧАТЬ РИТМ-ИГРУ" : "START RHYTHM GAME";
-        if (key == "vocal") return ru ? "ВОКАЛ: " : "VOCAL: ";
-        if (key == "rhythm") return ru ? "РИТМ-ИГРА" : "RHYTHM GAME";
-        if (key == "customize") return ru ? "НАСТРОЙКА" : "CUSTOMIZATION";
-        if (key == "playlists") return ru ? "ПЛЕЙЛИСТЫ" : "CUSTOM PLAYLISTS";
-        if (key == "gallery") return ru ? "ГАЛЕРЕЯ" : "GALLERY";
-        if (key == "open_chart") return ru ? "ОТКРЫТЬ .DSC" : "OPEN .DSC FILE...";
-        if (key == "options") return ru ? "НАСТРОЙКИ" : "OPTIONS";
-        if (key == "language") return ru ? "ЯЗЫК" : "LANGUAGE";
-        if (key == "controls") return ru ? "УПРАВЛЕНИЕ" : "CONTROLS";
-        if (key == "visual_theme") return ru ? "ОФОРМЛЕНИЕ" : "VISUAL THEME";
-        if (key == "bgm_volume") return ru ? "ГРОМКОСТЬ МУЗЫКИ" : "BGM VOLUME";
-        if (key == "button_volume") return ru ? "ЗВУК КНОПОК" : "BUTTON SFX VOL";
-        if (key == "hit_sound") return ru ? "ЗВУК ПОПАДАНИЯ" : "HIT SOUND";
-        if (key == "system_volume") return ru ? "СИСТЕМНЫЕ ЗВУКИ" : "SYSTEM SE VOL";
-        if (key == "timing_offset") return ru ? "ЗАДЕРЖКА" : "TIMING OFFSET";
-        if (key == "back") return ru ? "НАЗАД" : "BACK TO MENU";
-        if (key == "standard") return ru ? "ОБЫЧНЫЕ КНОПКИ" : "STANDARD BUTTONS";
-        if (key == "arcade") return ru ? "АРКЕЙД: 4 ПОЛОСЫ" : "ARCADE: FOUR LANES";
-        if (key == "classic") return ru ? "КЛАССИКА: 8 КНОПОК" : "CLASSIC: EIGHT BUTTONS";
-        if (key == "success") return ru ? "УСПЕХ" : "SUCCESS";
-        if (key == "classic_controls") return ru ? "КЛАССИКА" : "CLASSIC";
+        if (key == "start") return "START RHYTHM GAME";
+        if (key == "vocal") return "VOCAL: ";
+        if (key == "rhythm") return "RHYTHM GAME";
+        if (key == "customize") return "CUSTOMIZATION";
+        if (key == "playlists") return "CUSTOM PLAYLISTS";
+        if (key == "gallery") return "GALLERY";
+        if (key == "open_chart") return "OPEN .DSC FILE...";
+        if (key == "options") return "OPTIONS";
+        if (key == "language") return "LANGUAGE";
+        if (key == "controls") return "CONTROLS";
+        if (key == "visual_theme") return "VISUAL THEME";
+        if (key == "bgm_volume") return "BGM VOLUME";
+        if (key == "button_volume") return "BUTTON SFX VOL";
+        if (key == "hit_sound") return "HIT SOUND";
+        if (key == "system_volume") return "SYSTEM SE VOL";
+        if (key == "timing_offset") return "TIMING OFFSET";
+        if (key == "back") return "BACK TO MENU";
+        if (key == "standard") return "STANDARD BUTTONS";
+        if (key == "arcade") return "ARCADE: FOUR LANES";
+        if (key == "classic") return "CLASSIC: EIGHT BUTTONS";
+        if (key == "success") return "SUCCESS";
+        if (key == "classic_controls") return "CLASSIC";
         return key;
     }
 }

@@ -233,7 +233,7 @@ namespace Comfy::Diva3D
 		};
 		std::vector<ItemHierarchy> hierarchies;
 		std::vector<A3DLightAnim> lights;
-		A3DCurve exposure, autoExposure;
+		A3DCurve exposure, autoExposure, saturation, gamma;
 		struct DepthFog
 		{
 			A3DCurve density, start, end, color[3];
@@ -382,24 +382,30 @@ namespace Comfy::Diva3D
 			return tr;
 		}
 
-		mat4 SampleObjectWorldMatrix(size_t index, f32 frame, int depth = 0) const
+		// Walk the complete parent chain without recursion. A valid hierarchy
+		// cannot visit more nodes than there are objects in the archive.
+		mat4 SampleObjectWorldMatrix(size_t index, f32 frame) const
 		{
-			if (index >= objects.size() || depth > 12) return mat4(1.0f);
-			const auto& obj = objects[index];
-			const mat4 local = obj.transform.valid ? obj.transform.SampleMatrix(frame) : mat4(1.0f);
-			if (obj.parentIndex >= 0 && static_cast<size_t>(obj.parentIndex) < objects.size() && static_cast<size_t>(obj.parentIndex) != index)
-				return SampleObjectWorldMatrix(static_cast<size_t>(obj.parentIndex), frame, depth + 1) * local;
-			return local;
+			mat4 world(1.0f);
+			for (size_t n = 0; index < objects.size() && n < objects.size(); ++n)
+			{
+				const auto& obj = objects[index];
+				if (obj.transform.valid) world = obj.transform.SampleMatrix(frame) * world;
+				if (obj.parentIndex < 0 || size_t(obj.parentIndex) == index) break;
+				index = size_t(obj.parentIndex);
+			}
+			return world;
 		}
 
-		bool SampleObjectWorldVisible(size_t index, f32 frame, int depth = 0) const
+		bool SampleObjectWorldVisible(size_t index, f32 frame) const
 		{
-			if (index >= objects.size() || depth > 12) return true;
-			const auto& obj = objects[index];
-			if (obj.transform.valid && !obj.transform.SampleVisible(frame))
-				return false;
-			if (obj.parentIndex >= 0 && static_cast<size_t>(obj.parentIndex) < objects.size() && static_cast<size_t>(obj.parentIndex) != index)
-				return SampleObjectWorldVisible(static_cast<size_t>(obj.parentIndex), frame, depth + 1);
+			for (size_t n = 0; index < objects.size() && n < objects.size(); ++n)
+			{
+				const auto& obj = objects[index];
+				if (obj.transform.valid && !obj.transform.SampleVisible(frame)) return false;
+				if (obj.parentIndex < 0 || size_t(obj.parentIndex) == index) break;
+				index = size_t(obj.parentIndex);
+			}
 			return true;
 		}
 
@@ -693,16 +699,35 @@ namespace Comfy::Diva3D
 				const auto id=name=="Z" ? 0u : name=="Height" ? 1u : getU32(p+"id",getU32(p+"type",i));
 				if (id>2) continue;
 				auto& fog=id==0 ? depthFog : id==1 ? heightFog : bumpFog;
-				fog.density = readCurve(p + "density");
-				fog.start = readCurve(p + "start");
-				fog.end = readCurve(p + "end");
-				fog.color[0] = readCurve(p + "Diffuse.r");
-				fog.color[1] = readCurve(p + "Diffuse.g");
-				fog.color[2] = readCurve(p + "Diffuse.b");
+				// An enabled fog channel with a NONE key explicitly sets zero.
+				// Only missing channels inherit the stage preset.
+				auto fogChannel = [&](const std::string& key) {
+					auto curve = readCurve(p + key);
+					if (!curve.HasData() && getStr(p + key) == "true" &&
+						getU32(p + key + ".type", 1) == 0)
+						curve.type = 1;
+					return curve;
+				};
+				auto colorChannel = [&](const std::string& group, const char* ch) {
+					const std::string key = group + "." + ch;
+					auto curve = readCurve(key);
+					if (!curve.HasData() && getStr(group) == "true" &&
+						getU32(key + ".type", 1) == 0)
+						curve.type = 1;
+					return curve;
+				};
+				fog.density = fogChannel("density");
+				fog.start = fogChannel("start");
+				fog.end = fogChannel("end");
+				fog.color[0] = colorChannel(p + "Diffuse", "r");
+				fog.color[1] = colorChannel(p + "Diffuse", "g");
+				fog.color[2] = colorChannel(p + "Diffuse", "b");
 			}
 
 			exposure = readCurve("camera_auxiliary.exposure");
 			autoExposure = readCurve("camera_auxiliary.auto_exposure");
+			saturation = readCurve("camera_auxiliary.saturate");
+			gamma = readCurve("camera_auxiliary.gamma");
 			// A present switch with a zero curve explicitly disables adaptation.
 			if (!autoExposure.HasData() && getStr("camera_auxiliary.auto_exposure") == "true")
 				autoExposure.type = 1;
@@ -718,17 +743,25 @@ namespace Comfy::Diva3D
 				lt.type = getStr(lp + "type");
 				if (lt.id == 5 || lt.name == "CharColor")
 					lt.charColorWeight = readCurve(lp + "Specular.a");
-				lt.ambient[0] = readCurve(lp + "Ambient.r");
-				lt.ambient[1] = readCurve(lp + "Ambient.g");
-				lt.ambient[2] = readCurve(lp + "Ambient.b");
+				auto lightColorChannel = [&](const std::string& group, const char* ch) {
+					const std::string key = lp + group + "." + ch;
+					auto curve = readCurve(key);
+					if (!curve.HasData() && getStr(lp + group) == "true" &&
+						getU32(key + ".type", 1) == 0)
+						curve.type = 1;
+					return curve;
+				};
+				lt.ambient[0] = lightColorChannel("Ambient", "r");
+				lt.ambient[1] = lightColorChannel("Ambient", "g");
+				lt.ambient[2] = lightColorChannel("Ambient", "b");
 				lt.hasAmbient = lt.ambient[0].HasData() || lt.ambient[1].HasData() || lt.ambient[2].HasData();
-				lt.diffuse[0] = readCurve(lp + "Diffuse.r");
-				lt.diffuse[1] = readCurve(lp + "Diffuse.g");
-				lt.diffuse[2] = readCurve(lp + "Diffuse.b");
+				lt.diffuse[0] = lightColorChannel("Diffuse", "r");
+				lt.diffuse[1] = lightColorChannel("Diffuse", "g");
+				lt.diffuse[2] = lightColorChannel("Diffuse", "b");
 				lt.hasDiffuse = lt.diffuse[0].HasData() || lt.diffuse[1].HasData() || lt.diffuse[2].HasData();
-				lt.specular[0] = readCurve(lp + "Specular.r");
-				lt.specular[1] = readCurve(lp + "Specular.g");
-				lt.specular[2] = readCurve(lp + "Specular.b");
+				lt.specular[0] = lightColorChannel("Specular", "r");
+				lt.specular[1] = lightColorChannel("Specular", "g");
+				lt.specular[2] = lightColorChannel("Specular", "b");
 				lt.hasSpecular = lt.specular[0].HasData() || lt.specular[1].HasData() || lt.specular[2].HasData();
 				lt.pos[0] = readCurve(lp + "position.trans.x");
 				lt.pos[1] = readCurve(lp + "position.trans.y");

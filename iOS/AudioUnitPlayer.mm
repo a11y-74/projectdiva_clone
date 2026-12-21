@@ -81,8 +81,7 @@ bool AudioUnitPlayer::Open() {
     return ok;
 }
 bool AudioUnitPlayer::Load(const char* path) {
-    Pause();
-    StopSounds();
+    UnloadSong();
     if (!path) return false;
     std::vector<float> nextPcm, nextVocals;
     if (!DecodeFile(path, static_cast<int>(sampleRate_), nextPcm, &nextVocals)) return false;
@@ -271,6 +270,18 @@ std::vector<std::string> AudioUnitPlayer::HitSoundNames() const {
     for (unsigned id : hitSoundIDs_) names.push_back(sfxBank_.buttonNames[id]);
     return names;
 }
+std::vector<std::string> AudioUnitPlayer::SlideSoundNames() const {
+    return sfxBank_.slideNames;
+}
+std::vector<std::string> AudioUnitPlayer::ChainSoundNames() const {
+    std::vector<std::string> names;
+    for(const auto& set:sfxBank_.chainSlideNames) names.push_back(set[0]);
+    return names;
+}
+void AudioUnitPlayer::SetSlideSounds(int slide,int chain) {
+    selectedSlide_.store(slide,std::memory_order_relaxed);
+    selectedChain_.store(chain,std::memory_order_relaxed);
+}
 void AudioUnitPlayer::SetHitSoundIndex(int index) {
     selectedHitSound_.store(index, std::memory_order_relaxed);
 }
@@ -376,12 +387,19 @@ OSStatus AudioUnitPlayer::Render(void* opaque, AudioUnitRenderActionFlags*, cons
     if (player->resetSounds_.exchange(false, std::memory_order_relaxed))
         player->game_.StopAll();
     const int hitIndex = player->selectedHitSound_.load(std::memory_order_relaxed);
-    if (hitIndex != player->appliedHitSound_ &&
-        hitIndex >= 0 && hitIndex < static_cast<int>(player->hitSoundIDs_.size())) {
+    const int slide=player->selectedSlide_.load(std::memory_order_relaxed);
+    const int chain=player->selectedChain_.load(std::memory_order_relaxed);
+    if(hitIndex!=player->appliedHitSound_ || slide!=player->appliedSlide_ || chain!=player->appliedChain_) {
+        const auto& bank=player->sfxBank_;
+        const auto& game=player->game_;
         player->game_.SetResolvedNames(
-            player->sfxBank_.buttonNames[player->hitSoundIDs_[hitIndex]],
-            player->game_.SlideName(), player->game_.ChainNames(), player->game_.TouchNames());
-        player->appliedHitSound_ = hitIndex;
+            hitIndex>=0 && hitIndex<int(player->hitSoundIDs_.size()) ? bank.buttonNames[player->hitSoundIDs_[hitIndex]] : game.ButtonName(),
+            slide>=0 && slide<int(bank.slideNames.size()) && !bank.slideNames[slide].empty() ? bank.slideNames[slide] : game.SlideName(),
+            chain>=0 && chain<int(bank.chainSlideNames.size()) && !bank.chainSlideNames[chain][0].empty() ? bank.chainSlideNames[chain] : game.ChainNames(),
+            game.TouchNames());
+        player->appliedHitSound_=hitIndex;
+        player->appliedSlide_=slide;
+        player->appliedChain_=chain;
     }
     unsigned read = player->read_.load(std::memory_order_relaxed);
     const unsigned write = player->write_.load(std::memory_order_acquire);

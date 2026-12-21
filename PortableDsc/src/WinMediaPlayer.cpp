@@ -520,7 +520,15 @@ namespace Comfy::PortableDsc
 			impl->sfxMixer->SetVolumes(std::clamp(buttonGain, 0.0f, 1.5f), std::clamp(seGain, 0.0f, 1.5f));
 	}
 
-	void WinAudioEngine::TriggerSound(const SoundEvent& ev, double playbackTime)
+	bool WinAudioEngine::LoadCustomWav(ButtonAudio& audio, const std::string& name, const std::vector<u8>& bytes)
+    {
+        if (bytes.empty()) return false;
+        if (!impl) return audio.LoadWav(name, bytes.data(), bytes.size(), 1.f);
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        return !bytes.empty() && audio.LoadWav(name, bytes.data(), bytes.size(), 1.f);
+    }
+
+    void WinAudioEngine::TriggerSound(const SoundEvent& ev, double playbackTime)
 	{
 		if (!impl || !impl->sfxMixer) return;
 		std::lock_guard<std::mutex> lock(impl->mutex);

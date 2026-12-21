@@ -83,7 +83,16 @@ class LauncherActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (!busy) refreshStatus()
+        if (!busy) {
+            refreshStatus()
+            val dir = LauncherPrefs.defaultAssetsDir(this)
+            val zip = java.io.File(dir, "ProjectDivaFT_Assets.zip")
+            if (zip.isFile && zip.length() > 0) {
+                val stamp = "${zip.length()}:${zip.lastModified()}"
+                if (getPreferences(MODE_PRIVATE).getString("installedAssetsZip", null) != stamp)
+                    importAssetsZip(Uri.fromFile(zip), stamp)
+            }
+        }
         updateDmaQueueBanner()
     }
 
@@ -235,7 +244,7 @@ class LauncherActivity : AppCompatActivity() {
             setTextColor(onSurface)
         }
         dmaQueueClearBtn = TextView(this).apply {
-            text = "Очистить"
+            text = "Clear"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(ContextCompat.getColor(this@LauncherActivity, R.color.status_warn))
@@ -244,7 +253,7 @@ class LauncherActivity : AppCompatActivity() {
             setOnClickListener {
                 val cleared = DmaStoreHelper.clearPendingQueue()
                 if (cleared > 0) {
-                    Snackbar.make(rootView, "Удалено из очереди: $cleared", Snackbar.LENGTH_SHORT).show()
+                    Snackbar.make(rootView, "Removed from queue: $cleared", Snackbar.LENGTH_SHORT).show()
                 }
             }
         }
@@ -310,7 +319,7 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
 
-        // ---- Card 1: Game Assets (auto-hidden once assets are installed!) ----
+        // ---- Card 1: Game Assets ----
         val (aCard, assetsInner) = makeCard()
         assetsCard = aCard
         val assetsHeaderRow = LinearLayout(this).apply {
@@ -409,28 +418,6 @@ class LauncherActivity : AppCompatActivity() {
                 }
             }
         }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        toolsRow.addView(makeTonalButton("ANGLE", compact = true) {
-            Thread {
-                val result = runCatching { GraphicsCheck.run(true) }.getOrElse { "Graphics check failed." }
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed)
-                        androidx.appcompat.app.AlertDialog.Builder(this)
-                            .setTitle("Graphics driver")
-                            .setMessage("Bundled ANGLE test\n$result\n\nSelected: " +
-                                if (GraphicsCheck.preferAngle(this)) "ANGLE with automatic fallback" else "System GLES")
-                            .setPositiveButton("Use ANGLE") { _, _ -> GraphicsCheck.setAngle(this, true) }
-                            .setNegativeButton("System GLES") { _, _ -> GraphicsCheck.setAngle(this, false) }
-                            .setNeutralButton("Cancel", null)
-                            .show()
-                }
-            }.start()
-        }, LinearLayout.LayoutParams(0, -2, 0.75f).apply { marginEnd = dp(6) })
-        toolsRow.addView(makeTonalButton("Update", compact = true) {
-            DmaStoreHelper.checkGitHubUpdate(this, silentIfUpToDate = false)
-        }, LinearLayout.LayoutParams(0, -2, 0.8f).apply { marginEnd = dp(6) })
-        toolsRow.addView(makeTonalButton("Settings", compact = true) {
-            showLauncherSettings()
-        }, LinearLayout.LayoutParams(0, -2, 0.85f))
         container.addView(toolsRow, LinearLayout.LayoutParams(-1, -2).apply {
             bottomMargin = dp(8)
         })
@@ -466,12 +453,12 @@ class LauncherActivity : AppCompatActivity() {
         }
         dmaQueueCard.visibility = View.VISIBLE
         dmaQueueClearBtn.visibility = if (snap.pendingCount > 0) View.VISIBLE else View.GONE
-        val pendingSuffix = if (snap.pendingCount > 0) " • В очереди ещё: ${snap.pendingCount}" else ""
-        dmaQueueTitle.text = "Очередь DMA$pendingSuffix"
+        val pendingSuffix = if (snap.pendingCount > 0) " • Queued: ${snap.pendingCount} more" else ""
+        dmaQueueTitle.text = "DMA Download Queue$pendingSuffix"
         dmaQueueDetail.text = when (active?.state) {
-            DmaQueueItemState.DOWNLOADING -> "Загрузка: ${active.pack.name} (${active.detail})"
-            DmaQueueItemState.EXTRACTING -> "Распаковка: ${active.pack.name} (${active.detail})"
-            else -> "Подготовка следующей загрузки..."
+            DmaQueueItemState.DOWNLOADING -> "Downloading: ${active.pack.name} (${active.detail})"
+            DmaQueueItemState.EXTRACTING -> "Extracting: ${active.pack.name} (${active.detail})"
+            else -> "Preparing next download..."
         }
         if (active?.state == DmaQueueItemState.DOWNLOADING && active.progress >= 0) {
             dmaQueueBar.isIndeterminate = false
@@ -491,8 +478,7 @@ class LauncherActivity : AppCompatActivity() {
         val modPacks = LauncherPrefs.scanInstalledMods(modsDir)
         val totalSongs = modPacks.sumOf { it.songs.size }
 
-        // Hide the entire Assets setup card automatically once assets are loaded!
-        assetsCard.visibility = if (assetsOk) View.GONE else View.VISIBLE
+        assetsCard.visibility = View.VISIBLE
         styleBadge(
             assetsBadge,
             assetsOk,
@@ -649,7 +635,7 @@ class LauncherActivity : AppCompatActivity() {
         for (btn in interactiveButtons) btn.isEnabled = !working
     }
 
-    private fun importAssetsZip(uri: Uri) {
+    private fun importAssetsZip(uri: Uri, stamp: String? = null) {
         val target = LauncherPrefs.defaultAssetsDir(this)
         setBusy(true, getString(R.string.launcher_working_extract, 0))
         thread(name = "AssetsZipImport") {
@@ -657,6 +643,11 @@ class LauncherActivity : AppCompatActivity() {
                 val count = LauncherPrefs.extractAssetsZip(this, uri, target) { done ->
                     runOnUiThread { progressText.text = getString(R.string.launcher_working_extract, done) }
                 }
+                check(count > 0 && LauncherPrefs.hasRequiredAssets(target)) {
+                    getString(R.string.launcher_assets_missing)
+                }
+                if (stamp != null)
+                    getPreferences(MODE_PRIVATE).edit().putString("installedAssetsZip", stamp).apply()
                 LauncherPrefs.setAssetsDir(this, target)
                 runOnUiThread {
                     setBusy(false)
@@ -710,22 +701,6 @@ class LauncherActivity : AppCompatActivity() {
                 }
             }
         }
-    }
-
-    private fun showLauncherSettings() {
-        val prefs = getSharedPreferences("project_diva_ft_launcher", MODE_PRIVATE)
-        val modes = arrayOf("Fit (16:9)", "Fill proportionally", "Stretch to screen")
-        androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("2D video scaling")
-            .setSingleChoiceItems(modes, prefs.getInt("video_scale", 1)) { dialog, selected ->
-                prefs.edit().putInt("video_scale", selected).apply()
-                dialog.dismiss()
-            }
-            .setPositiveButton("Assets ZIP") { _, _ ->
-                if (!busy) pickAssetsZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 
     private fun onLaunchClicked() {

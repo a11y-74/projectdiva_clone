@@ -171,6 +171,8 @@ namespace Comfy::Diva3D
 	{
 		const float value = anim.exposure.Sample(frame);
 		if (value > 0 && std::isfinite(value)) exposure = nprExposure = value;
+		if (anim.saturation.HasData()) saturation = std::max(0.f, anim.saturation.Sample(frame));
+		if (anim.gamma.HasData()) toneGamma = std::max(0.05f, anim.gamma.Sample(frame));
 		if (anim.autoExposure.HasData()) autoExposure = anim.autoExposure.Sample(frame) >= 0.5f;
 
 		// The FT fragment programs interpolate between two colors by luminance.
@@ -236,6 +238,7 @@ namespace Comfy::Diva3D
 
 		struct GlApi
 		{
+			void (APIENTRY *DrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei) = nullptr;
 			PFNGLCREATESHADERPROC CreateShader = nullptr;
 			PFNGLSHADERSOURCEPROC ShaderSource = nullptr;
 			PFNGLCOMPILESHADERPROC CompileShader = nullptr;
@@ -317,6 +320,7 @@ namespace Comfy::Diva3D
 			bool Init()
 			{
 				bool ok = true;
+				ok &= Load(DrawArraysInstanced, "glDrawArraysInstanced");
 				ok &= Load(CreateShader, "glCreateShader");
 				ok &= Load(ShaderSource, "glShaderSource");
 				ok &= Load(CompileShader, "glCompileShader");
@@ -410,10 +414,11 @@ float random1(uint x) {
     return float(x)*(1.0/4294967296.0);
 }
 void main() {
-    const vec2 corners[6]=vec2[6](vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1));
-    vec2 q=corners[gl_VertexID%6];
+    // Keep the original diagonal and winding with four vertices per particle.
+    const vec2 corners[4]=vec2[4](vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(-1,1));
+    vec2 q=corners[gl_VertexID];
     uv=q*.5+.5;
-    uint id=uint(gl_VertexID/6)*8u+uint(mode)*1234567u;
+    uint id=uint(gl_InstanceID)*8u+uint(mode)*1234567u;
     vec3 seed=vec3(random1(id),random1(id+1u),random1(id+2u));
     vec3 v=velocity.xyz+variation.xyz*(vec3(random1(id+3u),random1(id+4u),random1(id+5u))*2.-1.);
     float t=volume.w;
@@ -997,12 +1002,33 @@ in vec2 v_UV;
 uniform sampler2D u_Tex;
 uniform int u_FlipY;
 uniform int u_ForceOpaque;
+uniform int u_Fxaa;
+vec3 filterEdges(vec2 uv, vec3 center) {
+    vec2 px=1.0/vec2(textureSize(u_Tex,0));
+    const vec3 weights=vec3(.299,.587,.114);
+    float nw=dot(texture(u_Tex,uv-px).rgb,weights);
+    float se=dot(texture(u_Tex,uv+px).rgb,weights);
+    float ne=dot(texture(u_Tex,uv+vec2(px.x,-px.y)).rgb,weights);
+    float sw=dot(texture(u_Tex,uv+vec2(-px.x,px.y)).rgb,weights);
+    float m=dot(center,weights);
+    float lo=min(m,min(min(nw,ne),min(sw,se)));
+    float hi=max(m,max(max(nw,ne),max(sw,se)));
+    if(hi-lo<max(.03125,hi*.125)) return center;
+    vec2 dir=vec2(sw+se-nw-ne,nw+sw-ne-se);
+    float bias=max((nw+ne+sw+se)/32.0,1.0/128.0);
+    dir=clamp(dir/(min(abs(dir.x),abs(dir.y))+bias),-8.0,8.0)*px;
+    vec3 inner=.5*(texture(u_Tex,uv-dir/6.0).rgb+texture(u_Tex,uv+dir/6.0).rgb);
+    vec3 wide=.5*inner+.25*(texture(u_Tex,uv-.5*dir).rgb+texture(u_Tex,uv+.5*dir).rgb);
+    float luma=dot(wide,weights);
+    return luma<lo || luma>hi ? inner : wide;
+}
 uniform vec4 u_UvRect; // xy = scale, zw = offset (centered 16:9 cover-fill crop!)
 out vec4 o_Color;
 void main() {
     vec2 uv = v_UV * u_UvRect.xy + u_UvRect.zw;
     if (u_FlipY != 0) uv.y = 1.0 - uv.y;
     vec4 c = texture(u_Tex, uv);
+    if(u_Fxaa!=0) c.rgb=filterEdges(uv,c.rgb);
     o_Color = vec4(c.rgb, u_ForceOpaque != 0 ? 1.0 : c.a);
 }
 )GLSL";
@@ -1147,7 +1173,7 @@ void main() {
                 if (type != GL_FRAGMENT_SHADER || !label) return;
                 if (std::strstr(label, "esm") || std::strstr(label, "contour") ||
                     std::strstr(label, "exposure") || std::strstr(label, "Focus") ||
-                    std::strstr(label, "sss_filter") || std::strstr(label, "tone_map") ||
+                    std::strstr(label, "sss_filter") || std::strstr(label, "sss_skin") || std::strstr(label, "tone_map") ||
                     std::strstr(label, "mlaa") || std::strstr(label, "Main"))
                     return;
                 if (s.find("layout(location = 0) out vec4 result;") == std::string::npos)
@@ -1260,7 +1286,7 @@ void main() {
 #ifdef _WIN32
             append("desktop-glsl430-v2");
 #else
-            append("mobile-glsl300-v3-highp-hdrsafe");
+            append("mobile-glsl300-v4-npr-mask");
 #endif
             append(vertex); append(fragment);
             for (auto name:{GL_VENDOR,GL_RENDERER,GL_VERSION,0x8B8C /* GL_SHADING_LANGUAGE_VERSION */})
@@ -1391,6 +1417,14 @@ void main() {
 			}
 		}
 
+		// Glass eyes take part in scattering but do not generate normal edges.
+		bool ScattersLight(const GpuMaterial& mat, bool toon)
+		{
+			return mat.shaderMode == 1 || mat.shaderMode == 5 ||
+				(!toon && (mat.shaderMode == 11 ||
+					(mat.shaderMode == 3 && mat.ambientColor.w < 1.f && !mat.anisoDirection)));
+		}
+
 		i32 ClassifyShaderMode(const std::string& sh, const std::string& matName, bool isCharacter)
 		{
 			if (sh == "STAGE") return 18;
@@ -1443,6 +1477,15 @@ void main() {
     void Diva3DRenderer::SetTextureCacheDirectory(const std::string& directory)
     {
         textureCacheRoot = std::filesystem::u8path(directory);
+    }
+
+    void Diva3DRenderer::SetAntiAliasing(i32 mode)
+    {
+        mode=std::clamp(mode,0,3);
+        if(antiAliasing==mode) return;
+        if((mode==3 || antiAliasing==3) && initialized) framebuffersDirty=true;
+        antiAliasing=mode;
+        bgCacheValid=false;
     }
 
     void Diva3DRenderer::SetQuality(i32 quality, i32 renderHeight)
@@ -1721,7 +1764,8 @@ void main() {
 		{
 			gl.UseProgram(bgVideoProgram);
 			gl.Uniform1i(gl.GetUniformLocation(bgVideoProgram, "u_Tex"), 0);
-			bgVideoFlipLoc = gl.GetUniformLocation(bgVideoProgram, "u_FlipY");
+			fxaaLoc=gl.GetUniformLocation(bgVideoProgram,"u_Fxaa");
+            bgVideoFlipLoc = gl.GetUniformLocation(bgVideoProgram, "u_FlipY");
 			bgVideoOpaqueLoc = gl.GetUniformLocation(bgVideoProgram, "u_ForceOpaque");
 			bgVideoUvRectLoc = gl.GetUniformLocation(bgVideoProgram, "u_UvRect");
 		}
@@ -2094,8 +2138,15 @@ void main() {
 		return true;
 	}
 
-	void Diva3DRenderer::ClearIblCache()
-	{
+	void Diva3DRenderer::SetToonProbe(const std::string& key)
+    {
+        const auto it = cachedIblSets.find(key);
+        toonProbe = it != cachedIblSets.end() && it->second.hasDiffCoef ? &it->second : nullptr;
+    }
+
+    void Diva3DRenderer::ClearIblCache()
+    {
+        toonProbe = nullptr;
 		for (auto& [_, e] : cachedIblSets)
 			if (e.textures[0]) glDeleteTextures(5, e.textures);
 		cachedIblSets.clear();
@@ -2330,14 +2381,14 @@ void main() {
 			bloomH = std::min(bloomH, 270);
 		}
 #endif
-		// Skip heavy optional FBOs (SSS, MLAA, ESM) on Fast tier to save 30-60 MB of mobile VRAM
-		if (qualityLevel >= 1 && ftScatter && ftMin && ftMinNpr) {
-            // Half-resolution SSS target for Balanced quality (4x fewer pixels & 4x less VRAM than full-res skin pass!)
+		// Keep the skin filter independent of the mobile bloom resolution.
+		if (ftScatter && ftMin && ftMinNpr) {
+
             gl.GenFramebuffers(1, &skinHalfFbo);
             gl.BindFramebuffer(GL_FRAMEBUFFER, skinHalfFbo);
             glGenTextures(1, &skinHalfTex);
             glBindTexture(GL_TEXTURE_2D, skinHalfTex);
-            glTexImage2D(GL_TEXTURE_2D, 0, hdrInternalFmt, bloomW, bloomH, 0, GL_RGBA, hdrPixelType, nullptr);
+            glTexImage2D(GL_TEXTURE_2D, 0, hdrInternalFmt, 640, 360, 0, GL_RGBA, hdrPixelType, nullptr);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -2345,7 +2396,7 @@ void main() {
             gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, skinHalfTex, 0);
             glGenTextures(1, &skinHalfDepth);
             glBindTexture(GL_TEXTURE_2D, skinHalfDepth);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, bloomW, bloomH, 0, 0x84F9, 0x84FA, nullptr);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 640, 360, 0, 0x84F9, 0x84FA, nullptr);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -2357,9 +2408,11 @@ void main() {
                 glDeleteTextures(1, &skinHalfDepth); skinHalfDepth = 0;
             }
 
+        }
+        if ((qualityLevel >= 1 || toonTargets || antiAliasing==3) && ftScatter && ftMin && ftMinNpr) {
             // Full-res skinFbo: on Balanced (qualityLevel==1) with skinHalfFbo available, skinFbo is only used
             // for fullscreen focus/grade pass (no depth needed!), saving TWO full-res D24S8 textures (16-24 MB VRAM)!
-            const bool needFullSkinDepth = (qualityLevel >= 2) || (skinHalfFbo == 0);
+            const bool needFullSkinDepth = toonTargets || (qualityLevel >= 2) || (skinHalfFbo == 0);
             gl.GenFramebuffers(1,&skinFbo);
             gl.BindFramebuffer(GL_FRAMEBUFFER,skinFbo);
             glGenTextures(1,&skinTex);
@@ -2380,7 +2433,7 @@ void main() {
                 glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
                 gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,skinDepth,0);
             }
-            if (qualityLevel >= 2) {
+            if (qualityLevel >= 2 || toonTargets || antiAliasing==3) {
                 glGenTextures(1,&contourDepth);
                 glBindTexture(GL_TEXTURE_2D,contourDepth);
                 glTexImage2D(GL_TEXTURE_2D,0,GL_DEPTH24_STENCIL8,fbWidth,fbHeight,0,0x84F9,0x84FA,nullptr);
@@ -2396,7 +2449,7 @@ void main() {
                 if (contourDepth) { glDeleteTextures(1,&contourDepth); contourDepth=0; }
             }
         }
-        if (qualityLevel >= 2 && ftEdge && ftArea && ftBlend && skinFbo) {
+        if ((((qualityLevel >= 2 || antiAliasing==3) && ftEdge && ftArea && ftBlend) || toonTargets) && skinFbo && contourDepth) {
 			// Each MLAA crossing type occupies a 7x7 grid of left/right edge distances.
 			vec2 area[35*35]={};
 			auto coverage=[](int x,int width) {
@@ -2532,18 +2585,33 @@ void main() {
 			gl.DeleteFramebuffers(2, exposureFbo); exposureFbo[0]=exposureFbo[1]=0;
 			glDeleteTextures(2, exposureTex); exposureTex[0]=exposureTex[1]=0;
 		}
-		gl.GenFramebuffers(2, bloomFbo);
-		glGenTextures(2, bloomTex);
-		for (int i = 0; i < 2; ++i)
-		{
-			gl.BindFramebuffer(GL_FRAMEBUFFER, bloomFbo[i]);
-			glBindTexture(GL_TEXTURE_2D, bloomTex[i]);
-			glTexImage2D(GL_TEXTURE_2D, 0, hdrInternalFmt, bloomW, bloomH, 0, GL_RGBA, hdrPixelType, nullptr);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-			gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, bloomTex[i], 0);
+		auto allocatePair = [&](u32* targets, u32* textures, int w, int h) {
+			gl.GenFramebuffers(2, targets);
+			glGenTextures(2, textures);
+			for (int i = 0; i < 2; ++i)
+			{
+				gl.BindFramebuffer(GL_FRAMEBUFFER, targets[i]);
+				glBindTexture(GL_TEXTURE_2D, textures[i]);
+				glTexImage2D(GL_TEXTURE_2D, 0, hdrInternalFmt, w, h, 0, GL_RGBA, hdrPixelType, nullptr);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i], 0);
+				if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
+			}
+			return true;
+		};
+		if (!allocatePair(bloomFbo, bloomTex, bloomW, bloomH)) {
+			gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer);
+			lastError = "Incomplete bloom framebuffer";
+			return false;
+		}
+		if (skinHalfFbo && !allocatePair(scatterFbo, scatterTex, 320, 180)) {
+			gl.DeleteFramebuffers(2, scatterFbo);
+			glDeleteTextures(2, scatterTex);
+			std::fill_n(scatterFbo, 2, 0u);
+			std::fill_n(scatterTex, 2, 0u);
 		}
 		gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer);
 		return true;
@@ -2579,11 +2647,15 @@ void main() {
 		if (historyTex) { glDeleteTextures(1,&historyTex); historyTex=0; }
 		if (exposureFbo[0]) { gl.DeleteFramebuffers(2,exposureFbo); exposureFbo[0]=exposureFbo[1]=0; }
 		if (exposureTex[0]) { glDeleteTextures(2,exposureTex); exposureTex[0]=exposureTex[1]=0; }
+		if (scatterFbo[0]) { gl.DeleteFramebuffers(2, scatterFbo); std::fill_n(scatterFbo, 2, 0u); }
+		if (scatterTex[0]) { glDeleteTextures(2, scatterTex); std::fill_n(scatterTex, 2, 0u); }
 		if (bloomFbo[0] || bloomFbo[1]) { gl.DeleteFramebuffers(2, bloomFbo); bloomFbo[0] = bloomFbo[1] = 0; }
 		if (bloomTex[0] || bloomTex[1]) { glDeleteTextures(2, bloomTex); bloomTex[0] = bloomTex[1] = 0; }
 		if (bgCacheFbo) { gl.DeleteFramebuffers(1, &bgCacheFbo); bgCacheFbo = 0; }
 		if (bgCacheTex) { glDeleteTextures(1, &bgCacheTex); bgCacheTex = 0; }
 		bgCacheValid = false;
+		frameTexValid = false;
+		activeFrameTex = 0;
 	}
 
 	void Diva3DRenderer::Resize(i32 width, i32 height)
@@ -2633,6 +2705,7 @@ void main() {
 		globalTexById.clear();
 		globalTexIsBC5.clear();
 		skyPlaneTypes.clear();
+		skippedMips.clear();
 		globalTexArea.clear();
 		globalTexByName.clear();
 		texNameById.clear();
@@ -2672,7 +2745,26 @@ void main() {
 		return (it != globalTexByName.end()) ? it->second : 0;
 	}
 
-	u32 Diva3DRenderer::UploadTexture(const Comfy::Graphics::Tex& tex, bool& outIsBC5, bool isCharacter)
+	static void ApplyModuleTone(std::vector<u8>& rgba, const ModuleTone& tone)
+	{
+		// Adjust RGB only. Preserve the original strand coverage at every mip level.
+		const float angle = glm::radians(-tone.hue);
+		const float c = std::cos(angle)*tone.saturation, sn = std::sin(angle)*tone.saturation;
+		for (size_t i=0; i+3<rgba.size(); i+=4)
+		{
+			vec3 rgb = vec3(rgba[i],rgba[i+1],rgba[i+2])/255.f;
+			if (tone.inverse) rgb = 1.f-rgb;
+			rgb = rgb*tone.blend + tone.offset;
+			const float y = glm::dot(rgb,vec3(.299f,.587f,.114f));
+			const float u = (rgb.b-y)*.564f, v = (rgb.r-y)*.713f;
+			const float l = (y+tone.value-.5f)*tone.contrast + .5f;
+			const float b = (u*c-v*sn)/.564f, r = (v*c+u*sn)/.713f;
+			rgb = glm::clamp(vec3(r,-(.299f*r+.114f*b)/.587f,b)+l,0.f,1.f);
+			for (int j=0;j<3;++j) rgba[i+j]=u8(rgb[j]*255.f+.5f);
+		}
+	}
+
+	u32 Diva3DRenderer::UploadTexture(const Comfy::Graphics::Tex& tex, bool& outIsBC5, bool isCharacter, const ModuleTone* tone)
 	{
 		outIsBC5 = false;
 		if (tex.MipMapsArray.empty() || tex.MipMapsArray.front().empty())
@@ -2718,9 +2810,10 @@ void main() {
 			else if (fmt == TF::RGTC2) compFmt = GL_COMPRESSED_RG_RGTC2;
 		}
 
+		if (tone) compFmt=0;
 		const bool useMobileEtc2 =
 #ifndef _WIN32
-			(compFmt == 0 && gl.CompressedTexImage2D != nullptr &&
+			(!tone && compFmt == 0 && gl.CompressedTexImage2D != nullptr &&
 			 (fmt == TF::DXT1 || fmt == TF::DXT1a || fmt == TF::DXT3 || fmt == TF::DXT5) &&
 			 baseMip.Size.x >= 4 && baseMip.Size.y >= 4);
 #else
@@ -2754,12 +2847,28 @@ void main() {
             if (!isCube && !isSkyYuv) while (firstMip+1<mips.size() &&
                 std::max(mips[firstMip].Size.x,mips[firstMip].Size.y)>mobileMaxDim) ++firstMip;
 #endif
+            if (firstMip && isCharacter) skippedMips[glTex] = u32(firstMip);
             uploadedMips = std::max(uploadedMips,mips.size()-firstMip);
             for (size_t level = firstMip; level < mips.size(); ++level)
 			{
 				const auto& mip = mips[level];
 				if (!mip.Data || mip.Size.x <= 0 || mip.Size.y <= 0) continue;
-				if (compFmt != 0)
+				if (tone)
+				{
+					std::vector<u8> pixels;
+					const size_t size=size_t(mip.Size.x)*mip.Size.y*4;
+					if (fmt==TF::RGBA8 && mip.DataSize>=size)
+						pixels.assign(mip.Data.get(),mip.Data.get()+size);
+					else if (!PortableDsc::DecodeDXTToRGBA8(fmt,mip.Data.get(),mip.DataSize,mip.Size.x,mip.Size.y,pixels))
+					{
+						glDeleteTextures(1,&glTex);
+						skippedMips.erase(glTex);
+						return UploadTexture(tex,outIsBC5,isCharacter);
+					}
+					ApplyModuleTone(pixels,*tone);
+					glTexImage2D(target,GLint(level-firstMip),GL_RGBA8,mip.Size.x,mip.Size.y,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+				}
+				else if (compFmt != 0)
 				{
 					gl.CompressedTexImage2D(target, static_cast<GLint>(level-firstMip), compFmt,
 						mip.Size.x, mip.Size.y, 0, static_cast<GLsizei>(mip.DataSize), mip.Data.get());
@@ -2961,7 +3070,7 @@ void main() {
 		return glTex;
 	}
 
-	std::shared_ptr<GpuObjSet> Diva3DRenderer::UploadObjSet(const Comfy::Graphics::ObjSet& objSet, bool isCharacter)
+	std::shared_ptr<GpuObjSet> Diva3DRenderer::UploadObjSet(const Comfy::Graphics::ObjSet& objSet, bool isCharacter, const ModuleTones* tones)
 	{
 		auto gpu = std::make_shared<GpuObjSet>();
 		gpu->name = objSet.Name;
@@ -2995,14 +3104,20 @@ void main() {
 				// Shared flat colors can themselves be 8x8, the same size as a stage placeholder.
 				if (std::getenv("PV_TRACE_TEXTURES") && texNameById.count(tid))
 					std::printf("[TEX] %s %s %dx%d\n",objSet.Name.c_str(),texNameById.at(tid).c_str(),bm0.Size.x,bm0.Size.y);
-				if (tid != 0 && globalTexById.count(tid) && (globalTexArea[tid] > area ||
+				const ModuleTone* tone=nullptr;
+				if (tones && texNameById.count(tid))
+				{
+					auto t=tones->find(texNameById.at(tid));
+					if (t!=tones->end() && t->second.enabled) tone=&t->second;
+				}
+				if (!tone && tid != 0 && globalTexById.count(tid) && (globalTexArea[tid] > area ||
 					(!isCharacter && area<=64 && globalTexArea[tid]==area)))
 					continue;
 
 				bool isBC5 = (bm0.Format == Comfy::Graphics::TextureFormat::RGTC2);
 				u32 glTex = 0;
 				uint64_t contentHash = 0;
-				if (bm0.Data && bm0.DataSize > 0)
+				if (!tone && bm0.Data && bm0.DataSize > 0)
 				{
 					const u32 tag = (static_cast<u32>(bm0.Format) << 8) | (tex->MipMapsArray.size() == 6 ? 1u : 0u) | (isCharacter ? 2u : 0u);
 					contentHash = HashTextureMipBytes(tag, bm0.Size.x, bm0.Size.y, bm0.Data.get(), bm0.DataSize);
@@ -3014,7 +3129,7 @@ void main() {
 				}
 				if (!glTex)
 				{
-					glTex = UploadTexture(*tex, isBC5, isCharacter);
+					glTex = UploadTexture(*tex, isBC5, isCharacter, tone);
 					if (!glTex) continue;
 					texRefCount[glTex] = 1;
 					if (contentHash != 0)
@@ -3028,7 +3143,8 @@ void main() {
 				{
 					gpu->texById[tid] = glTex;
 					localIsBC5[tid] = isBC5;
-					localArea[tid] = area;
+					localArea[tid] = tone ? ~0u : area;
+					if (tone) continue; // Per-performer variant must never replace a shared texture.
 					if (!globalTexById.count(tid) || area >= globalTexArea[tid])
 					{
 						globalTexById[tid] = glTex;
@@ -3134,6 +3250,15 @@ void main() {
 								gm.diffuseTexName = itN->second;
 							else if (auto itLN = localTexNameById.find(tid); itLN != localTexNameById.end())
 								gm.diffuseTexName = itLN->second;
+							if (!isCharacter)
+							{
+								const bool hasTvSuffix = gm.diffuseTexName.size() >= 3 &&
+									gm.diffuseTexName.compare(gm.diffuseTexName.size() - 3, 3, "_tv") == 0;
+								const bool hasRenderSuffix = gm.diffuseTexName.size() >= 7 &&
+									gm.diffuseTexName.compare(gm.diffuseTexName.size() - 7, 7, "_render") == 0;
+								if (hasTvSuffix || hasRenderSuffix || (tid != 0 && liveStageTexIds.count(tid) != 0))
+									gm.isLiveStageTv = true;
+							}
 							gm.uvMat0 = glm::transpose(td.TextureCoordinateMatrix);
 						}
 						else if (gm.maskTex == 0)
@@ -3183,6 +3308,10 @@ void main() {
 						gm.envCubeTex = glTex;
 					}
 				}
+				// Some exported hair materials reuse the diffuse map in the opacity slot.
+				// Its alpha is already sampled by the base pass.
+				if (gm.shaderMode == 2 && gm.transparencyTex && gm.transparencyTex == gm.diffuseTex)
+					gm.transparencyTex = 0;
 				if (std::getenv("PV_TRACE"))
 					std::printf("[FLAGS] %s noFog=%d aniso=%d normal=%u spec=%u\n",
 						gm.name.c_str(), gm.noFog, gm.anisoDirection, gm.normalTex, gm.specularTex);
@@ -3539,6 +3668,7 @@ void main() {
 				texHashByGl.erase(itH);
 			}
 			skyPlaneTypes.erase(glTex);
+			skippedMips.erase(glTex);
 			glDeleteTextures(1, &glTex);
 		}
 		for (const auto& [tid, glTex] : gpuSet.texById)
@@ -3600,7 +3730,7 @@ void main() {
 		glEnable(GL_BLEND);
 		if (!mode) glBlendFunc(GL_ONE,GL_ONE);
 		else glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-		glDrawArrays(GL_TRIANGLES,0,count*6);
+		gl.DrawArraysInstanced(GL_TRIANGLE_STRIP,0,4,count);
 		gl.BindVertexArray(0);
 		boundVao = 0;
 	}
@@ -3712,15 +3842,16 @@ void main() {
 		std::fill_n(lastBoundTexCube, 14, 0xFFFFFFFFu);
 	}
 
-	void Diva3DRenderer::BindFtPassTextures()
-	{
-		if (ftPassTexturesBound) return;
-		for (int i = 0; i < 5; ++i)
-		{
-			gl.ActiveTexture(GL_TEXTURE0 + 9 + i);
-			glBindTexture(GL_TEXTURE_CUBE_MAP, iblTextures[i]);
-			lastBoundTexCube[9 + i] = iblTextures[i];
-		}
+	void Diva3DRenderer::BindFtPassTextures(const u32* cubes)
+    {
+        // Stage and character draws can alternate in the transparent pass.
+        if (ftPassTexturesBound && lastBoundTexCube[9] == cubes[0]) return;
+        for (int i = 0; i < 5; ++i)
+        {
+            gl.ActiveTexture(GL_TEXTURE0 + 9 + i);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, cubes[i]);
+            lastBoundTexCube[9 + i] = cubes[i];
+        }
 		gl.ActiveTexture(GL_TEXTURE0 + 14);
 		const u32 fogT = fogMapReady ? fogMapTex : 0;
 		glBindTexture(GL_TEXTURE_2D, fogT);
@@ -3729,7 +3860,7 @@ void main() {
 		glBindTexture(GL_TEXTURE_2D, whiteTex);
 		lastBoundTex2D[15] = whiteTex;
 		gl.ActiveTexture(GL_TEXTURE0 + 16);
-		const u32 skinT = skinReady ? bloomTex[1] : whiteTex;
+		const u32 skinT = skinReady ? scatterTex[1] : whiteTex;
 		glBindTexture(GL_TEXTURE_2D, skinT);
 		lastBoundTex2D[16] = skinT;
 		gl.ActiveTexture(GL_TEXTURE0);
@@ -3753,14 +3884,27 @@ void main() {
 					0x0002u /* GL_MAP_WRITE_BIT */ | 0x0020u /* GL_MAP_UNSYNCHRONIZED_BIT */))
 			{
 				std::memcpy(ptr, data, bytes);
-				gl.UnmapBuffer(GL_UNIFORM_BUFFER);
-				gl.BindBufferRange(GL_UNIFORM_BUFFER, slot, buf, static_cast<GLsizeiptr>(cursor), static_cast<GLsizeiptr>(bytes));
-				cursor += aligned;
-				return;
+				if (gl.UnmapBuffer(GL_UNIFORM_BUFFER))
+				{
+					gl.BindBufferRange(GL_UNIFORM_BUFFER, slot, buf, static_cast<GLsizeiptr>(cursor), static_cast<GLsizeiptr>(bytes));
+					cursor += aligned;
+					return;
+				}
 			}
 		}
-		gl.BufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(bytes), data, GL_STREAM_DRAW);
+		// Preserve other ranges bound from this ring if the driver refuses a mapping.
+		if (gl.BindBufferRange && aligned <= cap)
+		{
+			if (cursor + aligned > cap) cursor = 0;
+			gl.BufferSubData(GL_UNIFORM_BUFFER, cursor, bytes, data);
+			gl.BindBufferRange(GL_UNIFORM_BUFFER, slot, buf, cursor, bytes);
+			cursor += aligned;
+			return;
+		}
+		gl.BufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(std::max(cap,bytes)), nullptr, GL_STREAM_DRAW);
+		gl.BufferSubData(GL_UNIFORM_BUFFER, 0, bytes, data);
 		gl.BindBufferBase(GL_UNIFORM_BUFFER, slot, buf);
+		cursor = cap;
 	}
 
 	void Diva3DRenderer::FtBlock(int slot, const vec4* values, size_t count)
@@ -3805,7 +3949,8 @@ void main() {
 		glViewport(0, 0, outputWidth, outputHeight);
 		const vec4 uvRect = ComputeCoverUvRect();
 		gl.UseProgram(bgVideoProgram);
-		gl.Uniform1i(bgVideoFlipLoc, flipY ? 1 : 0);
+		gl.Uniform1i(fxaaLoc,0);
+        gl.Uniform1i(bgVideoFlipLoc, flipY ? 1 : 0);
 		gl.Uniform1i(bgVideoOpaqueLoc, 1);
 		gl.Uniform4fv(bgVideoUvRectLoc, 1, &uvRect.x);
 		gl.ActiveTexture(GL_TEXTURE0);
@@ -3840,7 +3985,8 @@ void main() {
 		glViewport(0, 0, outputWidth, outputHeight);
 		const vec4 uvRect = ComputeCoverUvRect();
 		gl.UseProgram(bgVideoProgram);
-		gl.Uniform1i(bgVideoFlipLoc, 0);
+		gl.Uniform1i(fxaaLoc,antiAliasing==2);
+        gl.Uniform1i(bgVideoFlipLoc, 0);
 		gl.Uniform1i(bgVideoOpaqueLoc, alphaBlend ? 0 : 1);
 		gl.Uniform4fv(bgVideoUvRectLoc, 1, &uvRect.x);
 		gl.ActiveTexture(GL_TEXTURE0);
@@ -3855,6 +4001,12 @@ void main() {
 	void Diva3DRenderer::BeginFrame(const CameraState& camera, const SceneLighting& lighting, bool transparentBg)
 	{
         glGetIntegerv(GL_FRAMEBUFFER_BINDING,&outputFramebuffer);
+        // The toon outline needs two depth textures even when MLAA is disabled.
+        // Keep the allocation across cuts instead of rebuilding it at every cue.
+        if (lighting.nprType == 1 && qualityLevel < 2 && !toonTargets) {
+            toonTargets = true;
+            framebuffersDirty = true;
+        }
         if (framebuffersDirty || hdrFbo == 0)
         {
             framebuffersDirty = false;
@@ -3865,7 +4017,7 @@ void main() {
 		glDisable(GL_SCISSOR_TEST);
 		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 		if (gl.BlendEquation) gl.BlendEquation(GL_FUNC_ADD);
-		if (gl.VertexAttrib4f) gl.VertexAttrib4f(5, 1.0f, 1.0f, 1.0f, 1.0f);
+		needsConstantColor = true;
 		ringSlot = (ringSlot + 1) % kRingSlots;
 		jointBuffer = jointRing[ringSlot];
 		if (ftBatchRing[0]) ftBatch = ftBatchRing[ringSlot];
@@ -3885,6 +4037,27 @@ void main() {
 		}
 		curCam = camera;
 		curLight = lighting;
+        if (curLight.useToonProbe && toonProbe && hasIblDiffCoef) {
+            // NPR materials use a unit diffuse term. Match the original
+            // character probe's intensity before applying scene exposure.
+            auto meanLight = [](const mat4* rgb) {
+                vec3 mean;
+                for (int c = 0; c < 3; ++c) {
+                    const auto& m = rgb[c];
+                    // Spherical average of the quadratic irradiance form.
+                    mean[c] = m[3][3] + (m[0][0] + m[1][1] + m[2][2]) / 3.f;
+                }
+                return glm::dot(mean, vec3(.2126f, .7152f, .0722f));
+            };
+            const float reference = meanLight(toonProbe->diffCoef[0]);
+            const float source = meanLight(iblDiffCoef[0]);
+            if (reference > .001f && source > reference) {
+                const float gain = std::min(source / reference, 6.f);
+                curLight.charaDiffuse *= gain;
+                curLight.charaSpecular *= std::sqrt(gain);
+            }
+        }
+		performerColorEnabled = true;
 		curTransparentBg = transparentBg;
 		glDepthMask(GL_TRUE);
 		const f32 aspect = static_cast<f32>(fbWidth) / static_cast<f32>(std::max(1, fbHeight));
@@ -3920,6 +4093,7 @@ void main() {
 		identityXfIdx = -1;
 		frameSkinPaletteCount = 0;
 		frameMatOverrideCount = 0;
+		frameUsedLiveTex = false;
 		shadowsReady = false;
 		ResetFrameStateCache();
 		ftQuadRingCursor = 0;
@@ -4099,7 +4273,7 @@ void main() {
 			u32 modeId = 0;
 			switch (mat.shaderMode)
 			{
-			case 1: modeId = forSkinPass ? 1u : 2u; break;
+			case 1: modeId = 2u; break;
 			case 2: modeId = npr ? 3u : 4u; break;
 			case 3: modeId = npr ? 5u : (mat.anisoDirection ? 6u : 7u); break;
 			case 4: modeId = 8u; break;
@@ -4120,6 +4294,7 @@ void main() {
 				else modeId = 20u;
 				break;
 			}
+			if (forSkinPass) modeId = 1u;
 			const bool needIbl = (mat.shaderMode == 1 || mat.shaderMode == 5 || mat.shaderMode == 7 || mat.shaderMode == 11 ||
 				(!npr && (mat.shaderMode == 2 || mat.shaderMode == 3)) || (mat.shaderMode == 19 && !stageCard && mat.normalTex != 0));
 			u32 prog = 0;
@@ -4149,6 +4324,25 @@ void main() {
 						effDiffTex = itTex->second;
 				}
 			}
+			const bool isLiveTv = mat.isLiveStageTv || (!td.isCharacter && mat.diffuseTexId != 0 && liveStageTexIds.count(mat.diffuseTexId) != 0);
+			if (!frameTextureNames.empty() || isLiveTv)
+			{
+				static const mat4 kFlipV = glm::translate(mat4(1.0f), vec3(0.0f, 1.0f, 0.0f)) * glm::scale(mat4(1.0f), vec3(1.0f, -1.0f, 1.0f));
+				const bool isNamedFrameDiff = !mat.diffuseTexName.empty() && frameTextureNames.count(mat.diffuseTexName) != 0;
+				if (isLiveTv || isNamedFrameDiff)
+				{
+					frameUsedLiveTex = true;
+					effDiffTex = (frameTexValid && activeFrameTex) ? activeFrameTex : blackTex;
+					if (isNamedFrameDiff)
+						effUv0 = kFlipV * effUv0;
+				}
+				if (!mat.maskTexName.empty() && frameTextureNames.count(mat.maskTexName))
+				{
+					frameUsedLiveTex = true;
+					effMaskTex = (frameTexValid && activeFrameTex) ? activeFrameTex : blackTex;
+					effUv1 = kFlipV * effUv1;
+				}
+			}
 
 			FtBatch batch {};
 			batch.g_transforms = glm::transpose(curViewProj * xf.world);
@@ -4169,12 +4363,12 @@ void main() {
 			batch.g_texcoord_transforms[0] = glm::mat2x4(glm::transpose(effUv0));
 			batch.g_texcoord_transforms[1] = glm::mat2x4(glm::transpose(effUv1));
 			batch.g_blend_color = effDiffTex && !(stageCard && mat.constantLighting && mat.shaderMode != 18) ? mat.diffuseColor : vec4(1);
-			batch.g_sss_param = vec4(sssActive ? 0.45f : 0.0f, 0, 0, mat.punchThrough ? .5f : 0.f);
+			batch.g_sss_param = vec4(sssActive ? skinStrength : 0.0f, 0, 0, mat.punchThrough ? .5f : 0.f);
 			batch.g_material_state_diffuse = mat.diffuseColor;
 			batch.g_material_state_ambient = mat.ambientColor;
 			vec3 effEmiss = vec3(mat.emissionColor);
 			if (mat.shaderMode == 4 && glm::length(effEmiss) < 0.001f) effEmiss = vec3(1.0f);
-			batch.g_material_state_emission = vec4(effEmiss, 1);
+			batch.g_material_state_emission = vec4(effEmiss, isChar ? mat.emissionColor.w : 1.f);
 			batch.g_material_state_specular = vec4(vec3(mat.specularColor), std::max(0.0f, mat.reflectivity));
 			batch.g_material_state_shininess = vec4(std::clamp(mat.shininess / 128.0f, 0.02f, 1.0f));
 			batch.g_shininess = vec4(mat.shininess, 0, 0, 0);
@@ -4185,6 +4379,9 @@ void main() {
 				batch.g_fresnel_coefficients = vec4((mat.fresnel - 1.f) * .12f * .82f, .18f, mat.lineLight, 0);
 			}
 			batch.g_texture_color_coefficients = vec4(1, 1, 1, 0);
+			// Explicit toon texture LODs refer to the original ROM mip chain.
+			if (curLight.nprType == 1 && mat.shaderMode == 2)
+				batch.g_texture_color_offset.w = OriginalLodBias(effDiffTex);
 			batch.g_texture_specular_coefficients = vec4(1);
 			batch.g_max_alpha = vec4(0, 0, mat.punchThrough ? 0.5f : 0.0f, 0);
 			batch.g_bump_depth = vec4(mat.bumpDepth, 0.02f, 0.0f, 0.0f);
@@ -4197,11 +4394,11 @@ void main() {
 			const u32 fogMode = (!mat.noFog && (curLight.fogDensity > 0.0001f || curLight.fogHeightDensity > 0.0001f))
 				? (mat.heightFog && curLight.fogHeightDensity > 0 ? (mat.mappedFog && fogMapReady ? 3u : 2u) : 1u) : 0u;
 			const u32 flags[4] = {
-				(isChar && curLight.charaColor1.w > 0 ? 1u << 10 : 0u) |
+				(isChar && td.performerColor && curLight.charaColor1.w > 0 ? 1u << 10 : 0u) |
 				(mat.punchThrough ? 2u : 0u) | ((u32(mat.anisoDirection) & 3u) << 2) | ((mat.maskBlendMode & 7u) << 5) | (mat.doubleSided ? (1u << 15) : 0u),
-				(morphing ? ((matOverride && matOverride->texSwapByName.count(mat.diffuseTexName) ? 2u : 3u) << 24) : 0u) | fogMode | ((fogMode ? (fogMapReady ? 2u : 1u) : 0u) << 2) | (curLight.toneCurveEnabled ? (1u << 12) : 0u),
+				((forSkinPass && npr && mat.shaderMode != 5) ? 1u << 31 : 0u) | (morphing ? ((matOverride && matOverride->texSwapByName.count(mat.diffuseTexName) ? 2u : 3u) << 24) : 0u) | fogMode | ((fogMode ? (fogMapReady ? 2u : 1u) : 0u) << 2) | (curLight.toneCurveEnabled ? (1u << 12) : 0u),
 				(skyType(effDiffTex) << 25) | (skyType(effMaskTex) << 27) | (npr ? 1u : 0u) | (receiveShadow ? 512u : 0u) | ((mat.specularTex || mat.reflectivity > 0.01f) ? 1u << 22 : 0u),
-				(stageShadow ? 8192u : 0u) | (forSkinPass ? 1u : 0u) | (effDiffTex ? (mat.maskTex ? 8u : 4u) : 0u) | (mat.envCubeTex ? 16u : 0u) | (lucency ? 128u : 0u) | (mat.normalTex ? 256u : 0u) | (mat.transparencyTex ? 512u : 0u) | (mat.specularTex ? 16384u : 0u) | (mat.transparencyUvIndex ? (1u << 16) : 0u)
+				(stageShadow ? 8192u : 0u) | (forSkinPass && ScattersLight(mat, npr) ? 1u : 0u) | (effDiffTex ? (mat.maskTex ? 8u : 4u) : 0u) | (mat.envCubeTex ? 16u : 0u) | (lucency ? 128u : 0u) | (mat.normalTex ? 256u : 0u) | (mat.transparencyTex ? 512u : 0u) | (mat.specularTex ? 16384u : 0u) | (mat.transparencyUvIndex ? (1u << 16) : 0u)
 			};
 
 			const u32 bOff = static_cast<u32>(cpuBatchStaging.size());
@@ -4229,7 +4426,7 @@ void main() {
 		for (auto& td : stageOpaque) packFtDraw(td, false, false, false);
 		for (auto& td : characterOpaque)
 		{
-			if (willHaveSss && td.mat->shaderMode == 1)
+			if (willHaveSss && (npr || ScattersLight(*td.mat, npr)))
 				packFtDraw(td, true, true, false);
 			packFtDraw(td, true, false, willHaveSss);
 		}
@@ -4280,13 +4477,38 @@ void main() {
 					effDiffTex = itTex->second;
 			}
 		}
+		const bool isLiveTv = mat.isLiveStageTv || (!isCharacter && mat.diffuseTexId != 0 && liveStageTexIds.count(mat.diffuseTexId) != 0);
+		if (!frameTextureNames.empty() || isLiveTv)
+		{
+			static const mat4 kFlipV = glm::translate(mat4(1.0f), vec3(0.0f, 1.0f, 0.0f)) * glm::scale(mat4(1.0f), vec3(1.0f, -1.0f, 1.0f));
+			const bool isNamedFrameDiff = !mat.diffuseTexName.empty() && frameTextureNames.count(mat.diffuseTexName) != 0;
+			if (isLiveTv || isNamedFrameDiff)
+			{
+				frameUsedLiveTex = true;
+				effDiffTex = (frameTexValid && activeFrameTex) ? activeFrameTex : blackTex;
+				if (isNamedFrameDiff)
+					effUv0 = kFlipV * effUv0;
+			}
+			if (!mat.maskTexName.empty() && frameTextureNames.count(mat.maskTexName))
+			{
+				frameUsedLiveTex = true;
+				effMaskTex = (frameTexValid && activeFrameTex) ? activeFrameTex : blackTex;
+				effUv1 = kFlipV * effUv1;
+			}
+		}
 
 		// Resolve FT material program FIRST (zero work when prepacked in PrepareFrameUbos!)
 		u32 materialProgram = 0;
 		const bool stageCard = !isCharacter && mat.isStageCard;
 		const bool morphing = morphVbo != 0 && !isCharacter &&
 			(mat.shaderMode == 0 || mat.shaderMode == 18 || mat.shaderMode == 19);
-		const bool usePrepackedFt = (prepacked != nullptr) && !shadowPass && !contourPass &&
+		const auto* probe = isCharacter && curLight.useToonProbe ? toonProbe : nullptr;
+        const auto* cubes = probe ? probe->textures : iblTextures;
+        const auto* lightDirs = probe ? probe->litDir : iblLitDir;
+        const auto* lightColors = probe ? probe->litCol : iblLitCol;
+        const auto* coefficients = probe ? probe->diffCoef : iblDiffCoef;
+        const bool haveCoefficients = probe || hasIblDiffCoef;
+        const bool usePrepackedFt = (prepacked != nullptr) && !shadowPass && !contourPass &&
 			((skinPass ? prepacked->sssProg : prepacked->resolvedProg) != 0);
 		if (usePrepackedFt)
 		{
@@ -4298,7 +4520,7 @@ void main() {
 			u32 modeId = 0;
 			switch (mat.shaderMode)
 			{
-			case 1: modeId = skinPass ? 1u : 2u; break;
+			case 1: modeId = 2u; break;
 			case 2: modeId = npr ? 3u : 4u; break;
 			case 3: modeId = npr ? 5u : (mat.anisoDirection ? 6u : 7u); break;
 			case 4: modeId = 8u; break;
@@ -4319,9 +4541,10 @@ void main() {
 				else modeId = 20u;
 				break;
 			}
+			if (skinPass) modeId = 1u;
 			const bool needIbl = (mat.shaderMode == 1 || mat.shaderMode == 5 || mat.shaderMode == 7 || mat.shaderMode == 11 ||
 				(!npr && (mat.shaderMode == 2 || mat.shaderMode == 3)) || (mat.shaderMode == 19 && !stageCard && mat.normalTex != 0));
-			if (modeId != 0 && (!needIbl || iblTextures[0]))
+			if (modeId != 0 && (!needIbl || cubes[0]))
 				materialProgram = ResolveFtMaterialProgram(modeId, doSkin, mat.punchThrough, morphing);
 		}
 
@@ -4421,7 +4644,7 @@ void main() {
 				boundProgram = materialProgram;
 			}
 
-			BindFtPassTextures();
+			BindFtPassTextures(cubes);
 
 			// Bind per-material textures only (deduplicated)
 			bindTex2D(0, effDiffTex ? effDiffTex : whiteTex);
@@ -4431,7 +4654,7 @@ void main() {
 			bindTex2D(3, mat.specularTex ? mat.specularTex : whiteTex);
 			bindTex2D(4, mat.transparencyTex ? mat.transparencyTex : whiteTex);
 
-			const u32 envCube = mat.envCubeTex ? mat.envCubeTex : iblTextures[1];
+			const u32 envCube = mat.envCubeTex ? mat.envCubeTex : cubes[1];
 			if (lastBoundTexCube[5] != envCube)
 			{
 				gl.ActiveTexture(GL_TEXTURE0 + 5);
@@ -4459,7 +4682,7 @@ void main() {
 				const vec3 lSpec = isCharacter ? curLight.charaSpecular : curLight.stageSpecular;
 
 				FtScene scene {};
-				const float specGain = hasIblDiffCoef ? 1.f / (1.f - std::cos(glm::radians(18.f))) : 2.f;
+				const float specGain = haveCoefficients ? 1.f / (1.f - std::cos(glm::radians(18.f))) : 2.f;
 				scene.g_view = rows3(curView);
 				scene.g_view_inverse = rows3(curViewInv);
 				scene.g_projection_view = glm::transpose(curViewProj);
@@ -4485,11 +4708,11 @@ void main() {
 				}
 				else
 				{
-					if (hasIblDiffCoef)
+					if (haveCoefficients)
 					{
-						scene.g_irradiance_r_transforms = glm::transpose(iblDiffCoef[isCharacter ? 0 : 1][0]);
-						scene.g_irradiance_g_transforms = glm::transpose(iblDiffCoef[isCharacter ? 0 : 1][1]);
-						scene.g_irradiance_b_transforms = glm::transpose(iblDiffCoef[isCharacter ? 0 : 1][2]);
+						scene.g_irradiance_r_transforms = glm::transpose(coefficients[isCharacter ? 0 : 1][0]);
+						scene.g_irradiance_g_transforms = glm::transpose(coefficients[isCharacter ? 0 : 1][1]);
+						scene.g_irradiance_b_transforms = glm::transpose(coefficients[isCharacter ? 0 : 1][2]);
 					}
 					else
 					{
@@ -4504,19 +4727,19 @@ void main() {
 						scene.g_irradiance_g_transforms[3] = vec4(0, slope.g, 0, mean.g);
 						scene.g_irradiance_b_transforms[3] = vec4(0, slope.b, 0, mean.b);
 					}
-					const vec3 stgIblCol = hasIblDiffCoef ? iblLitCol[1] : vec3(0.55f);
+					const vec3 stgIblCol = haveCoefficients ? lightColors[1] : vec3(0.55f);
 					scene.g_light_env_stage_diffuse = vec4(curLight.stageDiffuse, 1);
 					scene.g_light_env_stage_specular = vec4(curLight.stageSpecular, 1);
 					scene.g_light_stage_diff = vec4(curLight.stageDiffuse * stgIblCol, 1);
 					scene.g_light_stage_spec = vec4(curLight.stageSpecular * stgIblCol * specGain, 1);
 				}
-				const vec3 chrIblCol0 = hasIblDiffCoef ? iblLitCol[0] : vec3(0.55f);
-				const vec3 chrIblCol1 = hasIblDiffCoef ? iblLitCol[2] : vec3(0.20f);
+				const vec3 chrIblCol0 = haveCoefficients ? lightColors[0] : vec3(0.55f);
+				const vec3 chrIblCol1 = haveCoefficients ? lightColors[2] : vec3(0.20f);
 				scene.g_light_env_chara_diffuse = vec4(lDiff, 1);
 				scene.g_light_env_chara_specular = vec4(lSpec, 1);
 				scene.g_light_env_chara_ambient = vec4(lAmb, 1);
 				scene.g_light_chara_spec = vec4(lSpec * chrIblCol0 * specGain, 1);
-				scene.g_light_chara_luce = vec4(chrIblCol0 * (hasIblDiffCoef ? 3.414214f : 2.f), 1);
+				scene.g_light_chara_luce = vec4(chrIblCol0 * (haveCoefficients ? 3.414214f : 2.f), 1);
 				scene.g_light_chara_back = vec4(lSpec * chrIblCol1 * specGain, 1);
 
 				const f32 faceVal = curLight.faceOffset * curLight.faceScale;
@@ -4529,11 +4752,11 @@ void main() {
 				scene.g_chara_tc_param = curLight.toneCurveParam;
 
 				scene.g_normal_tangent_transforms = glm::mat3x4(1);
-				if (isCharacter && hasIblDiffCoef && glm::length(lDir) > 1e-5f)
+				if (isCharacter && haveCoefficients && glm::length(lDir) > 1e-5f)
 				{
 					const vec3 dir = glm::normalize(lDir);
-					vec3 axis = glm::cross(iblLitDir[0], dir);
-					float angle = std::acos(glm::clamp(glm::dot(iblLitDir[0], dir), -1.f, 1.f));
+					vec3 axis = glm::cross(lightDirs[0], dir);
+					float angle = std::acos(glm::clamp(glm::dot(lightDirs[0], dir), -1.f, 1.f));
 					if (glm::length(axis) < 1e-5f)
 						axis = glm::cross(dir, std::abs(dir.y) < 0.9f ? vec3(0, 1, 0) : vec3(1, 0, 0));
 					scene.g_normal_tangent_transforms = rows3(glm::rotate(mat4(1), -angle, glm::normalize(axis)));
@@ -4548,8 +4771,10 @@ void main() {
 				scene.g_fog_height_color = vec4(curLight.fogHeightColor, 1);
 				scene.g_fog_height_params = vec4(curLight.fogHeightDensity, curLight.fogHeightStart, curLight.fogHeightEnd, 1.0f / std::max(0.001f, curLight.fogHeightEnd - curLight.fogHeightStart));
 				scene.g_forward_z_projection_row2 = vec4(0, 0, -1, 0);
-				scene.g_self_shadow_receivers[0] = rows3(glm::translate(mat4(1), vec3(0.5f, 0.5f, 0.498f)) * glm::scale(mat4(1), vec3(0.5f)) * shadowVP);
-				scene.g_esm_param = vec4(160, 0, 0, 0);
+				// Convert the 1.5 mm receiver bias and exponential falloff to
+				// normalized depth, independent of performer separation.
+				scene.g_self_shadow_receivers[0] = rows3(glm::translate(mat4(1), vec3(0.5f, 0.5f, 0.5f - .0015f / shadowDepthSpan)) * glm::scale(mat4(1), vec3(0.5f)) * shadowVP);
+				scene.g_esm_param = vec4(125.f * shadowDepthSpan, 0, 0, 0);
 
 				UploadRingUbo(ftSceneRing[ringSlot], ftSceneCursor, ftSceneCap, 1, &scene, sizeof(scene));
 				lastFtSceneKey = ftSceneKey;
@@ -4601,12 +4826,12 @@ void main() {
 				batch.g_texcoord_transforms[0] = glm::mat2x4(glm::transpose(effUv0));
 				batch.g_texcoord_transforms[1] = glm::mat2x4(glm::transpose(effUv1));
 				batch.g_blend_color = effDiffTex && !(stageCard && mat.constantLighting && mat.shaderMode != 18) ? mat.diffuseColor : vec4(1);
-				batch.g_sss_param = vec4(skinReady ? 0.45f : 0.0f, 0, 0, mat.punchThrough ? .5f : 0.f);
+				batch.g_sss_param = vec4(skinReady ? skinStrength : 0.0f, 0, 0, mat.punchThrough ? .5f : 0.f);
 				batch.g_material_state_diffuse = mat.diffuseColor;
 				batch.g_material_state_ambient = mat.ambientColor;
 				vec3 effEmiss = vec3(mat.emissionColor);
 				if (mat.shaderMode == 4 && glm::length(effEmiss) < 0.001f) effEmiss = vec3(1.0f);
-				batch.g_material_state_emission = vec4(effEmiss, 1);
+				batch.g_material_state_emission = vec4(effEmiss, isCharacter ? mat.emissionColor.w : 1.f);
 				batch.g_material_state_specular = vec4(vec3(mat.specularColor), std::max(0.0f, mat.reflectivity));
 				batch.g_material_state_shininess = vec4(std::clamp(mat.shininess / 128.0f, 0.02f, 1.0f));
 				batch.g_shininess = vec4(mat.shininess, 0, 0, 0);
@@ -4617,6 +4842,9 @@ void main() {
 					batch.g_fresnel_coefficients = vec4((mat.fresnel - 1.f) * .12f * .82f, .18f, mat.lineLight, 0);
 				}
 				batch.g_texture_color_coefficients = vec4(1, 1, 1, 0);
+				// Explicit toon texture LODs refer to the original ROM mip chain.
+				if (curLight.nprType == 1 && mat.shaderMode == 2)
+					batch.g_texture_color_offset.w = OriginalLodBias(effDiffTex);
 				batch.g_texture_specular_coefficients = vec4(1);
 				batch.g_max_alpha = vec4(0, 0, mat.punchThrough ? 0.5f : 0.0f, 0);
 				batch.g_bump_depth = vec4(mat.bumpDepth, 0.02f, 0.0f, 0.0f);
@@ -4631,11 +4859,11 @@ void main() {
 					return i == skyPlaneTypes.end() ? 0u : i->second;
 				};
 				const u32 flags[4] = {
-					(isCharacter && curLight.charaColor1.w > 0 ? 1u << 10 : 0u) |
+					(isCharacter && (prepacked ? prepacked->performerColor : performerColorEnabled) && curLight.charaColor1.w > 0 ? 1u << 10 : 0u) |
 					(mat.punchThrough ? 2u : 0u) | ((u32(mat.anisoDirection) & 3u) << 2) | ((mat.maskBlendMode & 7u) << 5) | (mat.doubleSided ? (1u << 15) : 0u),
-					(morphing ? ((matOverride && matOverride->texSwapByName.count(mat.diffuseTexName) ? 2u : 3u) << 24) : 0u) | fogMode | ((fogMode ? (fogMapReady ? 2u : 1u) : 0u) << 2) | (curLight.toneCurveEnabled ? (1u << 12) : 0u),
+					((skinPass && curLight.nprType == 1 && mat.shaderMode != 5) ? 1u << 31 : 0u) | (morphing ? ((matOverride && matOverride->texSwapByName.count(mat.diffuseTexName) ? 2u : 3u) << 24) : 0u) | fogMode | ((fogMode ? (fogMapReady ? 2u : 1u) : 0u) << 2) | (curLight.toneCurveEnabled ? (1u << 12) : 0u),
 					(skyType(effDiffTex) << 25) | (skyType(effMaskTex) << 27) | (curLight.nprType == 1 ? 1u : 0u) | (receiveShadow ? 512u : 0u) | ((mat.specularTex || mat.reflectivity > 0.01f) ? 1u << 22 : 0u),
-					(stageShadow ? 8192u : 0u) | (skinPass ? 1u : 0u) | (effDiffTex ? (mat.maskTex ? 8u : 4u) : 0u) | (mat.envCubeTex ? 16u : 0u) | (lucency ? 128u : 0u) | (mat.normalTex ? 256u : 0u) | (mat.transparencyTex ? 512u : 0u) | (mat.specularTex ? 16384u : 0u) | (mat.transparencyUvIndex ? (1u << 16) : 0u)
+					(stageShadow ? 8192u : 0u) | (skinPass && ScattersLight(mat, curLight.nprType == 1) ? 1u : 0u) | (effDiffTex ? (mat.maskTex ? 8u : 4u) : 0u) | (mat.envCubeTex ? 16u : 0u) | (lucency ? 128u : 0u) | (mat.normalTex ? 256u : 0u) | (mat.transparencyTex ? 512u : 0u) | (mat.specularTex ? 16384u : 0u) | (mat.transparencyUvIndex ? (1u << 16) : 0u)
 				};
 				UploadRingUbo(ftPostRing[ringSlot], ftPostCursor, ftPostCap, 0, flags, sizeof(flags));
 				UploadRingUbo(ftPostRing[ringSlot], ftPostCursor, ftPostCap, 2, &batch, sizeof(batch));
@@ -4749,21 +4977,20 @@ void main() {
 				gl.Uniform1f(mainLocs.u_Reflectivity, mat.reflectivity);
 				gl.Uniform1f(mainLocs.u_BumpDepth, mat.bumpDepth);
 
-				if (!mainProgramPerFrameReady || mainProgramLastIsChar != isCharacter)
-				{
-					if (!mainProgramPerFrameReady)
-					{
-						for (int i = 0; i < 5; ++i)
-						{
-							if (lastBoundTexCube[9 + i] != iblTextures[i])
-							{
-								gl.ActiveTexture(GL_TEXTURE0 + 9 + i);
-								glBindTexture(GL_TEXTURE_CUBE_MAP, iblTextures[i]);
-								lastBoundTexCube[9 + i] = iblTextures[i];
-							}
-						}
-						gl.Uniform1i(mainLocs.u_HasIbl, iblTextures[0] != 0 ? 1 : 0);
-						gl.UniformMatrix4fv(mainLocs.u_ShadowVP, 1, GL_FALSE, &shadowVP[0][0]);
+				if (lastBoundTexCube[9] != cubes[0]) {
+                    for (int i = 0; i < 5; ++i) {
+                        gl.ActiveTexture(GL_TEXTURE0 + 9 + i);
+                        glBindTexture(GL_TEXTURE_CUBE_MAP, cubes[i]);
+                        lastBoundTexCube[9 + i] = cubes[i];
+                    }
+                    gl.ActiveTexture(GL_TEXTURE0);
+                }
+                if (!mainProgramPerFrameReady || mainProgramLastIsChar != isCharacter)
+                {
+                    gl.Uniform1i(mainLocs.u_HasIbl, cubes[0] != 0 ? 1 : 0);
+                    if (!mainProgramPerFrameReady)
+                    {
+                        gl.UniformMatrix4fv(mainLocs.u_ShadowVP, 1, GL_FALSE, &shadowVP[0][0]);
 						gl.Uniform3fv(mainLocs.u_HeightColor, 1, &curLight.fogHeightColor.x);
 						gl.Uniform3fv(mainLocs.u_CameraPos, 1, &curCam.eye.x);
 						gl.Uniform3fv(mainLocs.u_SkyZenith, 1, &curLight.skyZenith.x);
@@ -4818,6 +5045,11 @@ void main() {
 			const bool picture = matOverride && !mat.diffuseTexName.empty() && matOverride->texSwapByName.count(mat.diffuseTexName);
 			const bool gradient = stageCard && (!picture || mat.blendDst == GL_ONE);
 			const bool wantColorAttr = (mat.useVertexColor || gradient || (morphing && !picture));
+			// A draw using the array leaves the current generic attribute undefined.
+			// Re-establish white for the first uncoloured draw, even on a different VAO.
+			if (!wantColorAttr && needsConstantColor && gl.VertexAttrib4f)
+				gl.VertexAttrib4f(5, 1.f, 1.f, 1.f, 1.f);
+			needsConstantColor = wantColorAttr;
 			bool& curColorAttr = usePrimaryVao ? mesh.vaoPrimaryColorEnabled : mesh.vaoColorEnabled;
 			if (curColorAttr != wantColorAttr)
 			{
@@ -4911,6 +5143,7 @@ void main() {
 					td.matOverrideIdx = ovIdx;
 					td.morphVbo = morphVbo;
 					td.isCharacter = isCharacter;
+					td.performerColor = performerColorEnabled;
 					td.distSq = glm::dot(wp - curCam.eye, camFwd);
 					(sub.transparent ? transparentQueue : (isCharacter ? characterOpaque : stageOpaque)).push_back(td);
 				}
@@ -4998,6 +5231,7 @@ void main() {
 						td.transformIdx = xfIdx;
 						td.skinPaletteIdx = skinIdx;
 						td.isCharacter = isCharacter;
+						td.performerColor = performerColorEnabled;
 						td.distSq = glm::dot(wp - curCam.eye, camFwd);
 						(sub.transparent ? transparentQueue : (isCharacter ? characterOpaque : stageOpaque)).push_back(td);
 					}
@@ -5026,7 +5260,7 @@ void main() {
 		for (int i = 0; i < 8; i++) batch[1 + i / 4][i % 4] = std::exp(-.5f * i * i / (1.6f * 1.6f));
 		const float step = 2.f / activeShadowSize;
 		const vec4 params[] = {
-			vec4(step, 0, .002f, .002f), vec4(0, step, .002f, .002f),
+			vec4(step, 0, 0, .005f / shadowDepthSpan), vec4(0, step, 0, .005f / shadowDepthSpan),
 			vec4(step, step, 0, 0), vec4(1.5f * step, 1.5f * step, 0, 0)
 		};
 		for (int i = 0; i < 4; i++)
@@ -5063,50 +5297,62 @@ void main() {
 				d.morphVbo, &d);
 		};
 		const bool willHaveShadows = shadowFbo && !shadowCenters.empty() && glm::length(curLight.charaLightDir) > 0.001f;
-		const bool willHaveSss = (qualityLevel >= 1) && (skinHalfFbo || (skinFbo && skinDepth)) && iblTextures[0] &&
+		const bool willHaveSss = scatterFbo[0] && skinHalfFbo && iblTextures[0] &&
 			std::any_of(characterOpaque.begin(), characterOpaque.end(),
-				[](const auto& d) { return d.mat->shaderMode == 1; });
+				[&](const auto& d) { return ScattersLight(*d.mat, curLight.nprType == 1); });
 		// Sort all queues + bulk-upload ALL skinning, FtBatch, and Shader flag UBOs ONCE before any draw!
+		vec3 focus = curCam.target;
+		if (!shadowCenters.empty() && glm::distance(focus, shadowCenters[0]) > 1.25f &&
+			(shadowCenters.size() == 1 || glm::distance(focus, shadowCenters[1]) > 1.25f))
+			focus = shadowCenters[0];
+		const float halfFovTan = std::max(0.0001f, std::tan(curCam.verticalFovRad * 0.5f));
+		const float projectedScale = std::max(0.25f, halfFovTan * 5.f) * std::max(0.25f, glm::distance(curCam.eye, focus));
+		const float inverseScale = 1.f / std::clamp(projectedScale, 0.25f, 100.f);
+		skinStrength = 0.6f * std::clamp((inverseScale - 0.02f) * 8.f, 0.f, 1.f);
 		PrepareFrameUbos(willHaveShadows, willHaveSss);
 
 		glDisable(GL_BLEND);
 		glDepthMask(GL_TRUE);
 		if (willHaveShadows)
 		{
-#ifndef _WIN32
-			// On mobile Fast/Balanced, refresh the 5-pass character shadow map on alternating frames
-			// (reusing crisp filtered ESM from previous frame) -> saves ~20-25% GPU with FULL 3D FPS!
-			const bool reuseShadow = (qualityLevel <= 1) && esmReady &&
-				(curLight.fieldId == lastShadowFieldId) && ((shadowFrameCounter++ & 1u) != 0u);
-#else
-			const bool reuseShadow = false;
-#endif
-			if (!reuseShadow)
-			{
-				lastShadowFieldId = curLight.fieldId;
-				vec3 lo = shadowCenters.front(), hi = lo;
-				for (vec3 p : shadowCenters) { lo = glm::min(lo, p); hi = glm::max(hi, p); }
-				const vec3 center = 0.5f * (lo + hi), light = glm::normalize(curLight.charaLightDir);
-				const float r = 1.35f + 0.5f * glm::length(hi - lo);
-				const vec3 up = std::abs(light.y) > 0.98f ? vec3(1, 0, 0) : vec3(0, 1, 0);
-				shadowVP = glm::ortho(-r, r, -r, r, 0.01f, 4 * r) * glm::lookAt(center + light * (2 * r), center, up);
-				gl.BindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
-				glViewport(0, 0, activeShadowSize, activeShadowSize);
-				glClear(GL_DEPTH_BUFFER_BIT);
-				glEnable(GL_POLYGON_OFFSET_FILL);
-				glPolygonOffset(1.5f, 3.0f);
-				shadowPass = true;
-				ResetFrameStateCache();
-				for (const auto& d : characterOpaque) drawItem(d, true);
-				for (const auto& d : transparentQueue)
-					if (d.isCharacter && d.mat->shaderMode == 2) drawItem(d, true);
-				shadowPass = false;
-				glDisable(GL_POLYGON_OFFSET_FILL);
-				if (kProf) { glFinish(); p1 = Clock::now(); }
-				FilterShadowDepth();
-				gl.BindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
-				glViewport(0, 0, fbWidth, fbHeight);
+			// Fit only performers whose bounding sphere intersects the camera.
+			// Distant doubles staged for another cut dilute facial shadow detail.
+			const mat4 planes = glm::transpose(curViewProj);
+			auto visible = [&](vec3 p) {
+				for (int axis = 0; axis < 3; ++axis) for (float sign : {-1.f, 1.f}) {
+					const vec4 plane = planes[3] + sign * planes[axis];
+					if (glm::dot(plane, vec4(p, 1)) < -1.35f * glm::length(vec3(plane))) return false;
+				}
+				return true;
+			};
+			vec3 lo = shadowCenters.front(), hi = lo;
+			bool found = false;
+			for (vec3 p : shadowCenters) if (visible(p)) {
+				lo = found ? glm::min(lo, p) : p;
+				hi = found ? glm::max(hi, p) : p;
+				found = true;
 			}
+			const vec3 center = 0.5f * (lo + hi), light = glm::normalize(curLight.charaLightDir);
+			const float r = 1.35f + 0.5f * glm::length(hi - lo);
+			shadowDepthSpan = 4.f * r - .01f;
+			const vec3 up = std::abs(light.y) > 0.98f ? vec3(1, 0, 0) : vec3(0, 1, 0);
+			shadowVP = glm::ortho(-r, r, -r, r, 0.01f, 4 * r) * glm::lookAt(center + light * (2 * r), center, up);
+			gl.BindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+			glViewport(0, 0, activeShadowSize, activeShadowSize);
+			glClear(GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_POLYGON_OFFSET_FILL);
+			glPolygonOffset(0.75f, 2.0f);
+			shadowPass = true;
+			ResetFrameStateCache();
+			for (const auto& d : characterOpaque) drawItem(d, true);
+			for (const auto& d : transparentQueue)
+				if (d.isCharacter && d.mat->shaderMode == 2) drawItem(d, true);
+			shadowPass = false;
+			glDisable(GL_POLYGON_OFFSET_FILL);
+			if (kProf) { glFinish(); p1 = Clock::now(); }
+			FilterShadowDepth();
+			gl.BindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
+			glViewport(0, 0, fbWidth, fbHeight);
 			shadowsReady = true;
 		}
 		else if (kProf) { p1 = p0; }
@@ -5118,46 +5364,59 @@ void main() {
 		skinReady = false;
 		if (willHaveSss)
 		{
-			const bool halfResSss = (curLight.nprType != 1 || qualityLevel == 1 || skinDepth == 0) && (skinHalfFbo != 0);
+			const bool halfResSss = curLight.nprType != 1 || !skinDepth || !ftReduce;
 			gl.BindFramebuffer(GL_FRAMEBUFFER, halfResSss ? skinHalfFbo : skinFbo);
-			glViewport(0, 0, halfResSss ? bloomW : fbWidth, halfResSss ? bloomH : fbHeight);
+			glViewport(0, 0, halfResSss ? 640 : fbWidth, halfResSss ? 360 : fbHeight);
 			glClearColor(0, 0, 0, 0);
 			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 			skinPass = true;
 			ResetFrameStateCache();
-			for (const auto& d : characterOpaque) if (d.mat->shaderMode == 1) drawItem(d, true);
+			for (const auto& d : characterOpaque) if (curLight.nprType == 1 || ScattersLight(*d.mat, false)) drawItem(d, true);
 			skinPass = false;
-			// Discard skin FBO depth/stencil on TBDR GPUs (never sampled after skinPass!)
-			InvalidateDepthStencil();
+			// NPR packs the outline normals in GB and the skin mask in A.
+			// Preserve its depth until the outline pass has sampled it.
+			if (halfResSss) InvalidateDepthStencil();
 			glDisable(GL_CULL_FACE);
 			glDisable(GL_DEPTH_TEST);
 			gl.BindVertexArray(quadVao);
-			glViewport(0, 0, bloomW, bloomH);
-			vec4 quad[4] = {
-				vec4(0.5f),
-				halfResSss ? vec4(0.5f / bloomW, 0.5f / bloomH, 0, 0) : vec4(1.0f / fbWidth, 1.0f / fbHeight, 0, 0),
-				vec4(1),
-				vec4(0)
-			};
-			// Always run ftMin / ftMinNpr -> bloomFbo[0] (even when skinPass ran at half-res).
-			// In NPR mode (nprType == 1), sss_skin writes lighting only to .r and
-			// sss_filter_min_npr broadcasts col.rrra across RGB + dilates edge alpha.
-			gl.BindFramebuffer(GL_FRAMEBUFFER, bloomFbo[0]);
-			InvalidateColor0();
 			gl.ActiveTexture(GL_TEXTURE0);
-			glBindTexture(GL_TEXTURE_2D, halfResSss ? skinHalfTex : skinTex);
+			vec4 quad[4] = { vec4(0.5f), vec4(0), vec4(1), vec4(0) };
+			if (!halfResSss) {
+				gl.BindFramebuffer(GL_FRAMEBUFFER, skinHalfFbo);
+				glViewport(0, 0, 640, 360);
+				glBindTexture(GL_TEXTURE_2D, skinTex);
+				quad[1] = vec4(1.f / fbWidth, 1.f / fbHeight, fbWidth, fbHeight);
+				FtBlock(0, quad, 4);
+				gl.UseProgram(ftReduce);
+				glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+			}
+			glViewport(0, 0, 320, 180);
+			gl.BindFramebuffer(GL_FRAMEBUFFER, scatterFbo[0]);
+			glBindTexture(GL_TEXTURE_2D, skinHalfTex);
 			gl.UseProgram(curLight.nprType == 1 ? ftMinNpr : ftMin);
+			quad[1] = vec4(1.f / 640, 1.f / 360, 640, 360);
 			FtBlock(0, quad, 4);
 			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-			gl.BindFramebuffer(GL_FRAMEBUFFER, bloomFbo[1]);
-			InvalidateColor0();
-			gl.ActiveTexture(GL_TEXTURE0);
-			glBindTexture(GL_TEXTURE_2D, bloomTex[0]);
+			gl.BindFramebuffer(GL_FRAMEBUFFER, scatterFbo[1]);
+			glBindTexture(GL_TEXTURE_2D, scatterTex[0]);
 			gl.UseProgram(ftScatter);
-			vec4 weights[65] = { vec4(3, 0, 1, 1) };
-			for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x)
-				weights[1 + 4 * y + x] = vec4(glm::exp(vec3(-0.25f, -0.52f, -0.8f) * float(x * x + y * y)), 0);
-			quad[1] = vec4(1.0f / bloomW, 1.0f / bloomH, 0, 0);
+			// The FT shader expands one quadrant of a 6x6 kernel symmetrically.
+			// Normalize each diffusion profile separately before mixing the three.
+			vec4 weights[65] = { vec4(5, 0, 1, 1) };
+			const vec3 radii[] = { vec3(1,.2,.3), vec3(2,.4,.7), vec3(5,1.2,2) };
+			for (int layer = 0; layer < 3; ++layer) {
+				vec3 kernel[6], sum(0);
+				for (int i = 0; i < 6; ++i) {
+					const vec3 distance = float(i) / (inverseScale * radii[layer]);
+					kernel[i] = glm::exp(-0.5f * distance * distance);
+					sum += kernel[i];
+				}
+				const vec3 gain = (layer == 0 ? 0.4f : 0.3f) / (sum * sum);
+				for (int y = 0; y < 6; ++y) for (int x = 0; x < 6; ++x)
+					weights[1 + 6*y + x] += vec4(gain * kernel[y] * kernel[x], 0);
+			}
+			quad[1] = vec4(1.f / 320, 1.f / 180, 320, 180);
+			quad[2] = vec4(1, .96f, 1, 0);
 			FtBlock(0, quad, 4);
 			FtBlock(1, weights, 65);
 			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -5170,16 +5429,19 @@ void main() {
 		if (kProf) { glFinish(); p4 = Clock::now(); }
 		for (const auto& d : characterOpaque) drawItem(d, true);
 		if (kProf) { glFinish(); p5 = Clock::now(); }
-		if (curLight.nprType == 1 && ftContour && ftContourNpr && aaFbo && !characterOpaque.empty() && !envDisableContour)
+		if (curLight.nprType == 1 && ftContour && ftContourNpr && aaFbo && skinDepth && hdrColorOnlyFbo && !characterOpaque.empty() && !envDisableContour)
 		{
-			// Reuse SSS and MLAA storage between their ordinary passes.
-			gl.BindFramebuffer(GL_FRAMEBUFFER, skinFbo);
-			glClearColor(0, 0, 0, 0);
-			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-			contourPass = true;
-			ResetFrameStateCache();
-			for (const auto& d : characterOpaque) drawItem(d, true);
-			contourPass = false;
+			// Reuse the original sss_skin output. A separate normal pass is
+			// only needed if the FT prepass was unavailable.
+			if (!willHaveSss || !ftReduce) {
+				gl.BindFramebuffer(GL_FRAMEBUFFER, skinFbo);
+				glClearColor(0, 0, 0, 0);
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				contourPass = true;
+				ResetFrameStateCache();
+				for (const auto& d : characterOpaque) drawItem(d, true);
+				contourPass = false;
+			}
 			glDisable(GL_CULL_FACE);
 			gl.BindVertexArray(quadVao);
 			gl.BindFramebuffer(GL_FRAMEBUFFER, aaFbo);
@@ -5190,8 +5452,11 @@ void main() {
 				glBindTexture(GL_TEXTURE_2D, tex);
 			};
 			const float n = curCam.nearPlane, f = curCam.farPlane;
-			const vec4 clip(f / (f - n), -n * f / (f - n), 0, 0);
-			vec4 params[] = { vec4(.002f, .01f, 1.f, .002f), clip };
+			const vec4 clip(f / (f - n), -n * f / (f - n), n, f);
+			const vec3 look = curCam.target - curCam.eye;
+			const float slope = std::abs(look.y) / std::max(1e-6f, glm::length(look));
+			const float threshold = .0027f + .004f * std::max(0.f, slope - .1f);
+			vec4 params[] = { vec4(threshold, .003f, .35f / halfFovTan, .0008f), clip };
 			vec4 quad[] = { vec4(.5f), vec4(1.f / fbWidth, 1.f / fbHeight, 0, 0), vec4(1), vec4(0) };
 			FtBlock(0, quad, 4);
 			FtBlock(2, params, 2);
@@ -5205,10 +5470,12 @@ void main() {
 			gl.UseProgram(ftContourNpr);
 			FtBlock(2, &clip, 1);
 			bind(14, hdrDepthTex); bind(16, aaTex); bind(17, contourDepth);
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
 			glEnable(GL_BLEND);
 			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 			glDisable(GL_BLEND);
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 			bind(14, 0); bind(16, 0); bind(17, 0);
 			gl.ActiveTexture(GL_TEXTURE0);
 			gl.BindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
@@ -5450,11 +5717,14 @@ void main() {
 		// Post-process Pass 1: Bloom bright-pass extract
 		gl.BindVertexArray(quadVao);
         vec4 quad[4] = {vec4(0.5f),vec4(1.0f/fbWidth,1.0f/fbHeight,0,0),vec4(1),vec4(0)};
-        const bool adapt=curLight.autoExposure && curLight.toneMethod==0 && curLight.nprType!=1;
+        // Forced toon is a character material option. Only authored NPR cuts
+        // use the full-screen NPR curve, which bypasses adaptive exposure.
+        const bool nprPost = curLight.nprType == 1 && !curLight.useToonProbe;
+        const bool adapt=curLight.autoExposure && curLight.toneMethod==0 && !nprPost;
         // The four glow levels and exposure meter use fixed-size targets. Switching
         // render resolution must not change the exposure model or the glow radius.
         const bool fullPost=ftReduce && ftExtract && ftGaussian && ftMinify && ftMeasure && ftAverage && ftCone && ftComposite &&
-            meterFbo[0] && meterScratchFbo[0] && historyFbo && bloomW>=256 && bloomH>=144 && (curLight.toneMethod>=0 || curLight.nprType==1);
+            meterFbo[0] && meterScratchFbo[0] && historyFbo && bloomW>=256 && bloomH>=144 && (curLight.toneMethod>=0 || nprPost);
         if (fullPost) FtPostProcess(postSource,adapt);
         else {
 		gl.BindFramebuffer(GL_FRAMEBUFFER, bloomFbo[0]);
@@ -5519,7 +5789,7 @@ void main() {
 			gl.BindFramebuffer(GL_FRAMEBUFFER, bloomFbo[1]);
 			InvalidateColor0();
 			glBindTexture(GL_TEXTURE_2D, bloomTex[0]);
-			const u32 tone = curLight.nprType==1 ? ftNpr : curLight.toneMethod==0 ? ftYcc : curLight.toneMethod==1 ? ftLinear : curLight.toneMethod==2 ? ftLinear2 : 0;
+			const u32 tone = nprPost ? ftNpr : curLight.toneMethod==0 ? ftYcc : curLight.toneMethod==1 ? ftLinear : curLight.toneMethod==2 ? ftLinear2 : 0;
             auto blur = [&](vec3 dir, bool last) {
                 if (!ftGaussian || !tone) {
                     gl.Uniform3fv(dirLoc,1,&dir.x);
@@ -5547,8 +5817,9 @@ void main() {
 		}
 		if (kProf) { glFinish(); t3 = Clock::now(); }
 		// Tone map before edge detection so the MLAA threshold is in display space.
-		const bool aa = (qualityLevel >= 2) && aaFbo && !envDisableMlaa;
-		const bool writeBgCache = !aa && (cacheOutputRequested || NeedsCoverCrop()) && EnsureBgCacheFbo();
+		const bool aa = (antiAliasing==3 || (antiAliasing==0 && qualityLevel>=2)) && ftEdge && ftArea && ftBlend && aaFbo && !envDisableMlaa;
+		const bool needFrameTex = !frameTextureNames.empty() || frameUsedLiveTex;
+		const bool writeBgCache = !aa && (antiAliasing==2 || cacheOutputRequested || NeedsCoverCrop() || needFrameTex) && EnsureBgCacheFbo();
 		gl.BindFramebuffer(GL_FRAMEBUFFER, aa ? aaFbo : (writeBgCache ? bgCacheFbo : outputFramebuffer));
 		if (aa || writeBgCache) InvalidateColor0();
         if (aa || writeBgCache)
@@ -5564,7 +5835,7 @@ void main() {
 			glEnable(GL_BLEND);
 			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 		}
-		const u32 tone = curLight.nprType==1 ? ftNpr : curLight.toneMethod==0 ? ftYcc : curLight.toneMethod==1 ? ftLinear : curLight.toneMethod==2 ? ftLinear2 : 0;
+		const u32 tone = nprPost ? ftNpr : curLight.toneMethod==0 ? ftYcc : curLight.toneMethod==1 ? ftLinear : curLight.toneMethod==2 ? ftLinear2 : 0;
         if (tone && ftGaussian) {
             if (tone == ftYcc) UpdateToneMapLut();
             gl.UseProgram(tone);
@@ -5577,7 +5848,7 @@ void main() {
             gl.ActiveTexture(GL_TEXTURE0+3);
             glBindTexture(GL_TEXTURE_2D,fullPost && adapt ? meterTex[6] : exposureTex[exposureIndex]);
             const vec3 scale=vec3(1)/glm::max(curLight.toneMax-curLight.toneMin,vec3(1e-5f));
-            const f32 expVal = (curLight.nprType == 1 || curLight.toneMethod == 0) ? curLight.nprExposure : curLight.exposure;
+            const f32 expVal = (nprPost || curLight.toneMethod == 0) ? curLight.nprExposure : curLight.exposure;
             // tone_map.vert: g_exposure = (manual_exp, 1/16 for YCC LUT, auto_exp_coef, auto_exp_enable)
             vec4 fade=curLight.fadeColor;
             if (curLight.fadeMode!=0) fade=vec4(vec3(fade)*fade.a,fade.a);
@@ -5601,9 +5872,9 @@ void main() {
 		glBindTexture(GL_TEXTURE_2D, postSource);
 		gl.ActiveTexture(GL_TEXTURE0 + 1);
 		glBindTexture(GL_TEXTURE_2D, bloomTex[0]);
-		gl.Uniform1i(tonemapLocs.u_NprType, curLight.nprType);
+		gl.Uniform1i(tonemapLocs.u_NprType, nprPost ? 1 : 0);
 		gl.Uniform1f(tonemapLocs.u_Exposure,
-			(curLight.nprType == 1 || curLight.toneMethod == 0) ? curLight.nprExposure : curLight.exposure);
+			(nprPost || curLight.toneMethod == 0) ? curLight.nprExposure : curLight.exposure);
 		gl.Uniform1i(tonemapLocs.u_ToneMethod, curLight.toneMethod);
 		gl.Uniform1i(tonemapLocs.u_SaturationPower, curLight.saturationPower);
 		gl.Uniform1f(tonemapLocs.u_ToneGamma, curLight.toneGamma);
@@ -5621,10 +5892,15 @@ void main() {
         if (writeBgCache)
         {
             bgCacheValid = true;
+            if (needFrameTex) { activeFrameTex = bgCacheTex; frameTexValid = (bgCacheTex != 0); }
             gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer);
             PresentCachedOutput(curTransparentBg);
         }
-        else if (aa) DrawMlaa();
+        else if (aa)
+        {
+            if (needFrameTex) { activeFrameTex = aaTex; frameTexValid = (aaTex != 0); }
+            DrawMlaa();
+        }
         if (!curTransparentBg)
         {
             // Force opaque alpha=1.0 on the output framebuffer so Android's

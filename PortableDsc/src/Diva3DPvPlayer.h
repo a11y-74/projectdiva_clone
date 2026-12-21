@@ -44,7 +44,9 @@ namespace Comfy::Diva3D
 		void SetShaderCacheDirectory(const std::string& directory);
 		void SetTextureCacheDirectory(const std::string& directory);
 		int PrecompileShaders(const std::function<void(int done, int total)>& progress = nullptr);
-		void SetQuality(i32 quality, i32 renderHeight = -1);
+		void SetAntiAliasing(i32 mode);
+        void SetQuality(i32 quality, i32 renderHeight = -1);
+		void SetMegaMix(bool enabled);
 		void SetTextureQuality(i32 texQuality);
         void SetRomRoots(const std::vector<std::string>& extraRoots);
 		void SetModuleOverrides(const std::vector<ModuleOverride>& overrides);

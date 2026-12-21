@@ -1,6 +1,9 @@
 #include "NativeAudio.h"
 #include <jni.h>
 #include <memory>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <climits>
 
 namespace
 {
@@ -25,6 +28,25 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_comfy_port_ButtonSoundPlayer_setCaptureSafe(JNIEnv*, jobject, jlong handle, jboolean enabled)
 {
     if (auto* out = Get(handle)) out->SetCaptureSafe(enabled == JNI_TRUE);
+}
+
+// Borrow the descriptor for the duration of this call. Local songs need
+// neither a Java byte array nor a second full compressed copy in native RAM.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_comfy_port_ButtonSoundPlayer_decodeFd(JNIEnv*, jobject, jlong handle, jint fd)
+{
+    auto* out = Get(handle);
+    struct stat st {};
+    if (!out || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > INT_MAX)
+        return 0;
+    const auto size = static_cast<size_t>(st.st_size);
+    void* data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (data == MAP_FAILED) return 0;
+    NativeSong* song = nullptr;
+    try { song = out->Decode(static_cast<const uint8_t*>(data), size); }
+    catch (...) { song = nullptr; }
+    munmap(data, size);
+    return reinterpret_cast<jlong>(song);
 }
 
 extern "C" JNIEXPORT jlong JNICALL

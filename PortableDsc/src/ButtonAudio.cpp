@@ -93,6 +93,11 @@ namespace Comfy::PortableDsc
 
     void ButtonAudio::Handle(const SoundEvent& event, double now)
     {
+        if (event.type == SoundEventType::Preview) {
+            preview = {};
+            if (!event.oneShotName.empty()) Start(preview, event.oneShotName, effectVolume * event.volume);
+            return;
+        }
         const auto slot = static_cast<std::size_t>(event.slot);
         const auto type = static_cast<std::size_t>(event.type);
         if (slot >= 2 || type >= lastTime.size()) return;
@@ -201,6 +206,7 @@ namespace Comfy::PortableDsc
         for (auto& pool : starts) for (auto& v : pool) mixVoice(v);
         for (auto& pool : ends) for (auto& v : pool) mixVoice(v);
         for (auto& v : subs) mixVoice(v);
+        mixVoice(preview);
         for (auto& v : oneShots) mixVoice(v);
     }
 
@@ -211,6 +217,7 @@ namespace Comfy::PortableDsc
         for (auto& pool : starts) for (auto& v : pool) v = {};
         for (auto& pool : ends) for (auto& v : pool) v = {};
         for (auto& v : subs) v = {};
+        preview = {};
         oneShots.clear();
     }
 }

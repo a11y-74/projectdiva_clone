@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Comfy::Diva3D
@@ -60,7 +61,7 @@ namespace Comfy::Diva3D
 		f32 fogDensity = 0.0f;
 		f32 fogStart = 40.0f;
 		f32 fogEnd = 220.0f;
-		vec3 fogColor = vec3(0.72f, 0.84f, 0.96f);
+		vec3 fogColor = vec3(0.0f);
 		f32 fogHeightDensity = 0.0f;
 		f32 fogHeightStart = 0.0f;
 		f32 fogHeightEnd = 10.0f;
@@ -72,6 +73,7 @@ namespace Comfy::Diva3D
 		vec3 toneCurveAmbient = vec3(0.0f);
 		vec3 toneCurveDiffuse = vec3(0.0f);
 		vec4 toneCurveParam = vec4(0.0f);
+		bool useToonProbe = false;
 		i32 nprType = 0; // 0 = Future Tone PBR/Blinn, 1 = Future Tone NPR/Toon (pv_field npr_type=1)
 	};
 
@@ -156,6 +158,7 @@ namespace Comfy::Diva3D
 		bool useVertexColor = false;
 		bool noRendering = false;
 		bool isStageCard = false;
+		bool isLiveStageTv = false;
 		vec4 diffuseColor = vec4(1.0f);
 		vec4 ambientColor = vec4(1.0f);
 		vec4 specularColor = vec4(0.5f);
@@ -178,6 +181,14 @@ namespace Comfy::Diva3D
 		std::vector<GpuMaterial> materials;
 	};
 
+	struct ModuleTone
+	{
+		vec3 blend{1.f}, offset{0.f};
+		float hue=0, saturation=1, value=0, contrast=1;
+		bool inverse=false, enabled=true;
+	};
+	using ModuleTones = std::unordered_map<std::string, ModuleTone>;
+
 	struct GpuObjSet
 	{
 		std::string name;
@@ -199,7 +210,8 @@ namespace Comfy::Diva3D
 		// Precompiles every FT material shader variant referenced by an uploaded ObjSet.
 		void PrecompileObjSetMaterials(const GpuObjSet& gpuSet, bool isCharacter);
 		// 0 = Fast (mobile/low-end iGPU), 1 = Balanced (720p cap, half-res SSS, no MLAA), 2 = High (full native + MLAA)
-		void SetQuality(i32 quality, i32 renderHeight = -1);
+		void SetAntiAliasing(i32 mode);
+        void SetQuality(i32 quality, i32 renderHeight = -1);
 		void SetTextureQuality(i32 texQuality);
 		i32 Quality() const { return qualityLevel; }
 		i32 TextureQuality() const { return textureQualityLevel; }
@@ -214,15 +226,25 @@ namespace Comfy::Diva3D
 		bool LoadIbl(const std::vector<u8>& bytes);
 		bool PreloadIbl(const std::string& key, const std::vector<u8>& bytes);
 		bool BindCachedIbl(const std::string& key);
+		void SetToonProbe(const std::string& key);
 		void ClearIblCache();
 
-		std::shared_ptr<GpuObjSet> UploadObjSet(const Comfy::Graphics::ObjSet& objSet, bool isCharacter);
+		std::shared_ptr<GpuObjSet> UploadObjSet(const Comfy::Graphics::ObjSet& objSet, bool isCharacter, const ModuleTones* tones=nullptr);
 		void FreeObjSet(GpuObjSet& gpuSet);
 		void RegisterTexDb(const u8* data, size_t size);
 		u32 FindGlTexByName(const std::string& lowerName) const;
 
 		void BeginFrame(const CameraState& camera, const SceneLighting& lighting, bool transparentBg = false);
 		void DrawBackgroundTexture(u32 glTex, bool flipY = true);
+		void SetFrameTextures(const std::vector<std::string>& lowerNames)
+		{
+			frameTextureNames.clear();
+			for (const auto& n : lowerNames)
+				if (!n.empty()) frameTextureNames.insert(n);
+			frameTexValid = false;
+		}
+		void ClearFrameTextures() { frameTextureNames.clear(); frameTexValid = false; activeFrameTex = 0; }
+		void SetLiveStageTexIds(const std::unordered_set<u32>& ids) { liveStageTexIds = ids; }
 		void SetCacheOutput(bool enable) { cacheOutputRequested = enable; }
 		bool HasCachedOutput() const { return bgCacheTex != 0 && bgCacheValid; }
 		void PresentCachedOutput(bool alphaBlend = false);
@@ -240,6 +262,7 @@ namespace Comfy::Diva3D
 			const std::vector<mat4>* skinPalette = nullptr,
 			const ObjMaterialOverride* matOverride = nullptr);
 		void IncludeExposureHead(const mat4& head) { exposureHeads.push_back(head); }
+		void SetPerformerColorEnabled(bool enabled) { performerColorEnabled = enabled; }
 		void IncludeShadowCenter(vec3 center) { shadowCenters.push_back(center); }
 		void EndFrame();
 
@@ -274,6 +297,7 @@ namespace Comfy::Diva3D
 			i32 matOverrideIdx = -1;
 			u32 morphVbo = 0;
 			bool isCharacter = false;
+			bool performerColor = true;
 			f32 distSq = 0.0f;
 			// Pre-packed per-frame UBO offsets (eliminates all mid-pass glBufferSubData stalls!)
 			u32 jointOffset = 0xFFFFFFFFu;
@@ -356,7 +380,7 @@ namespace Comfy::Diva3D
 		i32 PushFrameSkinPalette(const std::vector<mat4>& palette);
 		i32 PushFrameMatOverride(const ObjMaterialOverride& ov);
 		void ResetFrameStateCache();
-		void BindFtPassTextures();
+		void BindFtPassTextures(const u32* cubes);
 		void UploadRingUbo(u32 buf, size_t& cursor, size_t cap, int slot, const void* data, size_t bytes);
 		void FtBlock(int slot, const vec4* values, size_t count);
 		void InvalidateColor0() const;
@@ -373,14 +397,17 @@ namespace Comfy::Diva3D
 			const ObjMaterialOverride* matOverride = nullptr,
 			u32 morphVbo = 0,
 			const TransparentDraw* prepacked = nullptr);
-		u32 UploadTexture(const Comfy::Graphics::Tex& tex, bool& outIsBC5, bool isCharacter = false);
+		u32 UploadTexture(const Comfy::Graphics::Tex& tex, bool& outIsBC5, bool isCharacter = false, const ModuleTone* tone=nullptr);
 
 		i32 fbWidth = 1280;
 		i32 fbHeight = 720;
-		i32 qualityLevel = 1; // Crisp Balanced default (900p 3D PV + native Retina 2D HUD)
+		i32 antiAliasing=0;
+        i32 fxaaLoc=-1;
+        i32 qualityLevel = 1; // Crisp Balanced default (900p 3D PV + native Retina 2D HUD)
 		i32 textureQualityLevel = 1; // 0=Low(512), 1=Medium(1024), 2=High(2048), 3=Max(4096)
 		bool initialized = false;
 		bool framebuffersDirty = false;
+		bool toonTargets = false;
 		bool hasS3TC = false;
 		bool hasRGTC = false;
 		bool hasColorBufferFloat = false;
@@ -445,8 +472,7 @@ namespace Comfy::Diva3D
 		u32 bgCacheTex = 0;
 		bool cacheOutputRequested = false;
 		bool bgCacheValid = false;
-		u32 shadowFrameCounter = 0;
-		i32 lastShadowFieldId = -1;
+		float shadowDepthSpan = 5.39f;
 		u32 bloomBrightProgram = 0;
 		u32 bloomBlurProgram = 0;
 		u32 tonemapProgram = 0;
@@ -454,6 +480,8 @@ namespace Comfy::Diva3D
         u32 skinFbo = 0, skinDepth = 0, skinTex = 0;
         u32 skinHalfFbo = 0, skinHalfDepth = 0, skinHalfTex = 0;
         bool skinPass = false, skinReady = false;
+        u32 scatterFbo[2] = {}, scatterTex[2] = {};
+        f32 skinStrength = 0.0f;
 		std::unordered_map<std::string,u32> ftMaterials;
 		std::unordered_map<u32, u32> ftMaterialCache;
 		MainLocs mainLocs {};
@@ -473,6 +501,7 @@ namespace Comfy::Diva3D
 
 		u32 boundProgram = 0;
 		u32 boundVao = 0;
+		bool needsConstantColor = true;
 		u32 boundEbo = 0;
 		i32 primRestartState = -1;
 		i32 lastFrameDrawCount = 0;
@@ -508,6 +537,7 @@ namespace Comfy::Diva3D
 			bool hasDiffCoef = false;
 		};
 		std::unordered_map<std::string, CachedIblSet> cachedIblSets;
+		const CachedIblSet* toonProbe = nullptr;
 		void UpdateToneMapLut();
 
 		i32 activeShadowSize = 768;
@@ -554,15 +584,26 @@ namespace Comfy::Diva3D
 		std::unordered_map<u32, u32> globalTexById;
 		std::unordered_map<u32, bool> globalTexIsBC5;
 		std::unordered_map<u32,u32> skyPlaneTypes;
+		std::unordered_map<u32,u32> skippedMips;
+		float OriginalLodBias(u32 tex) const {
+			const auto it = skippedMips.find(tex);
+			return it == skippedMips.end() ? 0.f : float(it->second);
+		}
 		std::unordered_map<u32, u32> globalTexArea;            // TexID -> width*height (prevents 8x8 dummy placeholders overwriting shared stage textures!)
 		std::unordered_map<u32, std::string> texNameById;      // TexID -> lowercase name (from tex_db.bin)
 		std::unordered_map<std::string, u32> globalTexByName;  // lowercase name -> GLuint
 		std::unordered_map<uint64_t, u32> globalTexByHash;     // content hash -> GLuint (deduplicates shared stage/chara textures!)
 		std::unordered_map<u32, uint64_t> texHashByGl;         // GLuint -> content hash
 		std::unordered_map<u32, u32> texRefCount;              // GLuint -> active owner count
+		std::unordered_set<std::string> frameTextureNames;     // lowercase pv_db frame_texture* names -> live scene capture
+		std::unordered_set<u32> liveStageTexIds;               // stage_data.bin render_texture TexIDs -> live camera screens
+		u32 activeFrameTex = 0;
+		bool frameTexValid = false;
+		bool frameUsedLiveTex = false;
 
 		CameraState curCam {};
 		SceneLighting curLight {};
+		bool performerColorEnabled = true;
 		bool curTransparentBg = false;
 		mat4 curView = mat4(1.0f);
 		mat4 curViewInv = mat4(1.0f);

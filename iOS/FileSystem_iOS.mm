@@ -249,13 +249,10 @@ std::string ResolveAssetsRoot() {
 
 std::string MissingAssetsMessage() {
     return
-        "Необходимые файлы игры отсутствуют / Required game files are missing.\n\n"
-        "Откройте приложение «Файлы» → На iPhone/iPad → Project Diva FT:\n"
-        "• Папка Assets/ — скопируйте сюда архив ProjectDivaFT_Assets.zip (распакуется сам) или распакованные dev_rom, classic, sfx, menu_sfx и *.mp3.\n"
-        "• Папка Mods/ — скопируйте сюда паки песен / моды.\n\n"
-        "Open Files → On My iPhone/iPad → Project Diva FT:\n"
-        "• Put ProjectDivaFT_Assets.zip (or extracted assets) into Assets/\n"
-        "• Put song packs into Mods/\n\n"
-        "Нажмите «Проверить снова» после копирования файлов.";
+        "Required game files are missing.\n\n"
+        "Open Files -> On My iPhone/iPad -> Project Diva FT:\n"
+        "• Assets/ — copy ProjectDivaFT_Assets.zip here (auto-extracts) or the extracted dev_rom, classic, sfx, menu_sfx, and *.mp3 files.\n"
+        "• Mods/ — copy your song packs / mods here.\n\n"
+        "Tap \"Reload\" after copying the files.";
 }
 }

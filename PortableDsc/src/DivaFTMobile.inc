@@ -419,26 +419,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -1000,26 +993,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -1518,26 +1504,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -2091,26 +2070,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -4714,26 +4686,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -5212,26 +5177,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -7536,26 +7494,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -7998,26 +7949,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -8808,14 +8752,17 @@ bool get_length(in vec3 ray, in vec4 pos, in vec4 radius, out vec2 tmp) {
     coef.z = dot(pos * radius, pos);
 
     float _ftmp0 = coef.x * coef.z * -4.0 + coef.y * coef.y;
-    bool cc = _ftmp0 - 0.000001 < 0.0;
+    if (!(coef.x > 0.000001 && _ftmp0 >= 0.000001)) {
+        tmp = vec2(0.0);
+        return true;
+    }
     tmp = vec2(1.0, -1.0) * sqrt(_ftmp0) - coef.y;
     tmp = 0.5 * (1.0 / coef.x) * tmp;
-    return cc;
+    return false;
 }
 
 void main() {
-    result = vec4(1.0, 0.0, 0.0, 1.0);
+    result.a = 1.0;
 
     vec4 pos_cornea1;
     pos_cornea1.xy = mobileVarying7.xy;
@@ -8877,14 +8824,12 @@ void main() {
     ray = ray * mat3(g_joint_inverse);
 
     vec2 tmp;
-    if (get_length(ray, pos_cornea1, g_iris_radius, tmp)) {
-        result = vec4(0.0, 0.0, 1.0, 1.0);
-        return;
-    }
-
+    bool missedIris = get_length(ray, pos_cornea1, g_iris_radius, tmp);
     vec4 pos_iris = vec4(ray * tmp.x, 0.0) + pos_cornea1;
-    if (pos_iris.z > 0.0) {
-        result = vec4(0.0, 1.0, 0.0, 1.0);
+    if (missedIris || !(pos_iris.z <= 0.0)) {
+        // At grazing angles the refracted ray can miss the modelled iris.
+        vec3 base = texture(g_diffuse, mobileVarying1.xy).rgb;
+        result.rgb = apply_fog_chara(base + highlight_coeff, mobileVarying9.rgb, mobileVarying3.w);
         return;
     }
 
@@ -9808,26 +9753,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -10211,26 +10149,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -11682,7 +11613,7 @@ void main() {
             discard;
     #endif
 
-    col0.rgb = textureLod(g_diffuse, mobileVarying3.xy, 3.0).rgb;
+    col0.rgb = textureLod(g_diffuse, mobileVarying3.xy, max(0.0, 3.0 - g_texture_color_offset.w)).rgb;
 
     vec3 ybr;
     to_ycbcr_601(ybr, col0.rgb);
@@ -13068,26 +12999,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -13575,26 +13499,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -14171,26 +14088,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -16090,26 +16000,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -16519,26 +16422,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -19389,26 +19285,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -21838,26 +21727,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -22309,26 +22191,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -23594,11 +23469,8 @@ void main() {
     diff += mobileVarying6.w;
 
     if (spec > 0.99) {
-        vec3 tone_curve = vec3(0.0);
-        // Missing!
-        //if (SHADER_FLAGS_TONE_CURVE == 1)
-        //    tone_curve = get_tone_curve(org_normal);
-        diff += tone_curve;
+        if (SHADER_FLAGS_TONE_CURVE == 1)
+            diff += get_tone_curve(org_normal);
     }
 
     if (SHADER_FLAGS_NPR == 1)
@@ -24414,26 +24286,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -24973,26 +24838,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {
@@ -27278,26 +27136,19 @@ vec4 get_light_coef_stage(in vec3 normal_w, in vec3 eye_w, in vec3 lit_dir_w) {
 }
 
 vec4 get_shadow_stage(sampler2D shadow_tex, sampler2D shadow_depth1_tex, in vec3 texcoord_shadow) {
-    float shadow_depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
-    shadow_depth = clamp(exp2((shadow_depth - texcoord_shadow.z) * g_esm_param.x), 0.0, 1.0);
-
-    vec4 shadow = texture(shadow_tex, texcoord_shadow.xy);
-    return max(shadow, vec4(shadow_depth));
+    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);
 }
 
 vec4 get_shadow_stage(sampler2D shadow0_tex, sampler2D shadow1_tex,
     sampler2D shadow_depth1_tex, in vec3 texcoord_shadow0, in vec3 texcoord_shadow1) {
-    float shadow_depth0 = texture(shadow_depth1_tex, texcoord_shadow0.xy).x;
-    shadow_depth0 = clamp(exp2((shadow_depth0 - texcoord_shadow0.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth1 = texture(shadow_depth1_tex, texcoord_shadow1.xy).x;
-    shadow_depth1 = clamp(exp2((shadow_depth1 - texcoord_shadow1.z) * g_esm_param.x), 0.0, 1.0);
-
-    float shadow_depth = min(shadow_depth0, shadow_depth1);
-    vec4 shadow0 = texture(shadow0_tex, texcoord_shadow0.xy);
-    vec4 shadow1 = texture(shadow1_tex, texcoord_shadow1.xy);
-    vec4 shadow = min(shadow0, shadow1);
-    return max(shadow, vec4(shadow_depth));
+    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));
 }
 
 void get_texcoord_shadow_stage(in vec3 pos, out vec3 texcoord_shadow0, out vec3 texcoord_shadow1) {

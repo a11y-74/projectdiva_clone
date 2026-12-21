@@ -12,11 +12,13 @@
 
 #define STB_VORBIS_NO_STDIO
 #include "stb_vorbis.h"
+#include "SongVorbis.h"
 
 namespace Comfy::Android
 {
     namespace
     {
+        std::atomic<int> pendingPreview {-2};
         std::atomic<int> gCustomButtonIdx {0};
         std::atomic<int> gCustomSlideIdx {0};
         std::atomic<int> gCustomChainIdx {0};
@@ -27,6 +29,10 @@ namespace Comfy::Android
         std::vector<std::array<std::string, 4>> gChainPresetSets;
     }
 
+    void PreviewPreset(int category,int index)
+    {
+        pendingPreview.store(index<0 ? -1 : index*4+category,std::memory_order_release);
+    }
     void SetCustomSfxPreset(int buttonIdx, int slideIdx, int chainIdx)
     {
         gCustomButtonIdx.store(std::max(0, buttonIdx), std::memory_order_relaxed);
@@ -272,62 +278,13 @@ namespace Comfy::Android
         if (!bytes || size > std::numeric_limits<int>::max()) return nullptr;
         int errorCode = 0;
         auto* decoder = stb_vorbis_open_memory(bytes, static_cast<int>(size), &errorCode, nullptr);
-        if (!decoder) return nullptr;
-        const auto info = stb_vorbis_get_info(decoder);
-        const auto frames = stb_vorbis_stream_length_in_samples(decoder);
-        // Bound memory use for malformed/oversized songs (10 minutes at 48k).
-        if (!frames || !info.sample_rate || frames > uint64_t(info.sample_rate) * 600)
-        { stb_vorbis_close(decoder); return nullptr; }
-        const bool hasVocals = info.channels >= 4;
-        const int channels = hasVocals ? 4 : info.channels;
-        if (channels < 1 || channels > 4)
-        { stb_vorbis_close(decoder); return nullptr; }
-        // Bound transient decode memory: a full four-channel interleaved copy
-        // next to both stereo tracks can evict the video decoder on phones.
-        constexpr size_t decodeFrames = 4096;
-        std::vector<float> pcm(decodeFrames * channels);
-        std::vector<float> instrumental;
-        std::vector<float> vocal;
-        instrumental.reserve(static_cast<size_t>(frames) * 2);
-        if (hasVocals) vocal.reserve(static_cast<size_t>(frames) * 2);
-        size_t decoded = 0;
-        while (decoded < frames)
-        {
-            const auto chunk = std::min<size_t>(frames - decoded, decodeFrames);
-            const int count = stb_vorbis_get_samples_float_interleaved(decoder, channels,
-                pcm.data(), static_cast<int>(chunk * channels));
-            if (count <= 0) break;
-            for (int i = 0; i < count; ++i)
-            {
-                instrumental.push_back(pcm[i * channels]);
-                instrumental.push_back(pcm[i * channels + (channels > 1 ? 1 : 0)]);
-                if (hasVocals)
-                {
-                    vocal.push_back(pcm[i * channels + 2]);
-                    vocal.push_back(pcm[i * channels + 3]);
-                }
-            }
-            decoded += count;
+        if (!decoder) {
+            __android_log_print(ANDROID_LOG_ERROR, "ComfyAudio", "Vorbis open failed (%d), %zu bytes", errorCode, size);
+            return nullptr;
         }
-        stb_vorbis_close(decoder);
-        if (!decoded) return nullptr;
         auto song = std::make_unique<NativeSong>();
-        song->durationSeconds = static_cast<double>(decoded) / static_cast<double>(info.sample_rate);
-        if (info.sample_rate == static_cast<unsigned>(rate))
-        {
-            song->samples = std::move(instrumental);
-            song->vocals = std::move(vocal);
-        }
-        else
-        {
-            song->samples = Resample(instrumental.data(), decoded, info.sample_rate, rate);
-            if (hasVocals)
-                song->vocals = Resample(vocal.data(), decoded, info.sample_rate, rate);
-        }
-        __android_log_print(ANDROID_LOG_INFO, "ComfyAudio",
-            "Song predecoded %zu frames @%d Hz %d channels -> %zu frames @%d Hz vocals=%d",
-            decoded, info.sample_rate, info.channels, song->samples.size() / 2, rate,
-            hasVocals ? 1 : 0);
+        if (!PortableDsc::DecodeSongVorbis(decoder, rate, song->samples, &song->vocals)) return nullptr;
+        song->durationSeconds = double(song->samples.size() / 2) / rate;
         return song.release();
     }
 
@@ -447,7 +404,7 @@ namespace Comfy::Android
         }
         const float gain = c.gain * buttonGain * factor;
         const int next = static_cast<int>(voiceCursor);
-        voiceCursor = 4 + (voiceCursor - 4 + 1) % (voices.size() - 4);
+        voiceCursor = 5 + (voiceCursor - 5 + 1) % (voices.size() - 5);
         switch (c.type)
         {
         case 0: Start(next, button, gain); break;
@@ -484,6 +441,16 @@ namespace Comfy::Android
         Command c;
         // Bound work even if UI is generating commands concurrently.
         for (int i = 0; i < 1024 && commands.Pop(c); ++i) Apply(c);
+        // Reserve voice 4 for menu previews. Replacement happens at the buffer boundary.
+        const int request=pendingPreview.exchange(-2,std::memory_order_acquire);
+        if(request!=-2) {
+            voices[4]={};
+            if(request>=0) {
+                const int cat=request%4, id=request/4;
+                const auto& names=cat==1?gButtonPresetNames:cat==2?gSlidePresetNames:gChainPresetNames;
+                if(id<int(names.size())) Start(4,Find(names[id]),effectGain);
+            }
+        }
         std::fill_n(out, frames * 2, 0.0f);
         const auto* song = activeSong.load(std::memory_order_relaxed);
         if (playing)

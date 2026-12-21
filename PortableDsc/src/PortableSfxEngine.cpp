@@ -1,4 +1,9 @@
 #include "PortableSfxEngine.h"
+#include "ModSongPack.h"
+#include "PortablePath.h"
+#include <cstring>
+#include <set>
+#include <fstream>
 #include "Audio/Decoder/Detail/Decoders.h"
 #include "IO/Archive/FArc.h"
 #include "IO/File.h"
@@ -24,6 +29,106 @@ namespace Comfy::PortableDsc
 			return it->ID + 1;
 		}
 	}
+
+    namespace {
+        // Arcade .diva stores interleaved DVI IMA nibbles, high nibble first.
+        bool DecodeDiva(const u8* data, size_t size, PcmSound& pcm)
+        {
+            if(!data || size<64 || std::memcmp(data,"DIVA",4)) return false;
+            auto word=[&](int i) { return u32(data[i]) | (u32(data[i+1])<<8) |
+                (u32(data[i+2])<<16) | (u32(data[i+3])<<24); };
+            pcm.rate=word(12);
+            pcm.channels=data[28];
+            const size_t frames=word(16);
+            if(pcm.channels<1 || pcm.channels>2 || pcm.rate<8000 || pcm.rate>192000 ||
+                !frames || frames>2*(size-64)/pcm.channels) return false;
+            constexpr int steps[]={
+                7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,
+                73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,
+                449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,
+                2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,
+                7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,
+                24623,27086,29794,32767};
+            constexpr int adjust[]={-1,-1,-1,-1,2,4,6,8};
+            int sample[2]={},index[2]={};
+            pcm.samples.resize(frames*pcm.channels);
+            for(size_t i=0;i<pcm.samples.size();++i) {
+                const int ch=i%pcm.channels;
+                const int code=(data[64+i/2]>>((i&1)?0:4))&15;
+                const int step=steps[index[ch]];
+                int diff=step>>3;
+                if(code&1) diff+=step>>2;
+                if(code&2) diff+=step>>1;
+                if(code&4) diff+=step;
+                sample[ch]=std::clamp(sample[ch]+((code&8)?-diff:diff),-32768,32767);
+                index[ch]=std::clamp(index[ch]+adjust[code&7],0,88);
+                pcm.samples[i]=static_cast<i16>(sample[ch]);
+            }
+            return true;
+        }
+
+        void LoadModSounds(ButtonAudio& audio,DevRomSfxBank& bank)
+        {
+            namespace fs=std::filesystem;
+            std::set<fs::path> packs;
+            std::vector<fs::path> originals;
+            std::error_code ec;
+            for(const auto& r:GetGlobalModRoots()) {
+                auto root=PathFromUtf8(r);
+                for(const auto& dir:{root,root/"rom"}) {
+                    if(!fs::is_directory(dir/"sound",ec)) continue;
+                    auto pack=dir.filename()=="rom"?dir.parent_path():dir;
+                    if(fs::is_regular_file(pack/"config.toml",ec)) {
+                        std::ifstream cfg(pack/"config.toml");
+                        std::string line;
+                        bool enabled=true;
+                        while(std::getline(cfg,line)) {
+                            line.erase(std::remove_if(line.begin(),line.end(),[](char c){return c==' ' || c=='\t';}),line.end());
+                            if(line.rfind("enabled=false",0)==0) enabled=false;
+                        }
+                        if(enabled) packs.insert(dir);
+                    } else originals.push_back(dir);
+                }
+            }
+            for(const auto& dir:packs) for(const char* file:{"button.farc","slide_se.farc","slide_long.farc"}) {
+                auto path=dir/"sound"/file;
+                if(!fs::is_regular_file(path,ec)) continue;
+                auto archive=IO::FArc::Open(PathToUtf8(path));
+                if(!archive) continue;
+                // Full replacement banks commonly change only one clip.
+                std::unique_ptr<IO::FArc> original;
+                for(const auto& root:originals) {
+                    auto src=root/"sound"/file;
+                    if(!fs::is_regular_file(src,ec)) continue;
+                    auto candidate=IO::FArc::Open(PathToUtf8(src));
+                    if(!candidate) continue;
+                    if(std::any_of(candidate->GetEntries().begin(),candidate->GetEntries().end(),
+                        [](const auto& e){return e.Name.find(".diva")!=std::string::npos;})) {
+                        original=std::move(candidate); break;
+                    }
+                }
+                const auto pack=dir.filename()=="rom"?dir.parent_path():dir;
+                for(const auto& entry:archive->GetEntries()) {
+                    if(fs::path(entry.Name).extension()!=".diva" || entry.OriginalSize<64 ||
+                       entry.OriginalSize>16*1024*1024) continue;
+                    auto bytes=entry.ReadArray();
+                    if(!bytes) continue;
+                    if(original) if(auto prev=original->FindFile(entry.Name); prev && prev->OriginalSize==entry.OriginalSize) {
+                        auto old=prev->ReadArray();
+                        if(old && !std::memcmp(bytes.get(),old.get(),entry.OriginalSize)) continue;
+                    }
+                    PcmSound pcm;
+                    if(!DecodeDiva(bytes.get(),entry.OriginalSize,pcm)) continue;
+                    const std::string name=PathToUtf8(pack.filename())+" / "+entry.Name.substr(0,entry.Name.size()-5);
+                    audio.SetSource(name,std::move(pcm));
+                    if(file[0]=='b') bank.buttonNames.push_back(name);
+                    else if(std::string_view(file)=="slide_se.farc") bank.slideNames.push_back(name);
+                    else bank.chainSlideNames.push_back({name,name,name,name});
+                    std::printf("[SFX mod] %s\n",name.c_str());
+                }
+            }
+        }
+    }
 
 	bool DevRomSfxBank::LoadFromDevRom(ButtonAudio& outAudio, const ButtonSfxIDs& ids)
 	{
@@ -137,7 +242,8 @@ namespace Comfy::PortableDsc
 			}
 		}
 
-		return ApplyIDs(outAudio, ids) && loadedArchiveCount > 0 && decodedSfxCount > 0;
+		LoadModSounds(outAudio,*this);
+        return ApplyIDs(outAudio, ids) && loadedArchiveCount > 0 && decodedSfxCount > 0;
 	}
 
 	bool DevRomSfxBank::ApplyIDs(ButtonAudio& outAudio, const ButtonSfxIDs& ids) const

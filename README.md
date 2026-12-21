@@ -40,15 +40,14 @@ Song charts and music are likewise user-supplied via external mod / song packs (
 
 **Source builds only.** The current main branch includes [ANGLE from AOSP](https://android.googlesource.com/platform/packages/modules/ANGLE/+/9a0834cc8a5f3427dae2f6e87de4dfae50cb781c/). By default the game tries ANGLE over Vulkan and falls back to system OpenGL ES 3 if it cannot create the ANGLE context or window. Devices with 16 KB memory pages use system GLES because these ANGLE binaries have 4 KB alignment.
 
-Tap **ANGLE** in the launcher to run an off-screen test and select **Use ANGLE** or **System GLES** for the next game session. The test checks a separate surface. To see which driver opened the game window, run `adb logcat -s ComfyANGLE` while launching the game. After switching drivers, use **3D Shaders** to warm the selected driver's cache.
-
 For Android builds, Gradle downloads the pinned ANGLE libraries on the first online build and checks them against `AndroidPort/angle.sha256`. The cache lives in `AndroidPort/prebuilt/angle/`. An offline build needs all eight verified files.
 
 1. Install the **Project Diva FT** APK.
 2. Open launcher
-3. Under **Game assets (Required)**, tap **Import assets ZIP** and choose `ProjectDivaFT_Assets.zip` (or tap **Select assets folder** to point to your extracted folder).
-4. Under **Mods & song packs**, tap **Select mods folder** (or **Import mods ZIP**) to add your song packs.
-5. Tap **Launch Project Diva FT**.
+3. Tap **Import or update assets ZIP** and select the archive. You can use the same button again after installation.
+4. To update by copying a file, replace `Android/data/org.comfy.port/files/assets/ProjectDivaFT_Assets.zip` and reopen the launcher. A change in size or modification time triggers import. Existing files with matching names are replaced. Files absent from the ZIP are kept.
+5. Put unpacked packs in `files/assets/rom/` and `files/assets/MEGA/` or use **Import mods ZIP**. The original `files/rom/` location still works.
+6. Tap **Launch Project Diva FT**.
 
 ### iOS / iPadOS (Files App — No Launcher Needed)
 1. Sideload the unsigned `ProjectDivaFT-iOS.ipa` (built via GitHub Actions) using AltStore, Sideloadly, or SideStore.
@@ -58,7 +57,12 @@ For Android builds, Gradle downloads the pinned ANGLE libraries on the first onl
    - `songs/` — optional standalone `.dsc` + `.ogg` (+ `.mp4`/`.usm`) files.
 3. Tap **Reload / Check Files** (or relaunch the app). If required files are missing, the app displays an on-screen notice explaining which folders need to be populated.
 
+The game also scans `Assets/rom/` and `Assets/MEGA/` inside the app's Files folder.
+
 ### Windows PC
+
+The executable also looks for game data in `assets/rom/` and `assets/MEGA/` beside the executable. Both folders may contain a nested `rom/` directory. Existing `mods/` paths still work.
+
 1. Place the extracted base assets into `AndroidPort/app/src/main/assets/` (for local PC development/builds).
 2. Build via PowerShell:
    ```powershell

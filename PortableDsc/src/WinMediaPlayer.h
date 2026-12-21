@@ -46,6 +46,7 @@ namespace Comfy::PortableDsc
 		void SetVocalTargetGain(float gain);
 		void SetVolumes(float bgmGain, float buttonGain, float seGain);
 		void TriggerSound(const SoundEvent& ev, double playbackTime);
+        bool LoadCustomWav(ButtonAudio& audio, const std::string& name, const std::vector<u8>& bytes);
 
 		double GetSongSeconds() const;
 		bool IsSongPlaying() const;

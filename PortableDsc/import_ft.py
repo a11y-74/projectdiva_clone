@@ -8,6 +8,21 @@ from shader_inventory import bindings
 from mobile_shaders import convert
 
 
+def bound_stage_shadows(src):
+    # Keep off-map receivers fully lit, including when a second map is active.
+    src = re.sub(r"    float shadow_depth = texture\(shadow_depth1_tex, texcoord_shadow\.xy\)\.x;[^}]+(?=\n})",
+                 """    // Outside the light frustum the depth map has no caster information.
+    vec3 edge = min(texcoord_shadow, vec3(1.0) - texcoord_shadow);
+    float coverage = smoothstep(0.0, 0.02, min(edge.x, min(edge.y, edge.z)));
+    float depth = texture(shadow_depth1_tex, texcoord_shadow.xy).x;
+    float visibility = exp2(min(0.0, (depth - texcoord_shadow.z) * g_esm_param.x));
+    vec4 mask = texture(shadow_tex, texcoord_shadow.xy);
+    return mix(vec4(1.0), max(mask, vec4(visibility)), coverage);""", src)
+    return re.sub(r"    float shadow_depth0 = texture\(shadow_depth1_tex, texcoord_shadow0\.xy\)\.x;[^}]+(?=\n})",
+                  """    return min(get_shadow_stage(shadow0_tex, shadow_depth1_tex, texcoord_shadow0),
+               get_shadow_stage(shadow1_tex, shadow_depth1_tex, texcoord_shadow1));""", src)
+
+
 def generate(archive):
     pairs = sorted(bindings(archive))
     with zipfile.ZipFile(archive) as z:
@@ -48,6 +63,7 @@ def generate(archive):
         if ')FTGL"' in src or '#include' in src:
             raise ValueError(name)
         src = "\n".join(line.rstrip() for line in src.split("\n"))
+        src = bound_stage_shadows(src)
         mobile[len(out)] = f'static const char ft{i}[] = R"FTGL({convert(src, name.endswith(".vert"))})FTGL";'
         out.append(f'static const char ft{i}[] = R"FTGL({src})FTGL";')
     out.append('static const struct { const char *vert, *frag, *vs, *fs, *variants; } ftPairs[] = {')

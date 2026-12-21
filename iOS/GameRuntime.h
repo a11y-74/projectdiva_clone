@@ -80,7 +80,13 @@ public:
     double TimingOffsetSeconds() const;
     void SetHitSoundNames(std::vector<std::string> names);
     int HitSoundIndex() const;
+    void SetSlideNames(std::vector<std::string> slides,std::vector<std::string> chains);
+    int SlideIndex() const;
+    int ChainIndex() const;
+    bool TakePreview(PortableDsc::SoundEvent& event);
     int VideoScaling() const;
+    int SoundTheme() const;
+    int FpsLimit() const;
     bool Using3DPv() const;
     bool WillPlay3DPv(const SongChoice& song, bool allowCrossRootFallback = false) const;
     void SetExternalVideoActive(bool active);

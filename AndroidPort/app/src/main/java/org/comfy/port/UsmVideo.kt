@@ -31,7 +31,7 @@ internal object UsmVideo {
         while (left > 0) {
             val skipped = input.skipBytes(left.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
             if (skipped <= 0) {
-                if (input.read() < 0) throw EOFException("Обрезан USM")
+                if (input.read() < 0) throw EOFException("Truncated USM file")
                 left--
             } else left -= skipped
         }
@@ -46,7 +46,7 @@ internal object UsmVideo {
                     try { input.readFully(header) }
                     catch (_: EOFException) { break }
                     val magic = String(header, 0, 4, Charsets.US_ASCII)
-                    if (first) require(magic == "CRID") { "Неизвестный формат USM" }
+                    if (first) require(magic == "CRID") { "Unknown USM format" }
                     first = false
                     val size = ByteBuffer.wrap(header, 4, 4).int.toLong() and 0xffffffffL
                     val offset = ((header[8].toInt() and 255) shl 8) or
@@ -57,14 +57,14 @@ internal object UsmVideo {
                         (header[15].toInt() and 255)
                     val payload = size - offset - padding
                     require(size >= 24 && size <= 64L * 1024 * 1024 &&
-                        offset >= 24 && payload >= 0) { "Повреждён блок USM" }
+                        offset >= 24 && payload >= 0) { "Corrupted USM block" }
                     skipFully(input, (offset - 24).toLong())
                     if (magic == "@SFV" && flags and 3 == 0 && header[12].toInt() == 0) {
                         var left = payload
                         val buffer = ByteArray(256 * 1024)
                         while (left > 0) {
                             val n = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
-                            if (n < 0) throw EOFException("Обрезан видеопоток USM")
+                            if (n < 0) throw EOFException("Truncated USM video stream")
                             ivf.write(buffer, 0, n)
                             left -= n
                         }
@@ -73,7 +73,7 @@ internal object UsmVideo {
                 }
             }
         }
-        check(output.length() > 44) { "USM не содержит видеодорожки" }
+        check(output.length() > 44) { "USM contains no video track" }
     }
 
     private fun muxVp9(ivf: File, output: File) {
@@ -82,7 +82,7 @@ internal object UsmVideo {
             input.readFully(header)
             require(String(header, 0, 4, Charsets.US_ASCII) == "DKIF" &&
                 String(header, 8, 4, Charsets.US_ASCII) == "VP90") {
-                "USM содержит неподдерживаемый видеокодек (ожидался VP9)"
+                "USM contains unsupported video codec (expected VP9)"
             }
             val width = le16(header, 12)
             val height = le16(header, 14)
@@ -104,7 +104,7 @@ internal object UsmVideo {
                     try { input.readFully(frameHeader) }
                     catch (_: EOFException) { break }
                     val size = le32(frameHeader, 0)
-                    require(size in 1..(16L * 1024 * 1024)) { "Некорректный кадр IVF" }
+                    require(size in 1..(16L * 1024 * 1024)) { "Invalid IVF frame" }
                     if (frame.size < size) frame = ByteArray(size.toInt())
                     input.readFully(frame, 0, size.toInt())
                     val info = MediaCodec.BufferInfo()
@@ -114,7 +114,7 @@ internal object UsmVideo {
                     muxer.writeSampleData(track, ByteBuffer.wrap(frame, 0, size.toInt()), info)
                     count++
                 }
-                check(count > 0) { "В USM нет кадров" }
+                check(count > 0) { "USM contains no frames" }
             } finally {
                 if (started) muxer.stop()
                 muxer.release()
@@ -133,7 +133,7 @@ internal object UsmVideo {
         try {
             extractIvf(source, ivf)
             muxVp9(ivf, partial)
-            check(partial.renameTo(destination)) { "Не удалось сохранить подготовленное видео" }
+            check(partial.renameTo(destination)) { "Could not save prepared video" }
             return destination
         } finally {
             ivf.delete()

@@ -453,7 +453,10 @@ namespace Comfy::Diva3D
 		{
 			outClips.clear();
 			if (!data || size < 16) return 0;
-			for (size_t i = 0; i < 64; ++i)
+			// The first data offset bounds the header table. EDT has 67 slots.
+			const size_t tableEnd = MotClip::ReadU32(data);
+			if (tableEnd > size) return 0;
+			for (size_t i = 0; i < tableEnd / 16; ++i)
 			{
 				const size_t hdrOff = i * 16;
 				if (hdrOff + 16 > size) break;
@@ -484,9 +487,20 @@ namespace Comfy::Diva3D
 		f32 friction = 1.0f;
 	};
 
+	struct StageMeshTri
+	{
+		vec3 a { 0.0f };
+		vec3 b { 0.0f };
+		vec3 c { 0.0f };
+		vec3 n { 0.0f, 1.0f, 0.0f };
+		vec3 bmin { 0.0f };
+		vec3 bmax { 0.0f };
+	};
+
 	struct StageCollisionData
 	{
 		std::vector<StageCollisionObject> objects;
+		std::vector<StageMeshTri> localStageTris;
 		f32 ringHeight = -1000.0f;
 		f32 ringOutHeight = -1000.0f;
 		f32 rectX = -8.0f, rectY = -8.0f, rectW = 16.0f, rectH = 16.0f;
@@ -494,6 +508,7 @@ namespace Comfy::Diva3D
 		void Clear()
 		{
 			objects.clear();
+			localStageTris.clear();
 			ringHeight = -1000.0f;
 			ringOutHeight = -1000.0f;
 		}
@@ -778,6 +793,56 @@ namespace Comfy::Diva3D
 	// =========================================================================
 	// 4. Authentic SEGA Project DIVA Character Rig + Real OSAGE Physics Solver
 	// =========================================================================
+	// OPD stores one parent-space endpoint per OSG joint. Each axis has
+	// a fixed-point exponent, even samples and odd absolute frame markers.
+	struct OsagePlayback
+	{
+		struct Key { u16 frame; int16_t value; };
+		struct Axis {
+			std::vector<Key> keys;
+			float scale = 1;
+			float Sample(float time) const {
+				const auto hi = std::upper_bound(keys.begin(), keys.end(), time,
+					[](float t, const Key& k) { return t < k.frame; });
+				if (hi == keys.begin()) return keys.front().value * scale;
+				const auto& lo = *(hi - 1);
+				if (hi == keys.end()) return lo.value * scale;
+				return glm::mix(float(lo.value), float(hi->value), (time-lo.frame)/(hi->frame-lo.frame)) * scale;
+			}
+		};
+		std::vector<std::array<Axis,3>> nodes;
+		bool Read(const u8* data, size_t size, size_t expected)
+		{
+			if (!data || size < 20 || !expected || expected > 4096 || MotClip::ReadU32(data) != 0) return false;
+			const u32 frames = MotClip::ReadU32(data+12);
+			auto word = [&](size_t i) { return unsigned(data[i]) | (unsigned(data[i+1]) << 8); };
+			if (!frames || frames > 32768 || word(16) != expected) return false;
+			size_t cursor = 20;
+			nodes.resize(expected);
+			for (auto& node : nodes) for (auto& axis : node) {
+				if (size-cursor < 4) return false;
+				const unsigned count = word(cursor), shift = word(cursor+2);
+				cursor += 4;
+				if (!count || shift > 31 || count > (size-cursor)/2) return false;
+				axis.scale = std::ldexp(1.f, -int(shift));
+				axis.keys.reserve(std::min(count,frames));
+				unsigned frame = 0;
+				for (unsigned i=0; i<count; ++i, cursor+=2) {
+					const unsigned value = word(cursor);
+					if (value & 1) {
+						if (!i || (value>>1) < frame || (value>>1) >= frames || i+1 == count) return false;
+						frame = value>>1;
+					} else {
+						if (frame >= frames) return false;
+						axis.keys.push_back({u16(frame++),int16_t(value)});
+					}
+				}
+				if (axis.keys.empty() || frame != frames) return false;
+			}
+			return cursor == size;
+		}
+	};
+
 	class DivaHumanoidRig
 	{
 	public:
@@ -812,10 +877,23 @@ namespace Comfy::Diva3D
 			bool hasSkinParam = false;
 			SkinParamChain param;
 			bool isHair = false;
+			bool chest = false;
+			bool bodyContacts = true;
+            void ConfigureBodyContacts(const std::string& prefix) {
+                bodyContacts = !isHair || skirt || prefix.find("hat") != std::string::npos ||
+                    prefix.find("mimi") != std::string::npos || prefix.find("sode") != std::string::npos;
+                if (!bodyContacts) param.colis.clear();
+            }
 			mat4 forceFrame = mat4(1);
 			mat4 initialFrame = mat4(1);
 			size_t contactChain = size_t(-1);
 			bool isLongHair = false;
+			size_t nodeStart = 0;
+			std::vector<OsageParent> helpers;
+			mat4 helperBindInverse{1};
+			bool animatedHelper = false;
+			bool playing = false;
+			std::unordered_map<int, size_t> playback;
 
 			struct ResolvedColi
 			{
@@ -844,10 +922,35 @@ namespace Comfy::Diva3D
 			stageColi = sc;
 		}
 
+		void SetMoveCancelOverride(f32 v)
+		{
+			moveCancelOverride = std::clamp(v, 0.0f, 1.0f);
+		}
+
+		vec3 GroundPivot() const
+		{
+			// CHARA_SIZE scales character height relative to the world ground plane (y=0),
+			// keeping XZ centered under the performer (n_hara_cp) so elevated motions
+			// (e.g. pv_623 STGPV623S02 screens) scale vertically into each monitor frame.
+			vec3 p(lastMotionOrigin.x, 0.0f, lastMotionOrigin.z);
+			if (auto it = boneWorld.find("n_hara_cp"); it != boneWorld.end())
+			{
+				p.x = it->second[3].x;
+				p.z = it->second[3].z;
+			}
+			else if (auto it2 = boneWorld.find("kl_kosi_etc_wj"); it2 != boneWorld.end())
+			{
+				p.x = it2->second[3].x;
+				p.z = it2->second[3].z;
+			}
+			return p;
+		}
+
 		void Clear()
 		{
 			objBones.clear();
 			definitions.clear();
+			playbacks.clear();
 			surfaces.clear();
 			links.clear();
 			boneWorld.clear();
@@ -996,6 +1099,17 @@ namespace Comfy::Diva3D
 
 		void FinalizeRig()
 		{
+			// Some shoe meshes (including MIK 138) omit the toe helper parent.
+			// Preserve the bind offset instead of falling through to the torso.
+			for (const char* side : { "l", "r" }) {
+				const std::string suffix = std::string(side) + "_wj_ex";
+				auto toe = objBones.find("n_toe_" + suffix);
+				if (toe == objBones.end() || !toe->second.parentName.empty()) continue;
+				auto ankle = objBones.find("n_nude_asi_" + suffix);
+				if (ankle == objBones.end()) continue;
+				toe->second.parentName = ankle->first;
+				toe->second.localFromParent = ankle->second.invBind * toe->second.bindWorld;
+			}
 			// Build set of canonical skeleton bones from bone_data.bin
 			std::unordered_set<std::string> skelBoneSet;
 			if (boneData)
@@ -1054,13 +1168,25 @@ namespace Comfy::Diva3D
 
 				OsageChain ch;
 				ch.prefix = prefix;
+				ch.nodeStart = block.nodeStart;
+				ch.helpers = block.helpers;
+				mat4 helperBind(1);
+				for (const auto& helper : ch.helpers) {
+					helperBind = glm::translate(helperBind, helper.translation) * EulerZYX(helper.rotation);
+					if (!helper.drivers.empty()) ch.animatedHelper = true;
+				}
+				ch.helperBindInverse = RigidInverse(helperBind);
                 ch.skirt = low.find("skirt") != std::string::npos || block.name.find("skirt") != std::string::npos;
 				ch.parentBone = parentBone;
 				ch.isHair = isHair;
+				const auto chainName = SkinParamDatabase::ToLowerStr(block.name);
+				ch.chest = chainName == "c_mune_l_osg" || chainName == "c_mune_r_osg" ||
+					low == "j_mune_l" || low == "j_mune_r";
 				if (spChain)
 				{
 					ch.hasSkinParam = true;
 					ch.param = *spChain;
+
 				}
 				else
 				{
@@ -1086,7 +1212,8 @@ namespace Comfy::Diva3D
 				}
 				const mat4 tip = glm::translate(ch.restBindWorld.back(), vec3(block.lengths.back(), 0, 0));
 				ch.restBindWorld.push_back(tip);
-				ch.isLongHair = ch.isHair && ch.restBindWorld.size() >= 8 && ch.param.nodes.size() == ch.restBindWorld.size() - 1 &&
+				ch.ConfigureBodyContacts(low);
+                ch.isLongHair = ch.isHair && ch.restBindWorld.size() >= 8 && ch.param.nodes.size() == ch.restBindWorld.size() - 1 &&
 					std::all_of(ch.param.nodes.begin(), ch.param.nodes.end(), [](const auto& node) {
 						return node.hingeYMin <= -180 && node.hingeYMax >= 180 && node.hingeZMin <= -180 && node.hingeZMax >= 180;
 					});
@@ -1114,6 +1241,7 @@ namespace Comfy::Diva3D
 				{
 					auto other = byName.find(link.target);
 					if (other == byName.end() || other->second == i || link.start < 0 || link.end < 0) continue;
+                    if (osageChains[i].bodyContacts != osageChains[other->second].bodyContacts) continue;
 					const size_t a = size_t(link.start) + 1, b = size_t(link.end) + 1;
 					const auto& left = osageChains[i].restBindWorld;
 					const auto& right = osageChains[other->second].restBindWorld;
@@ -1128,6 +1256,25 @@ namespace Comfy::Diva3D
 				objBones.size(), osageChains.size(),
 				std::count_if(osageChains.begin(), osageChains.end(), [](const OsageChain& c) { return c.hasSkinParam; }));
 			lastEvalFrame = -1e9f;
+		}
+
+		bool AddPlayback(int motion, size_t object, const std::vector<OsageDefinition>& blocks, const u8* data, size_t size)
+		{
+			OsagePlayback track;
+			size_t matched = 0;
+			for (const auto& block : blocks) {
+				if (block.objectIndex != object || block.joints.empty()) continue;
+				if (track.nodes.empty() && !track.Read(data, size, block.nodeTotal)) return false;
+				for (auto& chain : osageChains) {
+					// Recorded positions bake in body impacts. Hair needs live simulation.
+                    if (!chain.bodyContacts) continue;
+                    if (chain.boneNames != block.joints || chain.nodeStart + chain.boneNames.size() > track.nodes.size()) continue;
+					if (chain.playback.emplace(motion, playbacks.size()).second) ++matched;
+				}
+			}
+			if (!matched) return false;
+			playbacks.push_back(std::move(track));
+			return true;
 		}
 
 		void ResetPhysics()
@@ -1285,7 +1432,7 @@ namespace Comfy::Diva3D
 			const MotClip* mot, f32 frame, f32 dt,
 			const mat4& charaRootTransform = mat4(1.0f),
 			f32 mouthOpen = 0.0f, f32 mouthWide = 0.0f, f32 blinkAmount = 0.0f, const FacialPose& pose = {}, glm::vec2 handScale = glm::vec2(1.0f),
-			const MotClip* faceMot = nullptr)
+			const MotClip* faceMot = nullptr, int motionId = -1)
 		{
 			boneWorld.clear();
 			boneDelta.clear();
@@ -1309,6 +1456,7 @@ namespace Comfy::Diva3D
 			// Both root translation and IK effectors are in the motion's global control space.
 			const mat4 motionWorld = glm::translate(charaRootTransform, mot->SampleVec3("gblctr", f))
 				* EulerZYX(mot->SampleVec3("kg_ya_ex", f));
+			lastMotionOrigin = vec3(motionWorld[3]);
 			auto xformTarget = [&](vec3 raw) { return vec3(motionWorld * vec4(raw, 1.0f)); };
 
 			// 1. Evaluate all 185 bones of SEGA's bone_data.bin in exact dependency order!
@@ -1392,7 +1540,11 @@ namespace Comfy::Diva3D
 					{
 						const vec3 target = name == "n_hara_cd_ex" ? relativeTo("kl_mune_b_wj", w)
 							: -relativeTo(left ? "j_sune_l_wj" : "j_sune_r_wj", w);
-						w *= RotationFromTo(vec3(0, 1, 0), target);
+						const mat4 aim = RotationFromTo(vec3(0, 1, 0), target);
+						if (name != "n_hara_cd_ex")
+							thighRotation[left ? 0 : 1] = vec3(std::atan2(aim[1].z,aim[2].z),
+								std::asin(glm::clamp(-aim[0].z,-1.f,1.f)),std::atan2(aim[0].y,aim[0].x));
+						w *= aim;
 					}
 					else if (name == "n_skata_l_wj_cd_ex" || name == "n_skata_r_wj_cd_ex")
 						w *= RotationFromTo(vec3(1, 0, 0), relativeTo(left ? "j_ude_l_wj" : "j_ude_r_wj", w));
@@ -1545,24 +1697,50 @@ namespace Comfy::Diva3D
 			}
 
 			// 2. Simulate ALL OSAGE hair/cloth chains using real SkinParam (ext_skp_*.txt) + bone-attached collisions!
-			const bool jumped = frame < lastEvalFrame || frame - lastEvalFrame > 8.0f;
-			// A staged slide can move the entire performer several limb widths in
-			// a few ticks. Carry both samples so the translation adds no velocity.
-			if (dt > 0)
+			// Only detect timeline jumps and advance lastEvalFrame on real physics ticks (dt > 0).
+			// Display-pose sub-frame evaluations (dt == 0) must NEVER corrupt lastEvalFrame or reset OSAGE!
+			bool jumped = false;
+			if (dt > 0.0f)
 			{
+				const bool backwardJump = (lastEvalFrame > -1e8f) && (frame < lastEvalFrame - 0.5f);
+				const bool forwardJump = (lastEvalFrame > -1e8f) && (frame - lastEvalFrame > 12.0f);
+				jumped = (lastEvalFrame < -1e8f) || backwardJump || forwardJump || motionId != physicsMotion;
+				physicsMotion = motionId;
 				const vec3 origin = ShadowCenter();
+				vec3 rootFwd(0.0f, 0.0f, 1.0f);
+				if (auto itR = boneWorld.find("n_hara_cp"); itR != boneWorld.end())
+				{
+					// Projecting onto XZ flips the direction at vertical during a roll.
+					const vec3 fDir = vec3(itR->second[2]);
+					if (glm::length(fDir) > 1e-4f) rootFwd = glm::normalize(fDir);
+				}
 				const vec3 travel = origin - previousOrigin;
-				if (!jumped && glm::length(travel) > 0.06f)
+				const f32 travelLen = glm::length(travel);
+				const f32 forwardDot = glm::dot(rootFwd, previousRootFwd);
+				// Detect a scene/camera-cut performer teleport or instant >65-deg orientation snap
+				// so hair/cloth cleanly settles instead of violently whipping across the body!
+				if (!jumped && (travelLen > 0.45f || forwardDot < 0.42f))
+				{
+					jumped = true;
+				}
+				else if (!jumped && travelLen > 0.08f)
+				{
+					// Carry only excess displacement so crossing the threshold is continuous.
+					const vec3 carry = travel * (1.f - .08f / travelLen);
 					for (auto& ch : osageChains)
 					{
 						if (!ch.initialized || ch.skirt) continue;
-						for (auto& point : ch.curPos) point += travel;
-						for (auto& point : ch.prevPos) point += travel;
-						ch.prevRootPos += travel;
+						for (auto& point : ch.curPos) point += carry;
+						for (auto& point : ch.prevPos) point += carry;
+						ch.prevRootPos += carry;
 					}
+				}
 				previousOrigin = origin;
+				previousRootFwd = rootFwd;
+				lastEvalFrame = frame;
 			}
-			lastEvalFrame = frame;
+			currentMotion = motionId;
+			playbackFrame = f;
 			// Pre-resolve bone-attached colliders into world space ONCE per chain per Evaluate()
 			// so multi-pass Verlet/cross-link physics does zero unordered_map lookups in inner loops!
 			fallbackHeadPos = vec3(0.0f); fallbackHeadValid = false;
@@ -1592,7 +1770,7 @@ namespace Comfy::Diva3D
 			{
 				SolveCrossLinks();
 				for (auto& ch : osageChains)
-					if (ch.linked) SimulateOsageChain(ch, false, false);
+					if (ch.linked && !ch.playing) SimulateOsageChain(ch, false, false);
 			}
 			UpdateSurfaceFrames();
 			SyncBoneDeltaVec();
@@ -1796,7 +1974,42 @@ namespace Comfy::Diva3D
 			c2 = p2 + d2 * t;
 		}
 
-		void ResolveStageCollisions(vec3& pos, f32 nodeRadius) const
+		static vec3 ClosestPointOnTriangle(vec3 p, vec3 a, vec3 b, vec3 c)
+		{
+			const vec3 ab = b - a, ac = c - a, ap = p - a;
+			const f32 d1 = glm::dot(ab, ap), d2 = glm::dot(ac, ap);
+			if (d1 <= 0.0f && d2 <= 0.0f) return a;
+			const vec3 bp = p - b;
+			const f32 d3 = glm::dot(ab, bp), d4 = glm::dot(ac, bp);
+			if (d3 >= 0.0f && d4 <= d3) return b;
+			const f32 vc = d1 * d4 - d3 * d2;
+			if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f)
+			{
+				const f32 v = d1 / std::max(1e-8f, d1 - d3);
+				return a + v * ab;
+			}
+			const vec3 cp = p - c;
+			const f32 d5 = glm::dot(ab, cp), d6 = glm::dot(ac, cp);
+			if (d6 >= 0.0f && d5 <= d6) return c;
+			const f32 vb = d5 * d2 - d1 * d6;
+			if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f)
+			{
+				const f32 w = d2 / std::max(1e-8f, d2 - d6);
+				return a + w * ac;
+			}
+			const f32 va = d3 * d6 - d5 * d4;
+			if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f)
+			{
+				const f32 w = (d4 - d3) / std::max(1e-8f, (d4 - d3) + (d5 - d6));
+				return b + w * (c - b);
+			}
+			const f32 denom = 1.0f / std::max(1e-8f, va + vb + vc);
+			const f32 v = vb * denom;
+			const f32 w = vc * denom;
+			return a + ab * v + ac * w;
+		}
+
+		void ResolveStageCollisions(vec3& pos, f32 nodeRadius, const vec3* prevPos = nullptr) const
 		{
 			if (!stageColi) return;
 			const f32 floorH = (pos.x >= stageColi->rectX && pos.x <= stageColi->rectX + stageColi->rectW &&
@@ -1815,7 +2028,6 @@ namespace Comfy::Diva3D
 						pos.y > bmin.y && pos.y < bmax.y &&
 						pos.z > bmin.z && pos.z < bmax.z)
 					{
-						// Push out along minimum penetration axis (preferring +Y top surface for chairs!)
 						const f32 dx0 = pos.x - bmin.x, dx1 = bmax.x - pos.x;
 						const f32 dy0 = pos.y - bmin.y, dy1 = bmax.y - pos.y;
 						const f32 dz0 = pos.z - bmin.z, dz1 = bmax.z - pos.z;
@@ -1849,6 +2061,72 @@ namespace Comfy::Diva3D
 					const f32 l = glm::length(d);
 					if (l < ob.radius + nodeRadius && l > 1e-5f)
 						pos = c + (d / l) * (ob.radius + nodeRadius);
+				}
+				else if (ob.type == 3) // Plane (point = pos0, normal = pos1)
+				{
+					const f32 nLen = glm::length(ob.pos1);
+					if (nLen > 1e-5f)
+					{
+						const vec3 n = ob.pos1 / nLen;
+						const f32 dist = glm::dot(pos - ob.pos0, n);
+						if (dist < nodeRadius)
+							pos += n * (nodeRadius - dist);
+					}
+				}
+			}
+
+			// Resolve against real 3D solid stage geometry (chairs, thrones, benches, walls, floors)
+			if (!stageColi->localStageTris.empty())
+			{
+				const f32 effR = std::max(nodeRadius, 0.032f);
+				const f32 effR2 = effR * effR;
+				for (int iter = 0; iter < 2; ++iter)
+				{
+					bool anyHit = false;
+					for (const auto& t : stageColi->localStageTris)
+					{
+						if (pos.x < t.bmin.x - effR || pos.x > t.bmax.x + effR ||
+							pos.y < t.bmin.y - effR || pos.y > t.bmax.y + effR ||
+							pos.z < t.bmin.z - effR || pos.z > t.bmax.z + effR)
+						{
+							if (!prevPos) continue;
+							if (prevPos->x < t.bmin.x - effR || prevPos->x > t.bmax.x + effR ||
+								prevPos->y < t.bmin.y - effR || prevPos->y > t.bmax.y + effR ||
+								prevPos->z < t.bmin.z - effR || prevPos->z > t.bmax.z + effR)
+								continue;
+						}
+						const f32 sdCur = glm::dot(pos - t.a, t.n);
+						const bool hadPrev = (prevPos != nullptr);
+						const f32 sdPrev = hadPrev ? glm::dot(*prevPos - t.a, t.n) : sdCur;
+						if (hadPrev && sdPrev >= -0.015f && sdCur < effR && (sdPrev - sdCur) > 1e-5f)
+						{
+							const f32 alpha = std::clamp((sdPrev - effR) / (sdPrev - sdCur), 0.0f, 1.0f);
+							const vec3 hit = glm::mix(*prevPos, pos, alpha);
+							const vec3 qHit = ClosestPointOnTriangle(hit, t.a, t.b, t.c);
+							const vec3 dh = hit - qHit;
+							if (glm::dot(dh, dh) <= effR2 * 1.44f)
+							{
+								const vec3 qCur = ClosestPointOnTriangle(pos, t.a, t.b, t.c);
+								pos = qCur + t.n * effR;
+								anyHit = true;
+								continue;
+							}
+						}
+						const vec3 q = ClosestPointOnTriangle(pos, t.a, t.b, t.c);
+						const vec3 diff = pos - q;
+						const f32 d2 = glm::dot(diff, diff);
+						if (d2 < effR2)
+						{
+							if (sdCur >= -0.055f || (hadPrev && sdPrev >= -0.015f))
+								pos = q + t.n * effR;
+							else if (d2 > 1e-10f)
+								pos = q + (diff / std::sqrt(d2)) * effR;
+							else
+								pos = q - t.n * effR;
+							anyHit = true;
+						}
+					}
+					if (!anyHit) break;
 				}
 			}
 		}
@@ -1965,10 +2243,17 @@ namespace Comfy::Diva3D
 			}
 		}
 
-		void ResolveBoneCollisions(vec3& pos, f32 nodeRadius, const std::vector<OsageChain::ResolvedColi>& colis, bool hadAuthorColis, bool isHair, size_t nodeIdx,
-			const vec3* segStart = nullptr, bool isSkirt = false) const
+		void ResolveBoneCollisions(vec3& pos, f32 nodeRadius, const OsageChain& chain, size_t nodeIdx,
+			const vec3* segStart = nullptr, bool isSkirt = false, const vec3* prevPos = nullptr) const
 		{
-			// Tiny 2mm clearance so fabric sits cleanly outside authored SEGA capsules without puffing out
+			if (!chain.bodyContacts) {
+                ResolveStageCollisions(pos, nodeRadius, prevPos);
+                return;
+            }
+            const auto& colis = chain.resolvedColis;
+            const bool hadAuthorColis = !chain.param.colis.empty();
+            const bool isHair = chain.isHair;
+            // Tiny 2mm clearance so fabric sits cleanly outside authored SEGA capsules without puffing out
 			const f32 extraMargin = isSkirt ? 0.002f : 0.0f;
 
 			// Only test the movable half of the segment [0.45..1.0] so a waist anchor sitting
@@ -2078,8 +2363,8 @@ namespace Comfy::Diva3D
 				pushSphere(fallbackWaistValid, fallbackWaistPos, 0.130f);
 			}
 
-			// 3. Resolve stage collisions (chairs, benches, stage floor from coli_*.txt)
-			ResolveStageCollisions(pos, nodeRadius);
+			// 3. Resolve stage collisions (chairs, benches, stage floor & nearby 3D stage meshes)
+			ResolveStageCollisions(pos, nodeRadius, prevPos);
 		}
 
 		// Anti-inversion guard ONLY (allows full 95-deg sitting lap drape & wide-leg flare,
@@ -2092,7 +2377,9 @@ namespace Comfy::Diva3D
                 const vec3 unit = glm::normalize(axis);
                 const vec3 d = ch.curPos[i]-ch.curPos[i-1];
                 const vec3 tangent = d-unit*glm::dot(unit,d);
-                const float angle = glm::radians(i==1 ? 95.0f : 108.0f);
+                // Keep a positive projection onto the moving bind segment.
+                // A bend past 90 degrees lets the next link fold through the waist.
+                const float angle = glm::radians(i==1 ? 78.0f : 88.0f);
                 const float length = glm::length(d);
                 vec3 dir = unit;
                 if (length>1e-6f && glm::dot(unit,d) >= std::cos(angle)*length)
@@ -2107,17 +2394,14 @@ namespace Comfy::Diva3D
 
         void SolveCrossLinks()
 		{
-#ifdef _WIN32
 			constexpr int kCrossLinkPasses = 6;
-#else
-			constexpr int kCrossLinkPasses = 3;
-#endif
 			for (int pass = 0; pass < kCrossLinkPasses; ++pass)
 			{
 				for (const auto& l : links)
 				{
 					auto& ca = osageChains[l.a];
 					auto& cb = osageChains[l.b];
+					if (ca.playing || cb.playing) continue;
 					vec3& a = ca.curPos[l.i];
 					vec3& b = cb.curPos[l.j];
 					const vec3 delta = b - a;
@@ -2142,21 +2426,25 @@ namespace Comfy::Diva3D
 					const vec3 anchorMid = 0.5f * (ca.curPos[l.i - 1] + cb.curPos[l.j - 1]);
 					vec3 resolved = mid;
 					const float radius = l.i <= ca.param.nodes.size() ? ca.param.nodes[l.i - 1].coliR : 0.01f;
-					ResolveBoneCollisions(resolved, radius, ca.resolvedColis, !ca.param.colis.empty(), ca.isHair, l.i,
+					ResolveBoneCollisions(resolved, radius, ca, l.i,
 						(ca.skirt || ca.param.coliType >= 1) ? &anchorMid : nullptr, ca.skirt);
 					const vec3 push = resolved - mid;
 					a += push;
 					b += push;
+					// Collision projection should not become an outward impulse on
+					// the next Verlet tick, especially when several links share a pleat.
+					if (ca.skirt) ca.prevPos[l.i] += push;
+					if (cb.skirt) cb.prevPos[l.j] += push;
 				}
 				for (auto& chain : osageChains)
 				{
-					if (!chain.linked) continue;
+					if (!chain.linked || chain.playing) continue;
 					for (size_t i = 1; i < chain.curPos.size(); ++i)
 					{
 						vec3& end = chain.curPos[i];
 						const vec3 anchor = chain.curPos[i - 1];
 						const float radius = i <= chain.param.nodes.size() ? chain.param.nodes[i - 1].coliR : 0.01f;
-						ResolveBoneCollisions(end, radius, chain.resolvedColis, !chain.param.colis.empty(), chain.isHair, i,
+						ResolveBoneCollisions(end, radius, chain, i,
 							(chain.skirt || chain.param.coliType >= 1) ? &anchor : nullptr, chain.skirt);
 						const vec3 dir = end - anchor;
 						const float length = glm::length(dir);
@@ -2173,6 +2461,7 @@ namespace Comfy::Diva3D
 		{
 			if (ch.contactChain>=osageChains.size() || i>ch.param.nodes.size()) return;
 			const auto& other=osageChains[ch.contactChain];
+            if (other.bodyContacts != ch.bodyContacts) return;
 			for (size_t j=1;j<other.curPos.size() && j<=other.param.nodes.size();++j) {
 				const float radius=ch.param.nodes[i-1].coliR+other.param.nodes[j-1].coliR;
 				const vec3 delta=point-other.curPos[j];
@@ -2201,102 +2490,111 @@ namespace Comfy::Diva3D
 			auto& pos = ch.curPos;
 			auto& prev = ch.prevPos;
 			vec3 axis = vec3((parent * ch.forceFrame)[0]);
-			// Keep the initial force on the trailing side of the scalp.
-			if (ch.parentBone == "j_kao_wj")
+			// Only legacy chains without a rotation helper use the head's
+			// forward axis. EXP parents already orient the authored force.
+			if (ch.helpers.empty() && ch.parentBone == "j_kao_wj")
 			{
 				const vec3 forward(parent[0]);
-				axis -= 2.0f * std::max(0.0f,glm::dot(axis,forward)) * forward;
+				axis -= 2.0f * std::max(0.0f, glm::dot(axis, forward)) * forward;
 			}
-			vec3 force = glm::length(axis) > 1e-6f ? glm::normalize(axis)*ch.param.force : vec3(0);
-			const float drag = std::clamp(1.0f-ch.param.airRes,0.0f,1.0f);
+			vec3 force = glm::length(axis) > 1e-6f ? glm::normalize(axis) * ch.param.force : vec3(0);
+			// Crisp critically-damped air drag (no underdamped jelly bounce!)
+			const float airKeep = std::clamp(ch.param.airRes * 0.66f, 0.22f, 0.60f);
+			const float effMoveCancel = std::max(std::clamp(ch.param.moveCancel, 0.0f, 1.0f), moveCancelOverride);
 			const vec3 anchor = rest[0];
 			const vec3 move = anchor - pos[0];
 			// A timeline cut must not turn a teleport into a velocity impulse.
-			if (glm::length(move) > 0.30f) pos = prev = rest;
-			else for (size_t i=1;i<n;++i)
+			if (glm::length(move) > 0.45f) pos = prev = rest;
+			else for (size_t i = 1; i < n; ++i)
 			{
-				const float t = float(i)/float(n-1);
-                const float cancel = std::clamp(ch.param.nodes[i-1].inertialCancel,0.0f,1.0f);
-                const vec3 follow=move*glm::mix(cancel*(1.f-t)*(1.f-t),1.f,glm::clamp(ch.param.moveCancel,0.f,1.f));
+				const float t = float(i) / float(n - 1);
+				const float cancel = std::clamp(ch.param.nodes[i - 1].inertialCancel, 0.0f, 1.0f);
+				const vec3 follow = move * glm::mix(cancel * (1.f - t) * (1.f - t), 1.f, effMoveCancel);
 				pos[i] += follow;
 				prev[i] += follow;
 			}
 			pos[0] = prev[0] = anchor;
-			float arc = 0.0f;
-			for (size_t i=1; i<n; ++i)
+			for (size_t i = 1; i < n; ++i)
 			{
-				const auto& nd = ch.param.nodes[i-1];
-				const float w = std::max(nd.weight,0.01f);
-				const float mass = glm::mix(w,1.0f,std::clamp(nd.inertialCancel,0.0f,1.0f));
-				const vec3 g=NodeGravity(pos,i,w);
-				vec3 v = pos[i]-prev[i];
-				arc += ch.segLengths[i];
-				// Soft guide for the back of the shoulders when no baked motion is present.
-				// Aim bones point along local X. Z is the top of the head.
-				const vec3 back = -vec3(parent[0]);
-				const vec3 guide = glm::mix(rest[i],anchor-vec3(0,arc,0),0.65f)
-					+ back * std::min(0.20f,arc*0.65f);
-				// Preserve inertia towards the tip while keeping the root near the scalp.
-                const float t = float(i)/float(n-1);
-                const float spring = glm::mix(0.048f,0.011f,t);
-                vec3 step = v + (g+force+windAcceleration*ch.param.windAfc-drag*v)/mass + (guide-pos[i])*spring;
-				if (ch.param.stiffness>0) {
-					const auto correction=(rest[i]-pos[i]-step)*ch.param.stiffness;
-					step+=correction/std::max(mass,ch.param.stiffness);
+				const auto& nd = ch.param.nodes[i - 1];
+				// Cap gravity multiplier cleanly (SEGA weight=3..5 is already a gravity factor, never divide by mass=1!)
+				const float effW = std::clamp(nd.weight, 0.25f, 2.20f);
+				const vec3 g = NodeGravity(pos, i, effW);
+				const vec3 v = pos[i] - prev[i];
+				// Pure inertial Verlet integration + gravity + authored force + wind (NO jelly spring oscillator!)
+				vec3 step = v * airKeep + g + force * 0.45f + windAcceleration * (ch.param.windAfc * 0.65f);
+				// Subtle root-only silhouette stiffness on first 3 nodes so twin-tails stay poised at the base
+				if (i <= 3)
+				{
+					const float rootHold = (4.0f - float(i)) * 0.030f;
+					step += (rest[i] - pos[i]) * rootHold;
 				}
-				const float excess = glm::smoothstep(0.12f,0.34f,glm::length(guide-pos[i]));
-				step -= v*(0.12f*excess);
+				if (ch.param.stiffness > 0.0f)
+				{
+					const vec3 corr = (rest[i] - pos[i] - step) * std::clamp(ch.param.stiffness, 0.0f, 0.85f);
+					step += corr;
+				}
 				const float speed = glm::length(step);
-				prev[i] = speed>0.065f ? step*(0.065f/speed) : step;
+				if (speed > 0.048f) step *= (0.048f / speed);
+				prev[i] = pos[i];
+				pos[i] += step;
 				force *= ch.param.forceGain;
 			}
-			for (size_t i=1; i<n; ++i)
+			// Two crisp top-down constraint & collision passes (no backwards slinky wave!)
+			for (int pass = 0; pass < 2; ++pass)
 			{
-				const vec3 v = prev[i];
-				prev[i] = pos[i];
-				pos[i] += v;
-			}
-			for (int pass=0; pass<3; ++pass)
-			{
-				for (size_t i=1;i+1<n;++i)
+				for (size_t i = 1; i < n; ++i)
 				{
-					const float fraction = ch.segLengths[i]/std::max(1e-6f,ch.segLengths[i]+ch.segLengths[i+1]);
-					pos[i] = glm::mix(pos[i],glm::mix(pos[i-1],pos[i+1],fraction),0.15f);
-				}
-				for (size_t i=n-1; i>1; --i)
-				{
-					const vec3 d = pos[i-1]-pos[i];
-					const float len = glm::length(d);
-					if (len > ch.segLengths[i]) pos[i-1] = pos[i]+d*(ch.segLengths[i]/len);
-				}
-				for (size_t i=1; i<n; ++i)
-				{
+					const f32 coliR = ch.param.nodes[i - 1].coliR;
 					const vec3 before = pos[i];
-					SeparateChains(ch,i,pos[i]);
-					ResolveBoneCollisions(pos[i],ch.param.nodes[i-1].coliR,ch.resolvedColis,!ch.param.colis.empty(),true,i,
-                        (ch.param.coliType==2 || (ch.param.coliType==1 && i>1)) ? &pos[i-1] : nullptr);
-                    const bool contacted = glm::distance(before,pos[i])>1e-5f;
-					vec3 d = pos[i]-pos[i-1];
+					SeparateChains(ch, i, pos[i]);
+					ResolveBoneCollisions(pos[i], coliR, ch, i,
+						(ch.param.coliType == 2 || (ch.param.coliType == 1 && i > 1)) ? &pos[i - 1] : nullptr, false, &prev[i]);
+					bool contacted = glm::distance(before, pos[i]) > 1e-5f;
+
+					vec3 d = pos[i] - pos[i - 1];
 					const float len = glm::length(d);
-					// Distribute bending along the lock instead of allowing an isolated
-					// contact at the elbow to fold the next segment back on itself.
-					if (pass==2 && i>2 && len>1e-6f)
+					// Smooth curvature stiffness along the twin-tail so segments bend crisply without kinking or jelly wobble
+					if (i > 1 && len > 1e-6f)
 					{
-						const vec3 tangent = (pos[i-1]-pos[i-2])/std::max(ch.segLengths[i-1],1e-6f);
-						const vec3 unit = d/len;
-						const float cosine = glm::clamp(glm::dot(unit,tangent),-1.0f,1.0f);
-						const float bend = 0.18f+0.36f*(1.0f-cosine);
-						vec3 direction = glm::mix(unit,tangent,bend);
-						const float descent = glm::smoothstep(0.12f,0.42f,anchor.y-pos[i-1].y);
-						const float influence = (0.12f+0.18f*descent)*glm::smoothstep(-0.9f,0.2f,direction.y);
-						direction.y -= influence;
-						if (glm::length(direction)>1e-6f) d = glm::normalize(direction)*len;
+						const vec3 tangent = (pos[i - 1] - pos[i - 2]) / std::max(ch.segLengths[i - 1], 1e-6f);
+						const vec3 unit = d / len;
+						const float cosine = glm::clamp(glm::dot(unit, tangent), -1.0f, 1.0f);
+						const float maxBendCos = 0.848f; // cos(32 deg)
+						vec3 direction = unit;
+						if (cosine < maxBendCos)
+						{
+							vec3 perp = unit - tangent * cosine;
+							const float pl = glm::length(perp);
+							if (pl > 1e-6f)
+								direction = tangent * maxBendCos + (perp / pl) * std::sqrt(1.0f - maxBendCos * maxBendCos);
+							else
+								direction = tangent;
+						}
+						else
+						{
+							direction = glm::mix(unit, tangent, 0.14f);
+						}
+						if (glm::length(direction) > 1e-6f) d = glm::normalize(direction) * len;
 					}
 					const float length = ch.segLengths[i];
-					if (pass==2 || len>length)
-						pos[i] = pos[i-1]+(len>1e-6f ? d/len : vec3(0,-1,0))*length;
-					if (contacted && pass==2)
-						prev[i] = glm::mix(pos[i],prev[i],std::clamp(ch.param.friction,0.0f,1.0f));
+					pos[i] = pos[i - 1] + (len > 1e-6f ? (d / len) : vec3(0, -1, 0)) * length;
+
+					// Post-length stage collision guarantee so length projection never shoves hair back into a chair!
+					if (pass == 1)
+					{
+						const vec3 afterLen = pos[i];
+						ResolveStageCollisions(pos[i], coliR, &prev[i]);
+						if (glm::distance(afterLen, pos[i]) > 1e-5f)
+						{
+							contacted = true;
+							const vec3 cd = pos[i] - pos[i - 1];
+							const float cl = glm::length(cd);
+							if (cl > 1e-6f) pos[i] = pos[i - 1] + (cd / cl) * length;
+						}
+						if (contacted)
+							prev[i] = glm::mix(pos[i], prev[i], std::clamp(1.0f - std::max(ch.param.friction, 0.78f), 0.0f, 0.35f));
+					}
 				}
 			}
 		}
@@ -2307,9 +2605,15 @@ namespace Comfy::Diva3D
 			if (n < 2) return;
 
 			auto itP = boneWorld.find(ch.parentBone);
-			const mat4 parentDelta = itP != boneWorld.end() && objBones.count(ch.parentBone)
+			mat4 parentDelta = itP != boneWorld.end() && objBones.count(ch.parentBone)
 				? itP->second * objBones.at(ch.parentBone).invBind
 				: GetBoneDelta(ch.parentBone);
+
+			mat4 parent = itP != boneWorld.end() ? itP->second : parentDelta;
+			for (const auto& helper : ch.helpers)
+				parent = glm::translate(parent, helper.translation) * EulerZYX(helper.Rotation(thighRotation));
+			if (ch.animatedHelper && itP != boneWorld.end() && objBones.count(ch.parentBone))
+				parentDelta = parent * ch.helperBindInverse * objBones.at(ch.parentBone).invBind;
 
 			// Compute kinematic target (rest-pose attached to parent bone) for every node (reusing scratch buffers)
 			scratchKinWorld.resize(n);
@@ -2322,8 +2626,30 @@ namespace Comfy::Diva3D
 				kinPos[i] = vec3(kinWorld[i][3]);
 			}
 
+			const auto recording = ch.playback.find(currentMotion);
+			const bool recorded = recording != ch.playback.end() && itP != boneWorld.end();
+			if (recorded) {
+				const auto& track = playbacks[recording->second];
+				ch.curPos.resize(n);
+				ch.curPos[0] = kinPos[0];
+				for (size_t i=1; i<n; ++i) {
+					const auto& point = track.nodes[ch.nodeStart+i-1];
+					const vec3 local(point[0].Sample(playbackFrame), point[1].Sample(playbackFrame), point[2].Sample(playbackFrame));
+					const vec3 delta = vec3(parent * vec4(local,1)) - ch.curPos[i-1];
+					const float length = glm::length(delta);
+					ch.curPos[i] = length > 1e-6f ? ch.curPos[i-1] + delta * (ch.segLengths[i]/length) : kinPos[i];
+				}
+				ch.prevPos = ch.curPos;
+				ch.prevRootPos = kinPos[0];
+				if (ch.skirt) ch.skirtRest = kinPos;
+				ch.initialized = true;
+				advance = false;
+				jumped = false;
+			} else if (ch.playing) jumped = true;
+			ch.playing = recorded;
+
 			if (jumped || !ch.initialized || ch.curPos.size() != n ||
-				(advance && glm::distance(kinPos[0],ch.prevRootPos)>0.30f))
+				(advance && glm::distance(kinPos[0],ch.prevRootPos)>0.45f))
 			{
 				if (ch.skirt)
 				{
@@ -2334,7 +2660,7 @@ namespace Comfy::Diva3D
 				const bool authoredStart=ch.hasSkinParam && itP!=boneWorld.end() &&
 					(ch.param.initRotY!=0 || ch.param.initRotZ!=0);
 				if (authoredStart) {
-					const vec3 axis=vec3((itP->second*ch.initialFrame)[0]);
+					const vec3 axis=vec3((parent*ch.initialFrame)[0]);
 					if (glm::length(axis)>1e-6f)
 						for (size_t i=1;i<n;i++) ch.curPos[i]=ch.curPos[i-1]+glm::normalize(axis)*ch.segLengths[i];
 				}
@@ -2353,11 +2679,11 @@ namespace Comfy::Diva3D
 					for (size_t i = 1; i < n; ++i)
 					{
 						vec3 seg = (kinPos[i] - kinPos[i - 1]) + radial * (ch.segLengths[i] * 0.25f);
-						if (authoredStart) seg=glm::mix(seg,vec3((itP->second*ch.initialFrame)[0])*ch.segLengths[i],0.5f);
+						if (authoredStart) seg=glm::mix(seg,vec3((parent*ch.initialFrame)[0])*ch.segLengths[i],0.5f);
 						const f32 sl = glm::length(seg);
 						vec3 nextP = curAnchor + (sl > 1e-5f ? (seg / sl) * ch.segLengths[i] : vec3(0, -ch.segLengths[i], 0));
 						const f32 coliR = (i - 1 < ch.param.nodes.size()) ? ch.param.nodes[i - 1].coliR : 0.01f;
-						ResolveBoneCollisions(nextP, coliR, ch.resolvedColis, !ch.param.colis.empty(), ch.isHair, i, &curAnchor, true);
+						ResolveBoneCollisions(nextP, coliR, ch, i, &curAnchor, true);
 						const vec3 d = nextP - curAnchor;
 						const f32 dl = glm::length(d);
 						if (dl > 1e-5f) nextP = curAnchor + (d / dl) * ch.segLengths[i];
@@ -2392,18 +2718,17 @@ namespace Comfy::Diva3D
 
 			const bool longHair = ch.isLongHair && itP != boneWorld.end();
 			if (advance && longHair)
-				StepLongHair(ch, kinPos, itP->second);
+				StepLongHair(ch, kinPos, parent);
 			else if (advance)
 			{
 				// Node 0 is anchored to parent bone's root position
 				ch.curPos[0] = kinPos[0];
 				ch.prevPos[0] = kinPos[0];
 				float arcLength = 0.0f;
-				const mat4 parent=itP!=boneWorld.end()?itP->second:parentDelta;
 				const vec3 axis=vec3((parent*ch.forceFrame)[0]);
 				vec3 force=glm::length(axis)>1e-6f ? glm::normalize(axis)*ch.param.force : vec3(0);
-				// Limit upward lift from authored root rotation so gravity can drape long panels.
-				if (ch.skirt) force *= 0.12f;
+				// Legacy skirts lacking an oriented helper use a pelvis-space fallback.
+				if (ch.skirt && ch.helpers.empty()) force *= 0.12f;
 				vec3 previousVelocity=rootMove;
 				vec3 oldAnchor=kinPos[0];
 
@@ -2416,21 +2741,25 @@ namespace Comfy::Diva3D
 					const vec3 velocity=ch.curPos[i]-ch.prevPos[i];
 					vec3 vel=velocity*airDamp;
 					const vec3 oldPos=ch.curPos[i];
-					const float weight=std::max(nd.weight,0.01f);
-					const float mass=glm::mix(weight,1.f,cancel);
+					const float weight=std::max(nd.weight,0.10f);
+					const float mass=std::max(0.25f, glm::mix(weight,1.f,cancel));
 					if (ch.hasSkinParam) {
 						// Integrate from the same pre-constraint pose for both neighbours.
+						// Multiplicative velocity damping (never divide drag by mass -> prevents oscillation blowup!)
 						vec3 g=GravityAt(oldPos-oldAnchor,weight);
 						if (i+1<n) g=(g+GravityAt(oldPos-ch.curPos[i+1],weight))*0.5f;
-						vec3 drag=velocity*(1.f-airDamp);
-						if (ch.param.stiffness>0) drag+=(velocity-previousVelocity)*(1.f-airDamp);
-						vel=velocity+(g+force+windAcceleration*ch.param.windAfc-drag)/mass;
+						const float keep = std::clamp(airDamp * 0.78f, 0.22f, 0.68f);
+						vec3 dampedVel = velocity * keep;
+						if (ch.param.stiffness > 0.0f)
+							dampedVel = glm::mix(dampedVel, previousVelocity * keep, std::clamp(ch.param.stiffness * 0.35f, 0.0f, 0.45f));
+						vel = dampedVel + (g + force + windAcceleration * ch.param.windAfc) / mass;
 						force*=ch.param.forceGain;
 					}
 					oldAnchor=oldPos;
 					previousVelocity=velocity;
 					// Move both Verlet samples with the parent to cancel inertia without injecting velocity.
-					ch.curPos[i]+=rootMove*glm::mix(cancel,1.f,glm::clamp(ch.param.moveCancel,0.f,1.f));
+					const float effMc = std::max(std::clamp(ch.param.moveCancel, 0.0f, 1.0f), moveCancelOverride);
+					ch.curPos[i]+=rootMove*glm::mix(cancel,1.f,effMc);
 					const f32 vLen = glm::length(vel);
 					if (vLen > 0.08f) vel *= (0.08f / vLen);
 
@@ -2487,7 +2816,7 @@ namespace Comfy::Diva3D
 						curDir = glm::normalize(basis * vec3(std::cos(z) * std::cos(y), std::sin(z) * std::cos(y), -std::sin(y)));
 					}
 
-					if (i > 1 && !ch.skirt)
+					if (i > 1 && !ch.skirt && !ch.chest)
 					{
 						const vec3 previous = ch.curPos[i - 1] - ch.curPos[i - 2];
 						if (glm::length(previous) > 1e-5f)
@@ -2505,7 +2834,7 @@ namespace Comfy::Diva3D
 					const vec3* segPtr = (ch.skirt || ch.param.coliType==2 || (ch.param.coliType==1 && i>1)) ? &anchor : nullptr;
 					const vec3 beforeContact=nextP;
 					SeparateChains(ch,i,nextP);
-					ResolveBoneCollisions(nextP, nd.coliR, ch.resolvedColis, !ch.param.colis.empty(), ch.isHair, i, segPtr, ch.skirt);
+					ResolveBoneCollisions(nextP, nd.coliR, ch, i, segPtr, ch.skirt, &ch.prevPos[i]);
 
 					// Re-enforce exact segment length after collision push
 					curDir = nextP - anchor;
@@ -2513,6 +2842,30 @@ namespace Comfy::Diva3D
 					if (curLen > 1e-5f) nextP = anchor + (curDir / curLen) * segLen;
 					else nextP = anchor + vec3(0, -segLen, 0);
 
+					// Post-length stage collision pass so short hair/skirts also rest cleanly on chairs/floors
+					{
+						const vec3 afterLen = nextP;
+						ResolveStageCollisions(nextP, nd.coliR, &ch.prevPos[i]);
+						if (glm::distance(afterLen, nextP) > 1e-5f)
+						{
+							const vec3 cd = nextP - anchor;
+							const f32 cl = glm::length(cd);
+							if (cl > 1e-5f) nextP = anchor + (cd / cl) * segLen;
+						}
+					}
+
+					// Short torso chains share skin weights with rigid chest bones.
+					// Limit swing around each original segment, preserving the bend
+					// between segments and removing the correction from velocity.
+					if (ch.chest && segLen > 1e-6f && glm::length(refDir) > 1e-6f) {
+						const vec3 rest = glm::normalize(refDir);
+						const vec3 candidate = (nextP - anchor) / segLen;
+						const vec3 tangent = candidate - rest * glm::dot(candidate, rest);
+						const float sway = std::min(1.f, .14f / std::max(glm::length(tangent), 1e-6f));
+						const vec3 limited = anchor + segLen * glm::normalize(rest + tangent * sway);
+						ch.prevPos[i] += limited - nextP;
+						nextP = limited;
+					}
 					if (ch.hasSkinParam && glm::distance(beforeContact,nextP)>1e-5f)
 						ch.prevPos[i]=glm::mix(nextP,ch.prevPos[i],glm::clamp(ch.param.friction,0.f,1.f));
 					ch.curPos[i] = nextP;
@@ -2566,9 +2919,17 @@ namespace Comfy::Diva3D
 		bool fallbackWaistValid = false;
 		std::vector<OsageChain> osageChains;
 		std::vector<OsageDefinition> definitions;
+		std::vector<OsagePlayback> playbacks;
+		int currentMotion = -1;
+		int physicsMotion = -1;
+		float playbackFrame = 0;
+		vec3 thighRotation[2]{};
 		struct CrossLink { size_t a, b, i, j; float width; };
 		std::vector<CrossLink> links;
 		vec3 previousOrigin = vec3(0);
+		vec3 previousRootFwd = vec3(0, 0, 1);
+		vec3 lastMotionOrigin = vec3(0);
+		f32 moveCancelOverride = 0.0f;
 		f32 lastEvalFrame = -1e9f;
 		bool diagLogged = false;
 	};

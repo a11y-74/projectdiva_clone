@@ -2,7 +2,7 @@
 #ifndef _WIN32
 #include "MobileTextureCache.h"
 #endif
-#if defined(__APPLE__)
+#if !defined(__ANDROID__)
 #include <cstdio>
 #define __android_log_print(priority, tag, format, ...) std::fprintf(stderr, "%s: " format "\n", tag, ##__VA_ARGS__)
 #define ANDROID_LOG_ERROR 6
@@ -126,7 +126,8 @@ void main() {
 	} else {
 		outColor = vColor * sampleSpriteRGBA(vTexCoord);
 	}
-	if (uMultiplyBlend != 0) {
+	if (uMultiplyBlend == 2) outColor.rgb *= outColor.a;
+	else if (uMultiplyBlend == 1) {
 		vec4 mask = vec4(1.0, 1.0, 1.0, 0.0);
 		outColor = ((outColor - mask) * outColor.aaaa) + mask;
 	}
@@ -382,6 +383,9 @@ void main() {
 		case Graphics::AetBlendMode::Multiply:
 			glBlendFuncSeparate(GL_DST_COLOR, GL_ZERO, GL_ZERO, GL_ONE);
 			break;
+		case Graphics::AetBlendMode::Screen:
+			glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+			break;
 		case Graphics::AetBlendMode::LinearDodge:
 			glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
 			break;
@@ -463,7 +467,7 @@ void main() {
 			if (!hasBlend || lastBlend != firstItem.BlendMode)
 			{
 				SetBlendMode(firstItem.BlendMode);
-				glUniform1i(uMultiplyBlend, firstItem.BlendMode == Graphics::AetBlendMode::Multiply ? 1 : 0);
+				glUniform1i(uMultiplyBlend, firstItem.BlendMode == Graphics::AetBlendMode::Multiply ? 1 : firstItem.BlendMode == Graphics::AetBlendMode::Screen ? 2 : 0);
 				lastBlend = firstItem.BlendMode;
 				hasBlend = true;
 			}

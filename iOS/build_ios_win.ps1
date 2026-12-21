@@ -266,6 +266,12 @@ Copy-Item $binPath (Join-Path $appDir 'ProjectDiva') -Force
 [System.IO.File]::WriteAllText((Join-Path $appDir 'PkgInfo'), 'APPL????', [System.Text.Encoding]::ASCII)
 
 # Copy DMCA-clean custom dev_rom UI assets and libvpx LICENSE
+$music = Join-Path $repoRoot 'AndroidPort\app\src\main\apk_assets\music'
+if (Test-Path $music) {
+    $musicOut = New-Item -ItemType Directory -Force -Path (Join-Path $appDir 'music')
+    Copy-Item -Force -Path (Join-Path $music '*.mp3') -Destination $musicOut.FullName
+}
+
 Copy-Item -Recurse -Force (Join-Path $repoRoot 'AndroidPort\app\src\main\apk_assets\dev_rom') (Join-Path $appDir 'dev_rom')
 # Embed authentic Module Settings AET/SPR (aet_nswgam_custom.bin + slimmed spr_nswgam_custom.farc) directly into IPA bundle
 $customSrcDir = $env:DIVA_CUSTOM_BUNDLE

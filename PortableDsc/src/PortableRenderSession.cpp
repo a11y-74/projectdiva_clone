@@ -59,7 +59,11 @@ namespace Comfy::PortableDsc
 		hudData.Language = frame.pauseMenu.settings.language;
 		hudData.CurrentLyric = frame.hud.currentLyric;
 		hudData.BottomOffset = bottomOffset;
-		hudData.ShowTouchPauseButton = !frame.pauseMenu.active && !frame.resultMenu.active;
+		#if defined(_WIN32)
+        hudData.ShowTouchPauseButton = false;
+#else
+        hudData.ShowTouchPauseButton = !frame.pauseMenu.active && !frame.resultMenu.active;
+#endif
 		return hudData;
 	}
 

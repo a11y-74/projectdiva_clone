@@ -54,6 +54,7 @@ namespace Comfy::PortableDsc
         std::array<Voice, 24> buttons, touches;
         std::array<std::array<Voice, 12>, 2> starts, ends;
         std::array<Voice, 2> subs;
+        Voice preview {};
         std::vector<Voice> oneShots;
         std::size_t buttonIndex = 0, touchIndex = 0;
         std::array<std::size_t, 2> startIndex {}, endIndex {};

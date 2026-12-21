@@ -11,6 +11,7 @@
 #include "PortableComfyPlatform.h"
 #include "PortableRenderer2D.h"
 #include "PortableRenderSession.h"
+#include "MobileCustomization.h"
 #include "RecordStore.h"
 #include "SettingsStore.h"
 #include "PortableChrome.h"
@@ -144,6 +145,10 @@ struct GameRuntime::Impl {
             addRoot(documentsPath + "/rom");
             addRoot(documentsPath);
             addRoot(documentsPath + "/Assets");
+            for (const auto* name : { "/Assets/rom", "/Assets/MEGA", "/assets/rom", "/assets/MEGA" }) {
+                addRoot(documentsPath + name);
+                addRoot(documentsPath + name + "/rom");
+            }
         }
         return roots;
     }
@@ -320,6 +325,8 @@ struct GameRuntime::Impl {
     }
     std::vector<size_t> visibleSongs;
     PortableDsc::RenderFrontendData frontend;
+    PortableDsc::MenuTouchState menuInput;
+    PortableDsc::MobileCustomization custom;
     int optionsReturnScreen = 1;
     int alternateIndex = 0;
     int alternatePv = -1;
@@ -462,7 +469,13 @@ struct GameRuntime::Impl {
         RefreshAlternate();
     }
     void SetScreen(PortableDsc::FrontendMode mode) {
+        if(frontend.mode==PortableDsc::FrontendMode::Customization || mode==PortableDsc::FrontendMode::Customization) {
+            frontend.customPage=frontend.soundCategory=frontend.customCursor=0;
+            custom.Preview(frontend);
+            custom.Labels(frontend);
+        }
         frontend.mode = mode;
+        if (mode == PortableDsc::FrontendMode::Options) frontend.optionCursor = PortableDsc::OptionMenu::Sound;
         frontend.animElapsed = frontend.selectionElapsed = 0;
     }
 };
@@ -518,6 +531,7 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
     PortableDsc::SetDevRomRoot(bundle + "/dev_rom");
 #endif
     PortableDsc::SetAssetLanguage(PortableDsc::AssetLanguage::English);
+    PortableDsc::SetGlobalModRoots(p.CollectRomRoots({}));
     auto addPackSong = [&p](const PortableDsc::ModSong& song, int difficulty) {
         SongChoice choice;
         choice.title = song.titleEnglish.empty() ? song.title : song.titleEnglish;
@@ -539,22 +553,62 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
         }
         p.songs.push_back(std::move(choice));
     };
+    std::vector<std::filesystem::path> seenModRoots;
     std::set<std::string> seenSongCharts;
+    std::vector<PortableDsc::ModSong> pendingPatches;
+    auto canonicalKey = [](const std::string& path) -> std::string {
+        std::error_code ec;
+        auto cp = std::filesystem::canonical(path, ec);
+        if (ec) cp = std::filesystem::weakly_canonical(path, ec);
+        std::string s = ec ? path : cp.string();
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
     auto scanModRoot = [&](const std::string& root) {
+        std::error_code ec;
+        const std::filesystem::path rp(root);
+        if (!std::filesystem::is_directory(rp, ec)) return;
+        for (const auto& ex : seenModRoots)
+            if (std::filesystem::equivalent(ex, rp, ec) && !ec) return;
+        seenModRoots.push_back(rp);
         std::vector<PortableDsc::ModSong> found;
         std::string scanErr;
         if (!PortableDsc::LoadModSongPack(root, found, scanErr)) return;
-        for (const auto& song : found)
-            for (int difficulty = 0; difficulty < 5; ++difficulty)
+        for (const auto& song : found) {
+            bool addedAny = false;
+            bool hadAnyExistingChart = false;
+            for (int difficulty = 0; difficulty < 5; ++difficulty) {
                 if (song.charts[difficulty].enabled &&
-                    std::filesystem::is_regular_file(song.charts[difficulty].path) &&
-                    seenSongCharts.insert(song.charts[difficulty].path).second)
-                    addPackSong(song, difficulty);
+                    std::filesystem::is_regular_file(song.charts[difficulty].path)) {
+                    hadAnyExistingChart = true;
+                    if (seenSongCharts.insert(canonicalKey(song.charts[difficulty].path)).second) {
+                        addPackSong(song, difficulty);
+                        addedAny = true;
+                    }
+                }
+            }
+            if (!hadAnyExistingChart || !addedAny)
+                pendingPatches.push_back(song);
+        }
     };
     scanModRoot(documents + "/Mods");
     scanModRoot(documents + "/mods");
     scanModRoot(documents);
+    for (const auto* name : { "rom", "MEGA" }) {
+        auto folder = documents + "/Assets/" + name;
+        std::error_code ec;
+        if (!std::filesystem::is_directory(folder, ec)) folder = documents + "/assets/" + name;
+        if (std::filesystem::is_directory(folder, ec)) scanModRoot(folder);
+    }
     scanModRoot(documents + "/songs");
+    for (const auto& patch : pendingPatches) {
+        const std::string patchedTitle = !patch.titleEnglish.empty() ? patch.titleEnglish : patch.title;
+        if (patchedTitle.empty()) continue;
+        for (auto& choice : p.songs) {
+            if (choice.pvId == patch.id)
+                choice.title = patchedTitle;
+        }
+    }
     std::error_code scanError;
     for (std::filesystem::directory_iterator it(documents + "/songs", scanError), end;
          !scanError && it != end; it.increment(scanError)) {
@@ -577,6 +631,7 @@ bool GameRuntime::Initialize(const std::string& bundle, const std::string& docum
     p.documentsPath = documents;
     p.frontend.rendererOptions = true;
     p.RefreshModLabels();
+    PortableDsc::SetGlobalModRoots(p.CollectRomRoots({}));
     p.favoriteStore.SetPath(documents + "/favorites.txt");
     p.songModuleStore.SetPath(documents + "/song_modules.tsv");
     p.recordStore.SetPath(documents + "/records.tsv");
@@ -731,13 +786,16 @@ void GameRuntime::MenuAction(int action) {
             f.selectionDirection = 0;
         }
     } else if (f.mode == Mode::Options) {
-        const int optionCount = 12;
-        if (action <= 1) f.optionCursor = (f.optionCursor + (action == 0 ? optionCount - 1 : 1)) % optionCount;
-        else if (action == 5) p.SetScreen(p.optionsReturnScreen == 2 ? Mode::SongSelect : Mode::MainMenu);
-        else if (action >= 2 && action <= 4) {
+        using Options = Comfy::PortableDsc::OptionMenu;
+        if (action <= 1) f.optionCursor = Options::Move(f.optionCursor, action == 0 ? -1 : 1);
+        else if (action == 5) {
+            if (!Options::Back(f.optionCursor)) p.SetScreen(p.optionsReturnScreen == 2 ? Mode::SongSelect : Mode::MainMenu);
+        } else if (action >= 2 && action <= 4) {
             const int direction = action == 2 ? -1 : 1;
             auto& s = f.settings;
-            if (f.optionCursor == 0) {
+            if (Options::Adjust(f.optionCursor, direction, s)) {
+                f.selectionElapsed = 0;
+            } else if (f.optionCursor == 0) {
                 f.textureQuality = (f.textureQuality + (direction < 0 ? 3 : 1)) % 4;
                 p.pv3d.SetTextureQuality(f.textureQuality);
             } else if (f.optionCursor == 1) {
@@ -804,41 +862,9 @@ void GameRuntime::MenuAction(int action) {
             p.SetScreen(Mode::SongSelect);
         }
     } else if (f.mode == Mode::Customization) {
-        if (action <= 1) f.customCursor = (f.customCursor + (action == 0 ? 9 : 1)) % 10;
-        else if (action == 5) p.SetScreen(Mode::MainMenu);
-        else if (action >= 2 && action <= 4) {
-            const int direction = action == 2 ? -1 : 1;
-            auto& s = f.settings;
-            switch (f.customCursor) {
-            case 0:
-                s.noteIconStyle = static_cast<PortableDsc::NoteIconStyle>(
-                    (static_cast<int>(s.noteIconStyle) + direction + 4) % 4);
-                if (p.helper)
-                    PortableDsc::SetTargetRenderHelperIconStyle(*p.helper, s.noteIconStyle);
-                break;
-            case 1:
-                if (!p.hitSoundNames.empty())
-                    s.hitSoundIndex = (s.hitSoundIndex + direction +
-                        static_cast<int>(p.hitSoundNames.size())) % static_cast<int>(p.hitSoundNames.size());
-                break;
-            case 4:
-                s.tapPadOpacity = std::clamp(s.tapPadOpacity + direction * 10, 0, 100);
-                break;
-            case 5: p.SetScreen(Mode::MainMenu); break;
-            case 6:
-            case 7:
-            case 8:
-            case 9: {
-                auto* slot = (f.customCursor == 6) ? &s.bindL1
-                    : (f.customCursor == 7) ? &s.bindR1
-                    : (f.customCursor == 8) ? &s.bindL2
-                    : &s.bindR2;
-                const int cnt = static_cast<int>(PortableDsc::TriggerBind::Count);
-                *slot = static_cast<PortableDsc::TriggerBind>((static_cast<int>(*slot) + direction + cnt) % cnt);
-                break;
-            }
-            default: break;
-            }
+        if(!p.custom.Action(f,action)) p.SetScreen(Mode::MainMenu);
+        else {
+            if(p.helper) PortableDsc::SetTargetRenderHelperIconStyle(*p.helper,f.settings.noteIconStyle);
             p.SaveSettings();
         }
     }
@@ -875,7 +901,7 @@ int GameRuntime::MenuTouch(float x, float y) {
         if (x >= 1660.0f && x <= 1820.0f) { MenuScroll(1); return 2; }
     }
     if (f.mode == Mode::Title) { MenuAction(4); return 7; }
-    const auto hit = PortableDsc::HitTestFrontendUI(*p.helper, f, stagePoint);
+    auto hit = PortableDsc::HitTestFrontendUI(*p.helper, f, stagePoint);
     if (f.mode == Mode::SongSelect && hit.kind == Kind::None &&
         stagePoint.y >= 120.0f && stagePoint.y <= 235.0f) {
         int group = -1;
@@ -883,17 +909,11 @@ int GameRuntime::MenuTouch(float x, float y) {
         else if (x >= 960.0f && x <= 1092.0f) group = 11;
         else if (x >= 36.0f && x < 796.0f)
             group = std::clamp(static_cast<int>((x - 36.0f) / 76.0f) + 1, 1, 10);
-        if (group >= 0) {
-            if (f.alphabetGroup != group || f.sortMode != 0) {
-                f.sortMode = 0;
-                f.alphabetGroup = group;
-                p.RefreshCatalog();
-                p.SyncCurrentSongModules();
-                f.selectionElapsed = 0;
-                f.selectionDirection = 0;
-            }
-            return 2;
-        }
+        if (group >= 0) hit={Kind::Category,group,1};
+    }
+    if (!p.menuInput.Activate(f,hit)) {
+        if(hit.kind==Kind::CustomOption && hit.index>=1000) MenuAction(8);
+        return hit.kind==Kind::None ? 0 : 2;
     }
     switch (hit.kind) {
     case Kind::Favorite:
@@ -1013,19 +1033,17 @@ int GameRuntime::MenuTouch(float x, float y) {
         p.RefreshCatalog(); f.animElapsed = 0;
         p.RefreshAlternate();
         return 3;
-    case Kind::OptionPage:
-        f.optionCursor = (f.optionCursor >= 7) ? 0 : 7;
-        f.selectionElapsed = 0;
-        return 4;
     case Kind::Option:
-        if (f.optionCursor != hit.index) { f.optionCursor = hit.index; f.selectionElapsed = 0; return 2; }
-        if (hit.direction != 0) { MenuAction(hit.direction < 0 ? 2 : 3); return 4; }
-        return 0;
-    case Kind::CustomOption:
-        if (f.customCursor != hit.index) { f.customCursor = hit.index; f.selectionElapsed = 0; return 2; }
-        if (hit.index == 5) { MenuAction(4); return 5; }
-        if (hit.direction != 0) { MenuAction(hit.direction < 0 ? 2 : 3); return 4; }
-        return 0;
+        f.optionCursor = hit.index;
+        f.selectionElapsed = 0;
+        MenuAction(hit.direction < 0 ? 2 : 3);
+        return 4;
+    case Kind::CustomOption: {
+        int action=p.custom.Tap(f,hit);
+        if(action>=0) MenuAction(action);
+        else if(f.soundCategory) MenuAction(8);
+        return 4;
+    }
     case Kind::Sort: MenuAction(6); return 4;
     default: break;
     }
@@ -1085,6 +1103,7 @@ void GameRuntime::Update(double time, double dt) {
         const double clamped = std::clamp(dt, 0.0, 0.1);
         impl_->frontend.animElapsed += clamped;
         impl_->frontend.selectionElapsed += clamped;
+        impl_->menuInput.Update(impl_->frontend,clamped);
         const float targetOpen = (impl_->frontend.mode == PortableDsc::FrontendMode::SongSelect && impl_->frontend.modifiersOpen) ? 1.0f : 0.0f;
         const float step = static_cast<float>(clamped) * 5.5f;
         if (impl_->frontend.modifiersOpenAnim < targetOpen) impl_->frontend.modifiersOpenAnim = std::min(targetOpen, impl_->frontend.modifiersOpenAnim + step);
@@ -1108,6 +1127,7 @@ float GameRuntime::SeVolume() const {
     return std::clamp(impl_->frontend.settings.seVolume / 100.0f, 0.0f, 1.0f);
 }
 void GameRuntime::SetHitSoundNames(std::vector<std::string> names) {
+    impl_->custom.banks[0]=names;
     impl_->hitSoundNames = std::move(names);
     if (impl_->hitSoundNames.empty())
         impl_->frontend.settings.hitSoundIndex = 0;
@@ -1116,7 +1136,26 @@ void GameRuntime::SetHitSoundNames(std::vector<std::string> names) {
             impl_->frontend.settings.hitSoundIndex, 0,
             static_cast<int>(impl_->hitSoundNames.size()) - 1);
 }
+void GameRuntime::SetSlideNames(std::vector<std::string> slides,std::vector<std::string> chains) {
+    impl_->custom.banks[1]=std::move(slides);
+    impl_->custom.banks[2]=std::move(chains);
+    impl_->custom.Labels(impl_->frontend);
+}
+int GameRuntime::SlideIndex() const { return impl_->frontend.settings.slideSoundIndex; }
+int GameRuntime::ChainIndex() const { return impl_->frontend.settings.chainSlideSoundIndex; }
+bool GameRuntime::TakePreview(PortableDsc::SoundEvent& event) {
+    auto& c=impl_->custom;
+    if(!c.previewChanged) return false;
+    c.previewChanged=false;
+    event={};
+    event.type=PortableDsc::SoundEventType::Preview;
+    if(c.previewCategory>0 && c.previewId>=0)
+        event.oneShotName=c.banks[c.previewCategory-1][c.previewId];
+    return true;
+}
 int GameRuntime::HitSoundIndex() const { return impl_->frontend.settings.hitSoundIndex; }
+int GameRuntime::SoundTheme() const { return impl_->frontend.settings.soundTheme; }
+int GameRuntime::FpsLimit() const { return impl_->frontend.settings.fpsLimit; }
 int GameRuntime::VideoScaling() const { return impl_->frontend.videoScaling; }
 bool GameRuntime::Using3DPv() const {
     return impl_->game != nullptr && !impl_->loadingScreen &&
@@ -1127,9 +1166,9 @@ bool GameRuntime::WillPlay3DPv(const SongChoice& song, bool allowCrossRootFallba
     auto& p = *impl_;
     if (!p.frontend.enable3d || song.pvId < 0) return false;
     const auto romRoots = p.CollectRomRoots(song.artworkRoot);
+    PortableDsc::SetGlobalModRoots(romRoots);
     p.pv3d.SetRomRoots(romRoots);
-    const bool ownRootOnly = !song.video.empty() && !allowCrossRootFallback;
-    return p.pv3d.Has3DPv(song.pvId, song.artworkRoot, ownRootOnly);
+    return p.pv3d.Has3DPv(song.pvId, song.artworkRoot, false);
 }
 void GameRuntime::SetExternalVideoActive(bool active) {
     impl_->externalVideoActive = active;
@@ -1179,6 +1218,7 @@ void GameRuntime::Draw(bool drawBackground) {
     if (p.game && p.game->Frame().resultMenu.active && p.pv3d.IsLoaded()) {
         // Free heavy 3D PV GPU/CPU resources immediately on Result screen to stay well under iOS Jetsam!
         p.pv3d.UnloadPV();
+        p.pv3dAttempted = false;
     }
     if (p.game && !p.game->Frame().resultMenu.active) {
         if (!p.pv3dAttempted) {
@@ -1251,6 +1291,8 @@ void GameRuntime::Draw(bool drawBackground) {
             }
         }
         if (!frontendMode && p.frontend.enable3d && p.pv3d.IsLoaded()) {
+            p.pv3d.SetAntiAliasing(p.frontend.settings.antiAliasing);
+            p.pv3d.SetMegaMix(p.frontend.settings.megaMix);
             p.pv3d.RenderAtSongTime(p.game->PlaybackTime()+p.pv3dSongOffset,p.width,p.height);
             p.backend->SetViewport(p.width,p.height);
             rendered3d = true;
@@ -1316,6 +1358,14 @@ void GameRuntime::Stop() {
     impl_->SyncCurrentSongModules();
 }
 void GameRuntime::Press(int id, int flags, double time, uint16_t classicMask) {
+    if(impl_->game && id>=40000 && id<=40007) {
+        PortableDsc::ButtonFlags bf=0;
+        PortableDsc::SlidePosition sp {};
+        u16 cm=0;
+        if(PortableDsc::ResolveTriggerBind(impl_->game->Settings().padButtons[id-40000],bf,sp,cm,id<40004))
+            impl_->game->Press({id,bf,sp,cm},time);
+        return;
+    }
     if (impl_->game) impl_->game->Press(
         {id, static_cast<u8>(flags), PortableDsc::SlidePosition::None, classicMask}, time);
 }

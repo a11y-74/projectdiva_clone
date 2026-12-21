@@ -71,6 +71,7 @@ namespace Comfy::PortableDsc
         ChainFadeOut,
         SliderTouch,
         OneShot,
+        Preview, // Replaces the menu preview. Empty name stops it.
     };
 
     // Every audio trigger from PlayTestCore, in the exact order the source
@@ -238,6 +239,12 @@ namespace Comfy::PortableDsc
 
     struct PauseSettings
     {
+        i32 soundTheme = 0;
+        i32 fpsLimit = 0;
+        i32 antiAliasing = 0; // Auto, Off, FXAA, MLAA
+        bool fullscreen = false;
+        inline static constexpr int fpsOptions[] = {0,30,45,60,75,90,120,144,165,240};
+        bool megaMix = false;
         i32 bgmVolume = 100;         // 0..100
         i32 buttonVolume = 100;      // 0..100
         i32 hitSoundIndex = 0;
@@ -255,6 +262,10 @@ namespace Comfy::PortableDsc
         UiLanguage language = UiLanguage::English;
         i32 timingCommonMs = 0;      // -50..+50
         i32 timingSongMs = 0;        // -50..+50
+        TriggerBind padButtons[8] = {
+            TriggerBind::Triangle, TriggerBind::Square, TriggerBind::Cross, TriggerBind::Circle,
+            TriggerBind::Triangle, TriggerBind::Square, TriggerBind::Cross, TriggerBind::Circle
+        };
         TriggerBind bindL1 = TriggerBind::SlideLeft;
         TriggerBind bindR1 = TriggerBind::SlideRight;
         TriggerBind bindL2 = TriggerBind::Quad;
@@ -270,14 +281,13 @@ namespace Comfy::PortableDsc
         bool noFail = false;
     };
 
-    enum class ResultMenuItem : u8 { Next, Retry, Back, Count };
+    enum class ResultMenuItem : u8 { Retry, Back, Count };
 
     struct RenderResultMenu
     {
         bool active = false;
         bool failed = false;
         bool cleared = false;
-        bool allowNext = true;
         i32 cursor = 0;
         double animElapsed = 0.0;
         std::string songTitle;

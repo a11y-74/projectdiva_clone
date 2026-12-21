@@ -73,11 +73,13 @@ class MainActivity : Activity() {
     private external fun gameTouchUp(pointerId: Int, time: Double)
     private external fun gameTouchCancel(time: Double)
     private external fun gameTakeExit(): Int
+    private external fun prepareSoundMods(root: String)
     private external fun openSongPack(root: String, sharedMedia: Boolean): Boolean
     private external fun menuScreen(): Int
     private external fun menuMainCursor(): Int
     private external fun menuVolumes(): IntArray
     private external fun menuVideoScaling(): Int
+    private external fun menuPresentation(): Int
     private external fun menuCaptureSafeAudio(): Boolean
     private external fun menuUpdate(delta: Double)
     private external fun menuInput(action: Int)
@@ -124,7 +126,7 @@ class MainActivity : Activity() {
     private var videoWarmupStartedAt = 0L
     private var lastVideoSync = 0L
     private var largeVideoDriftCount = 0
-    private var lastRenderRequestNanos = 0L
+    private var nextRenderNanos = 0L
     private var lastFrameTime = Double.NaN
     private var frameLoopActive = false
     private var lastUiFrameNanos = 0L
@@ -222,14 +224,23 @@ class MainActivity : Activity() {
                     touchOverlay.invalidate()
                 }
             }
-            updateMenuAudio()
+            val presentation = menuPresentation()
+            updateMenuAudio(presentation and 3)
             val overlayMode = if (menuScreen() == 4) 4 + gameMenuActive() else menuScreen()
             if (overlayMode != lastOverlayMode) {
                 lastOverlayMode = overlayMode
                 touchOverlay.invalidate()
             }
-            lastRenderRequestNanos = frameTimeNanos
-            glView.requestRender()
+            val cap = presentation ushr 2
+            val step = if (cap > 0) 1_000_000_000L / cap else 0L
+            if (step == 0L || frameTimeNanos + 500_000L >= nextRenderNanos || nextRenderNanos - frameTimeNanos > step) {
+                nextRenderNanos = when {
+                    step == 0L -> 0L
+                    frameTimeNanos - nextRenderNanos > step || nextRenderNanos - frameTimeNanos > step -> frameTimeNanos + step
+                    else -> nextRenderNanos + step
+                }
+                glView.requestRender()
+            }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -439,6 +450,7 @@ class MainActivity : Activity() {
             try {
                 File(cacheDir, "usm").listFiles()?.filter { it.name.startsWith("smoke-") }
                     ?.forEach { it.delete() }
+                prepareSoundMods(rom.absolutePath)
                 buttonSounds = ButtonSoundPlayer(this, true)
                 check(hasGameAssets()) { getString(R.string.assets_missing) }
                 if (packageName == "org.comfy.port.latency512") {
@@ -536,7 +548,7 @@ class MainActivity : Activity() {
     }
 
     private fun songMediaUri(path: String): String {
-        if (packageName != "org.comfy.port.latency512") {
+        if (packageName != "org.comfy.port.latency512" || File(path).isFile) {
             return path.takeIf { File(it).isFile }?.let { File(it).toURI().toString() } ?: ""
         }
         val root = File(getExternalFilesDir(null), "rom").canonicalFile
@@ -594,15 +606,19 @@ class MainActivity : Activity() {
             touchOverlay.message = ""
             return
         }
+        buttonSounds.installSong(0L)
         val loader = thread(name = "ComfySongDecode") {
             var song = 0L
             try {
                 val uri = android.net.Uri.parse(audio)
-                val data = if (uri.scheme == "asset")
-                    assets.open(uri.path!!.trimStart('/')).use { it.readBytes() }
-                else contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error(getString(R.string.audio_open_failed, audio))
-                song = buttonSounds.decodeSong(data)
+                if (uri.scheme == "file") song = buttonSounds.decodeLocalSong(uri)
+                if (song == 0L) {
+                    val data = if (uri.scheme == "asset")
+                        assets.open(uri.path!!.trimStart('/')).use { it.readBytes() }
+                    else contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error(getString(R.string.audio_open_failed, audio))
+                    song = buttonSounds.decodeSong(data)
+                }
                 val preparedVideo = if (video.endsWith(".usm", true)) {
                     val videoUri = android.net.Uri.parse(video)
                     val size = if (videoUri.scheme == "file")
@@ -692,15 +708,17 @@ class MainActivity : Activity() {
         return ""
     }
 
-    private fun updateMenuAudio() {
+    private fun updateMenuAudio(theme: Int) {
         val screen = menuScreen()
         val inResult = (screen == 4 && gameMenuActive() == 2)
         if (inResult) {
             previewCandidate = ""
-            val targetResultTrack = if (gameResultFailed())
-                externalAssetAudioUri("result_fail_bgm.mp3")
-            else
-                externalAssetAudioUri("result_bgm.mp3")
+            val targetResultTrack = when (theme) {
+                1 -> "asset:///music/shine.mp3"
+                2 -> "asset:///music/doitagain.mp3"
+                else -> if (gameResultFailed()) externalAssetAudioUri("result_fail_bgm.mp3")
+                        else externalAssetAudioUri("result_bgm.mp3")
+            }
             if (targetResultTrack.isNotEmpty() && lastPreviewPath != targetResultTrack) {
                 lastPreviewPath = targetResultTrack
                 menuAudio.setMediaItem(MediaItem.fromUri(lastPreviewPath))
@@ -717,7 +735,11 @@ class MainActivity : Activity() {
                 if (menuAudio.playWhenReady) menuAudio.pause()
                 return
             }
-            val targetMenuTrack = externalAssetAudioUri("menu_vox.mp3", "menu_vox_ipad.mp3")
+            val targetMenuTrack = when (theme) {
+                1 -> "asset:///music/ironia.mp3"
+                2 -> "asset:///music/deadheat.mp3"
+                else -> externalAssetAudioUri("menu_vox.mp3", "menu_vox_ipad.mp3")
+            }
             if (targetMenuTrack.isEmpty()) return
             if (lastPreviewPath != targetMenuTrack) {
                 lastPreviewPath = targetMenuTrack
@@ -1386,7 +1408,7 @@ class MainActivity : Activity() {
                 if (gameTouchDown(id, sx / w, sy / h, hitTime(event.eventTime))) {
                     applyCommands()
                     flushSounds()
-                    glView.requestRender()
+                    if (nextRenderNanos == 0L) glView.requestRender()
                 }
             } else if (action == MotionEvent.ACTION_MOVE && menuScreen() == 2 && menuDragPointerId >= 0) {
                 val pIdx = event.findPointerIndex(menuDragPointerId)
@@ -1400,7 +1422,7 @@ class MainActivity : Activity() {
                         scrollSongs(step)
                         menuDragAccumY -= if (menuDragAccumY < 0f) -stepPx else stepPx
                         menuDragScrolled = true
-                        glView.requestRender()
+                        if (nextRenderNanos == 0L) glView.requestRender()
                     }
                 }
             } else if (action == MotionEvent.ACTION_MOVE && menuScreen() == 4) {
@@ -1424,7 +1446,7 @@ class MainActivity : Activity() {
                 }
                 if (origin != null && menuScreen() != 4) {
                     if (wasDragged) {
-                        glView.requestRender()
+                        if (nextRenderNanos == 0L) glView.requestRender()
                         return true
                     }
                     val (x, y) = screenToAdaptiveWorld(event.getX(index), event.getY(index))
@@ -1448,7 +1470,7 @@ class MainActivity : Activity() {
                         }
                     }
                     syncVolumes()
-                    glView.requestRender()
+                    if (nextRenderNanos == 0L) glView.requestRender()
                 } else if (menuScreen() == 4) {
                     gameTouchUp(id, hitTime(event.eventTime))
                     flushSounds()

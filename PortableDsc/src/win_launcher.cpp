@@ -8,6 +8,8 @@
 #include "PortableRenderSession.h"
 #include "RecordStore.h"
 #include "SettingsStore.h"
+#include <thread>
+#include <chrono>
 #include "ModSongPack.h"
 #include "PortablePath.h"
 #include "Database/Game/GmPvListDB.h"
@@ -289,7 +291,27 @@ namespace
 			return renderHeights[(index + count + (dir < 0 ? -1 : 1)) % count];
 		}
 
-		void ApplyWindowSize(int dir) {
+		WINDOWPLACEMENT savedPlacement {sizeof(WINDOWPLACEMENT)};
+        bool borderless=false;
+        void SetFullscreen(bool enable) {
+            if(!hwnd || borderless==enable) return;
+            if(enable) {
+                MONITORINFO monitor {sizeof(MONITORINFO)};
+                if(!GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor) ||
+                   !GetWindowPlacement(hwnd,&savedPlacement)) return;
+                const auto& r=monitor.rcMonitor;
+                SetWindowLongPtrW(hwnd,GWL_STYLE,(GetWindowLongPtrW(hwnd,GWL_STYLE)&~WS_OVERLAPPEDWINDOW)|WS_POPUP);
+                SetWindowPos(hwnd,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_FRAMECHANGED|SWP_NOACTIVATE);
+            } else {
+                SetWindowLongPtrW(hwnd,GWL_STYLE,(GetWindowLongPtrW(hwnd,GWL_STYLE)&~WS_POPUP)|WS_OVERLAPPEDWINDOW);
+                SetWindowPlacement(hwnd,&savedPlacement);
+                SetWindowPos(hwnd,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+            }
+            borderless=enable;
+        }
+
+        void ApplyWindowSize(int dir) {
+            if(borderless) { globalSettings.fullscreen=false; SetFullscreen(false); }
 			MONITORINFO monitor { sizeof(MONITORINFO) };
 			if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return;
 			const RECT work = monitor.rcWork;
@@ -339,14 +361,13 @@ namespace
 		int mouseSlideId = -1;
 		bool mouseTouchSwipeActive = false;
 		float touchDragLastX = 0.0f;
-		double lastPauseTapWall = -10.0;
 		bool songDragActive = false;
 		bool songDragMoved = false;
 		float songDragLastY = 0.0f;
 		float songDragAccumY = 0.0f;
 		vec2 songDragDownWorld {};
 
-		enum class AppScreen : u8 { Title, MainMenu, SongSelect, Options, Loading, Playing, Customization };
+		enum class AppScreen : u8 { Title, MainMenu, SongSelect, Options, Loading, Playing, Customization, ModuleSelect };
 		struct CatalogSong
 		{
 			struct Variant {
@@ -367,6 +388,9 @@ namespace
 			double previewDuration = 25.0;
 			bool isBaseGamePack = false;
 			bool allow3dPv = false;
+			int performerCount = 1;
+			std::array<std::string, 3> performerChara { "MIK", "", "" };
+			std::array<int, 3> performerCostume { 1, 1, 1 };
 		};
 		AppScreen appScreen = AppScreen::Title;
 		AppScreen optionsReturnScreen = AppScreen::MainMenu;
@@ -376,10 +400,132 @@ namespace
 		i32 titleCursor = 0;
 		i32 mainMenuCursor = 0;
 		i32 songCursor = 0;
-		i32 optionCursor = 0;
+		i32 optionCursor = OptionMenu::Sound;
 		i32 customCursor = 0;
+        int customPage = 0, soundCategory = 0, soundCursor = 0;
+        std::vector<std::string> SoundChoices(int category) const {
+            if (category == 1) return devRomSfx.buttonNames;
+            if (category == 2) return devRomSfx.slideNames;
+            std::vector<std::string> names;
+            for (const auto& n : devRomSfx.chainSlideNames) names.push_back(n[0]);
+            return names;
+        }
+        int& SoundIndex(int category) {
+            return category == 1 ? globalSettings.hitSoundIndex : category == 2 ? globalSettings.slideSoundIndex : globalSettings.chainSlideSoundIndex;
+        }
+        // The ROM tables are sparse. Keep saved IDs independent of visible list positions.
+        std::vector<int> soundIds;
+        std::vector<std::string> soundRows;
+        void BuildSoundRows(int category) {
+            soundRows.clear();
+            soundIds.clear();
+            const auto choices = SoundChoices(category);
+            soundCursor = 0;
+            for (int id=0; id<int(choices.size()); ++id) {
+                if (choices[id].empty()) continue;
+                if (id==SoundIndex(category)) soundCursor=int(soundRows.size());
+                soundIds.push_back(id);
+                soundRows.push_back(id==0 ? "Default ("+choices[id]+")" : choices[id]);
+            }
+        }
+        void PreviewSound(std::string name = {}) {
+            audioEngine.TriggerSound({SoundEventType::Preview, ChainSoundSlot::Left, 0, 1.f, 0., name},WallSeconds());
+        }
+        void OpenSoundList(int category) {
+            PreviewSound();
+            customCursor = category-1;
+            soundCategory = category;
+            BuildSoundRows(category);
+            SelectSound(soundCursor,false);
+        }
+        void SelectSound(int index, bool commit = true) {
+            if (index<0 || index>=int(soundIds.size())) return;
+            soundCursor = index;
+            const int id=soundIds[index];
+            if (commit) {
+                SoundIndex(soundCategory)=id;
+                ApplyCustomization();
+                SaveSettings();
+            }
+            PreviewSound(SoundChoices(soundCategory)[id]);
+        }
+        void MoveSound(int delta) {
+            if (!soundRows.empty()) SelectSound(std::clamp(soundCursor+delta,0,int(soundRows.size())-1),false);
+        }
+        void LoadImportedSounds() {
+            for (int category=1; category<=3; ++category) {
+                const auto folder = ExeDir() / "assets" / "custom_sfx" / std::to_string(category);
+                std::error_code ec;
+                std::vector<fs::path> paths;
+                for (fs::directory_iterator it(folder,ec), end; !ec && it!=end; it.increment(ec))
+                    if (it->path().extension()==L".wav" || it->path().extension()==L".WAV") paths.push_back(it->path());
+                std::sort(paths.begin(), paths.end());
+                for (const auto& path : paths) RegisterImportedSound(category,path);
+            }
+        }
+        bool RegisterImportedSound(int category, const fs::path& path) {
+            const std::string name = "Custom " + PathToUtf8(path.stem());
+            std::ifstream in(path,std::ios::binary);
+            std::vector<u8> bytes((std::istreambuf_iterator<char>(in)), {});
+            if (!audioEngine.LoadCustomWav(buttonAudio,name,bytes)) return false;
+            auto choices = SoundChoices(category);
+            if (std::find(choices.begin(),choices.end(),name)!=choices.end()) return true;
+            if (category==1) devRomSfx.buttonNames.push_back(name);
+            else if (category==2) devRomSfx.slideNames.push_back(name);
+            else devRomSfx.chainSlideNames.push_back({name,name,name,name});
+            return true;
+        }
+        void ImportSound() {
+            PreviewSound();
+            wchar_t file[MAX_PATH] = {};
+            OPENFILENAMEW ofn {};
+            ofn.lStructSize=sizeof(ofn); ofn.hwndOwner=hwnd;
+            ofn.lpstrFilter=L"WAV audio (*.wav)\0*.wav\0\0";
+            ofn.lpstrFile=file; ofn.nMaxFile=MAX_PATH;
+            ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+            if (!GetOpenFileNameW(&ofn)) return;
+            const auto dir = ExeDir()/"assets"/"custom_sfx"/std::to_string(soundCategory);
+            std::error_code ec;
+            fs::create_directories(dir,ec);
+            const auto dest = dir / (std::to_wstring(std::chrono::system_clock::now().time_since_epoch().count()) + L"_" + fs::path(file).stem().wstring() + L".wav");
+            if (!fs::copy_file(file,dest,ec) || !RegisterImportedSound(soundCategory,dest)) {
+                if (!ec) fs::remove(dest,ec);
+                MessageBoxW(hwnd,L"Unable to import WAV audio.",L"Import SFX",MB_OK|MB_ICONWARNING);
+                return;
+            }
+            BuildSoundRows(soundCategory);
+            SelectSound(int(soundRows.size())-1);
+        }
 		double frontendAnimElapsed = 0.0;
 		double frontendSelectionElapsed = 0.0;
+        int motionPage = -1, motionGroup = -1;
+        float modulePosition = 0, revealTime = 0;
+        std::array<float,14> customFocus {};
+        std::array<float,3> fxFocus {};
+
+        void UpdateMenuMotion(double dt)
+        {
+            // Exponential easing keeps the current position when the target changes mid-scroll.
+            const float follow = float(1.0 - std::exp(-22.0 * dt));
+            if (appScreen == AppScreen::ModuleSelect) {
+                const int group = moduleCharaFilter + 8 * modulePerformerSlot;
+                if (group != motionGroup || std::abs(modulePosition-moduleCursor)>6)
+                    modulePosition = float(moduleCursor);
+                motionGroup = group;
+                modulePosition += (moduleCursor-modulePosition)*follow;
+            } else motionGroup = -1;
+            if (appScreen != AppScreen::Customization) { motionPage=-1; return; }
+            const int page = (soundCategory ? soundCursor/7*1000 : 0) + customPage*100 + soundCategory*10 + (customPage==2 && customCursor>=6);
+            if (motionPage != page) {
+                motionPage = page;
+                revealTime = 0;
+                customFocus.fill(0);
+            }
+            revealTime = std::min(1.f,revealTime+float(dt)/.21f);
+            const int focus = soundCategory ? soundCursor%7 : customCursor;
+            for(int n=0;n<14;n++) customFocus[n] += ((focus==n?1.f:0.f)-customFocus[n])*follow;
+            for(int n=0;n<3;n++) fxFocus[n] += ((customPage==1 && customCursor==n?1.f:0.f)-fxFocus[n])*follow;
+        }
 		i32 frontendSelectionDirection = 0;
 		bool frontendExiting = false;
 		double frontendExitElapsed = 0.0, frontendExitDuration = 0.0;
@@ -420,6 +566,18 @@ namespace
 		RecordStore recordStore { "records.tsv" };
 		FavoriteStore favoriteStore { "favorites.txt" };
 		SettingsStore settingsStore { "settings.cfg" };
+		SongModuleStore songModuleStore { "song_modules.tsv" };
+		std::vector<ModuleUiEntry> moduleCatalog;
+		std::vector<i32> filteredModuleIndices;
+		i32 moduleCharaFilter = 0;
+		i32 modulePerformerSlot = 0;
+		i32 moduleCursor = 0;
+		i32 modulePerformerCount = 1;
+		std::string moduleSongTitle;
+		std::array<ModuleUiSlot, 6> selectedModules {};
+		std::array<ModuleUiSlot, 6> recommendedModules {};
+		std::array<bool, 6> moduleCustomFlags {};
+		std::vector<std::string> moduleRomRoots;
 		double lastFrameWall = 0.0;
 		bool resultRecorded = false;
 
@@ -523,6 +681,144 @@ namespace
 			{
 				songCursor = 0;
 			}
+			SyncCurrentSongModules();
+		}
+
+		std::vector<std::string> CollectModuleRomRoots(const std::string& songRoot) const
+		{
+			std::vector<std::string> roots;
+			auto addUnique = [&](const std::string& r) {
+				if (!r.empty() && std::find(roots.begin(), roots.end(), r) == roots.end())
+					roots.push_back(r);
+			};
+			addUnique(songRoot);
+			for (const auto& r : modRoots) addUnique(r);
+			return roots;
+		}
+
+		void RebuildFilteredModules()
+		{
+			filteredModuleIndices.clear();
+			static constexpr const char* kCharaCodes[8] = { "", "MIK", "RIN", "LEN", "LUK", "KAI", "MEI", "EXTRA" };
+			const int flt = std::clamp(moduleCharaFilter, 0, 7);
+			for (i32 i = 0; i < static_cast<i32>(moduleCatalog.size()); ++i)
+			{
+				const auto& ch = moduleCatalog[i].chara;
+				bool ok = (flt == 0);
+				if (flt >= 1 && flt <= 6) ok = (ch == kCharaCodes[flt]);
+				else if (flt == 7) ok = (ch != "MIK" && ch != "RIN" && ch != "LEN" && ch != "LUK" && ch != "KAI" && ch != "MEI");
+				if (ok) filteredModuleIndices.push_back(i);
+			}
+			const int total = 1 + static_cast<int>(filteredModuleIndices.size());
+			moduleCursor = std::clamp(moduleCursor, 0, std::max(0, total - 1));
+		}
+
+		void EnsureModuleCatalogLoaded()
+		{
+			if (!moduleCatalog.empty()) return;
+			const std::string curRoot = (songCursor >= 0 && songCursor < static_cast<i32>(catalog.size()))
+				? catalog[songCursor].ui.artworkRoot : std::string();
+			const auto roots = CollectModuleRomRoots(curRoot);
+			moduleRomRoots = roots;
+			const auto loaded = Comfy::Diva3D::Diva3DPvPlayer::LoadModuleCatalog(roots);
+			moduleCatalog.clear();
+			moduleCatalog.reserve(loaded.size());
+			for (const auto& m : loaded)
+				moduleCatalog.push_back({ m.id, m.cosId, m.chara, m.name });
+			RebuildFilteredModules();
+		}
+
+		ModuleUiSlot ResolveRecommendedSlot(const std::string& rawChara, int cosId) const
+		{
+			ModuleUiSlot out {};
+			out.chara = rawChara.empty() ? "MIK" : rawChara;
+			out.cosId = std::max(1, cosId);
+			for (const auto& m : moduleCatalog)
+				if (m.chara == out.chara && m.cosId == out.cosId)
+				{ out.moduleId = m.id; out.name = m.name; return out; }
+			for (const auto& m : moduleCatalog)
+				if (m.chara == out.chara && m.cosId == 1)
+				{ out.moduleId = m.id; out.name = m.name; return out; }
+			out.name = out.chara + " Recommended";
+			return out;
+		}
+
+		void SyncCurrentSongModules()
+		{
+			EnsureModuleCatalogLoaded();
+			selectedModules = {};
+			recommendedModules = {};
+			moduleCustomFlags = {};
+			modulePerformerCount = 1;
+			const CatalogSong* song = (songCursor >= 0 && songCursor < static_cast<i32>(catalog.size()))
+				? &catalog[songCursor] : nullptr;
+			moduleSongTitle = song ? song->ui.displayTitle : std::string();
+			if (!song) return;
+			modulePerformerCount = std::clamp(song->performerCount, 1, 3);
+			const auto* saved = songModuleStore.Find(song->ui.pvId, song->ui.artworkRoot);
+			for (int s = 0; s < modulePerformerCount; ++s)
+			{
+				recommendedModules[s] = ResolveRecommendedSlot(song->performerChara[s], song->performerCostume[s]);
+				if (saved && (*saved)[s].cosId > 0 && !(*saved)[s].chara.empty())
+				{
+					const auto& ov = (*saved)[s];
+					selectedModules[s] = { ov.chara, ov.cosId, ov.moduleId, ov.name };
+					moduleCustomFlags[s] = true;
+				}
+				else
+				{
+					selectedModules[s] = recommendedModules[s];
+					moduleCustomFlags[s] = false;
+				}
+			}
+			if (modulePerformerSlot >= modulePerformerCount)
+				modulePerformerSlot = 0;
+		}
+
+		void SyncModuleCursorToSlot()
+		{
+			const int slot = std::clamp(modulePerformerSlot, 0, std::max(0, modulePerformerCount - 1));
+			if (!moduleCustomFlags[slot]) { moduleCursor = 0; return; }
+			const auto& eq = selectedModules[slot];
+			for (size_t i = 0; i < filteredModuleIndices.size(); ++i)
+			{
+				const auto& m = moduleCatalog[filteredModuleIndices[i]];
+				if (m.chara == eq.chara && m.cosId == eq.cosId) { moduleCursor = static_cast<i32>(i + 1); return; }
+			}
+			moduleCursor = 0;
+		}
+
+		void EquipHighlightedModule()
+		{
+			const int slot = std::clamp(modulePerformerSlot, 0, 2);
+			const CatalogSong* song = (songCursor >= 0 && songCursor < static_cast<i32>(catalog.size()))
+				? &catalog[songCursor] : nullptr;
+			if (moduleCursor <= 0 || (moduleCursor - 1) >= static_cast<int>(filteredModuleIndices.size()))
+			{
+				selectedModules[slot] = recommendedModules[slot];
+				moduleCustomFlags[slot] = false;
+				if (song) songModuleStore.SetSlot(song->ui.pvId, song->ui.artworkRoot, slot, {});
+			}
+			else
+			{
+				const auto& m = moduleCatalog[filteredModuleIndices[moduleCursor - 1]];
+				selectedModules[slot] = { m.chara, m.cosId, m.id, m.name };
+				moduleCustomFlags[slot] = true;
+				if (song) songModuleStore.SetSlot(song->ui.pvId, song->ui.artworkRoot, slot, { m.chara, m.cosId, m.id, m.name });
+			}
+		}
+
+		void OpenModuleSelect()
+		{
+			if (catalog.empty()) return;
+			SyncCurrentSongModules();
+			const std::string& ch = selectedModules[std::clamp(modulePerformerSlot, 0, 2)].chara;
+			moduleCharaFilter = (ch == "MIK") ? 1 : (ch == "RIN") ? 2 : (ch == "LEN") ? 3
+				: (ch == "LUK") ? 4 : (ch == "KAI") ? 5 : (ch == "MEI") ? 6 : 0;
+			RebuildFilteredModules();
+			SyncModuleCursorToSlot();
+			TriggerUiSfx("se_ft_sys_enter_01");
+			EnterScreen(AppScreen::ModuleSelect);
 		}
 
 		void SortCatalog()
@@ -689,6 +985,26 @@ namespace
 			}
 			catalog = std::move(grouped);
 			if (modRoots.size()==1 && fs::is_regular_file(PathFromUtf8(modRoots.front()) / "stage_data.bin",ec)) catalog.clear();
+			auto sameFileOrPath = [&](const std::string& a, const std::string& b) -> bool {
+				if (a.empty() || b.empty()) return false;
+				if (a == b) return true;
+				std::error_code eqEc;
+				const auto pa = PathFromUtf8(a), pb = PathFromUtf8(b);
+				if (fs::equivalent(pa, pb, eqEc) && !eqEc) return true;
+				return false;
+			};
+			auto applyMetadataPatch = [&](CatalogSong& row, const ModSong& patch) {
+				if (!patch.title.empty()) row.titleJapanese = patch.title;
+				if (!patch.titleEnglish.empty()) row.titleEnglish = patch.titleEnglish;
+				if (!patch.defaultVocalName.empty()) row.defaultVocalName = patch.defaultVocalName;
+				if (!patch.defaultVocalNameEnglish.empty()) row.defaultVocalNameEnglish = patch.defaultVocalNameEnglish;
+				if (patch.previewStart >= 0.0) row.previewStart = patch.previewStart;
+				if (!patch.lyrics.empty()) row.lyrics = patch.lyrics;
+				if (!patch.lyricsEnglish.empty()) row.lyricsEnglish = patch.lyricsEnglish;
+				row.ui.displayTitle = uiLanguage == UiLanguage::English && !row.titleEnglish.empty()
+					? row.titleEnglish : row.titleJapanese;
+			};
+			std::vector<ModSong> metadataPatches;
 			// Mount song packs without erasing conflicting PV IDs across different packs:
 			// official rom_steam songs and third-party mod songs that reuse the same PV ID both remain playable,
 			// with isolated artworkRoot, records, favorites, and 3D PV eligibility!
@@ -700,11 +1016,40 @@ namespace
 					continue;
 				}
 				for (const auto& song : songs) {
+					bool hasAnyChartFile = false;
+					for (int d = 0; d < 5; ++d) {
+						if (song.charts[d].enabled && fs::is_regular_file(PathFromUtf8(song.charts[d].path), ec)) {
+							hasAnyChartFile = true;
+							break;
+						}
+					}
+					if (!hasAnyChartFile) {
+						metadataPatches.push_back(song);
+						continue;
+					}
 					const std::string packRoot = !song.romRoot.empty() ? song.romRoot : root;
+					// If this song points to the exact same chart file as an already-loaded song with the same PV ID
+					// (e.g. a full copied pv_db.txt translation patch mod), merge metadata in-place without replacing
+					// the base pack's artworkRoot or isBaseGamePack flag!
+					bool mergedIntoExisting = false;
+					for (auto& row : catalog) {
+						if (row.ui.pvId != song.id) continue;
+						if (sameFileOrPath(row.ui.artworkRoot, packRoot)) continue;
+						for (int d = 0; d < 5; ++d) {
+							if (song.charts[d].enabled && row.ui.availableDifficulties[d] &&
+								sameFileOrPath(row.variants[d].chart, song.charts[d].path)) {
+								applyMetadataPatch(row, song);
+								mergedIntoExisting = true;
+								break;
+							}
+						}
+					}
+					if (mergedIntoExisting)
+						continue;
 					catalog.erase(std::remove_if(catalog.begin(), catalog.end(),
 						[&](const auto& row) {
 							if (row.ui.pvId != song.id) return false;
-							if (row.ui.artworkRoot == packRoot) return true;
+							if (sameFileOrPath(row.ui.artworkRoot, packRoot)) return true;
 							// Replace loose default single-file charts only when official base pack supplies the same PV
 							if (song.isBaseGamePack && row.ui.artworkRoot.empty()) return true;
 							return false;
@@ -729,6 +1074,9 @@ namespace
 					item.ui.displayTitle = uiLanguage == UiLanguage::English && !song.titleEnglish.empty() ? song.titleEnglish : song.title;
 					item.lyrics = song.lyrics;
 					item.lyricsEnglish = song.lyricsEnglish;
+					item.performerCount = std::clamp(song.performerCount, 1, 3);
+					item.performerChara = song.performerChara;
+					item.performerCostume = song.performerCostume;
 					for (int d = 0; d < 5; ++d) {
 						const auto& chart = song.charts[d];
 						if (!chart.enabled || !fs::is_regular_file(PathFromUtf8(chart.path), ec)) continue;
@@ -749,6 +1097,14 @@ namespace
 					}
 					if (std::any_of(item.ui.availableDifficulties.begin(), item.ui.availableDifficulties.end(), [](bool a) { return a; }))
 						catalog.push_back(std::move(item));
+				}
+			}
+			// Apply metadata-only pv_db patch mods (e.g. English title/lyrics patches dropped into mods/)
+			// onto all matching songs in catalog, regardless of mod folder order.
+			for (const auto& patch : metadataPatches) {
+				for (auto& row : catalog) {
+					if (row.ui.pvId == patch.id)
+						applyMetadataPatch(row, patch);
 				}
 			}
 			allCatalog = std::move(catalog);
@@ -863,6 +1219,7 @@ namespace
 			case AppScreen::SongSelect: data.mode = FrontendMode::SongSelect; break;
 			case AppScreen::Options: data.mode = FrontendMode::Options; break;
 			case AppScreen::Customization: data.mode = FrontendMode::Customization; break;
+			case AppScreen::ModuleSelect: data.mode = FrontendMode::ModuleSelect; break;
 			case AppScreen::Loading: data.mode = FrontendMode::Loading; break;
 			default: data.mode = FrontendMode::Title; break;
 			}
@@ -878,6 +1235,18 @@ namespace
 			data.alternateSongLabel = ActiveAlternateLabel();
 			data.optionCursor = optionCursor;
 			data.customCursor = customCursor;
+            data.customPage = customPage;
+            data.canImportSound = true;
+            data.customReveal = 1.f-(1.f-revealTime)*(1.f-revealTime)*(1.f-revealTime);
+            std::copy(customFocus.begin(),customFocus.end(),data.customFocus);
+            std::copy(fxFocus.begin(),fxFocus.end(),data.fxFocus);
+            if (appScreen==AppScreen::ModuleSelect && motionGroup==moduleCharaFilter+8*modulePerformerSlot)
+                data.moduleOffset=moduleCursor-modulePosition;
+            data.soundCategory = soundCategory;
+            data.soundCursor = soundCursor;
+            if (soundCategory) {
+                data.soundChoices = soundRows;
+            }
 			if (!devRomSfx.buttonNames.empty()) {
 				const size_t bi = std::clamp<size_t>(static_cast<size_t>(globalSettings.hitSoundIndex), 0, devRomSfx.buttonNames.size() - 1);
 				data.hitSoundLabel = devRomSfx.buttonNames[bi];
@@ -928,6 +1297,17 @@ namespace
 				data.viewportBottom = vp.bottom;
 			}
 			for (const auto& row : catalog) data.songs.push_back(row.ui);
+			data.moduleCatalog = moduleCatalog;
+			data.filteredModuleIndices = filteredModuleIndices;
+			data.moduleCharaFilter = moduleCharaFilter;
+			data.modulePerformerSlot = modulePerformerSlot;
+			data.moduleCursor = moduleCursor;
+			data.modulePerformerCount = modulePerformerCount;
+			data.moduleSongTitle = moduleSongTitle;
+			data.selectedModules = selectedModules;
+			data.recommendedModules = recommendedModules;
+			data.moduleCustomFlags = moduleCustomFlags;
+			data.moduleRomRoots = moduleRomRoots;
 			return data;
 		}
 
@@ -986,7 +1366,9 @@ namespace
 				modifiers = session->Modifiers();
 				uiLanguage = globalSettings.language;
 			}
-			const bool keepMenuBgm = ShouldPlayMenuBgm(appScreen) && ShouldPlayMenuBgm(target) && menuBgmActive;
+			const bool keepMenuBgm = (ShouldPlayMenuBgm(appScreen) && ShouldPlayMenuBgm(target) && menuBgmActive) ||
+				((appScreen == AppScreen::SongSelect && target == AppScreen::ModuleSelect) ||
+				 (appScreen == AppScreen::ModuleSelect && target == AppScreen::SongSelect));
 			if (!keepMenuBgm)
 			{
 				audioEngine.SetSongPlaying(false);
@@ -1001,9 +1383,10 @@ namespace
 			mousePressId = -1;
 			mouseSlideId = -1;
 			mouseTouchSwipeActive = false;
-			lastPauseTapWall = -10.0;
 			padSlotHeld.fill(false);
 			appScreen = target;
+			if (target == AppScreen::SongSelect)
+				SyncCurrentSongModules();
 			frontendAnimElapsed = 0.0;
 			frontendSelectionElapsed = 0.0;
 			frontendSelectionDirection = 0;
@@ -1011,6 +1394,7 @@ namespace
 
 		void EnterScreen(AppScreen target)
 		{
+            if (soundCategory && target!=AppScreen::Customization) { PreviewSound(); soundCategory=0; }
 			if (frontendExiting) return;
 			if (renderHelper && appScreen != AppScreen::Playing && target != appScreen) {
 				frontendExitDuration = GetFrontendExitDuration(*renderHelper, FrontendData());
@@ -1026,7 +1410,7 @@ namespace
 
 		void EnterSongSelect() { EnterScreen(AppScreen::SongSelect); }
 		void EnterMainMenu() { EnterScreen(AppScreen::MainMenu); }
-		void EnterOptions(AppScreen returnTo) { optionsReturnScreen = returnTo; EnterScreen(AppScreen::Options); }
+		void EnterOptions(AppScreen returnTo) { optionsReturnScreen = returnTo; optionCursor = OptionMenu::Sound; EnterScreen(AppScreen::Options); }
 
 		void BeginLoadingScreen(const CatalogSong* catalogEntry, const std::string& chartPath,
 			const std::string& songPath, const std::string& videoPath)
@@ -1160,7 +1544,20 @@ namespace
 				const std::string perSongRoot = catalogEntry ? catalogEntry->ui.artworkRoot : std::string();
 				const bool canUse3d = catalogEntry ? catalogEntry->allow3dPv : (targetPvId >= 0 && pv3dPlayer.Has3DPv(targetPvId, {}, false));
 				if (canUse3d && targetPvId >= 0)
+				{
+					std::vector<Comfy::Diva3D::ModuleOverride> overrides;
+					overrides.reserve(6);
+					const auto* savedMods = songModuleStore.Find(targetPvId, perSongRoot);
+					for (int s = 0; s < 6; ++s)
+					{
+						if (savedMods && s < 3 && (*savedMods)[s].cosId > 0 && !(*savedMods)[s].chara.empty())
+							overrides.push_back({ (*savedMods)[s].chara, (*savedMods)[s].cosId, (*savedMods)[s].moduleId, (*savedMods)[s].name });
+						else
+							overrides.push_back({});
+					}
+					pv3dPlayer.SetModuleOverrides(overrides);
 					loaded3dPv = pv3dPlayer.LoadPV(targetPvId, perSongRoot, chartPath);
+				}
 			}
 			if (!loaded3dPv && !currentVideoPath.empty())
 				videoDecoder.Open(currentVideoPath);
@@ -1316,6 +1713,14 @@ namespace
 				}
 				return nullptr;
 			};
+			if (globalSettings.soundTheme) {
+				const bool ft = globalSettings.soundTheme == 2;
+				const auto music = ExeDir() / "assets" / "music";
+				menuBgmBuffer = loadFirst({ music / (ft ? "deadheat.mp3" : "ironia.mp3") });
+				resultBgmBuffer = loadFirst({ music / (ft ? "doitagain.mp3" : "shine.mp3") });
+				resultFailBgmBuffer = resultBgmBuffer;
+				if (menuBgmBuffer && resultBgmBuffer) return;
+			}
 			menuBgmBuffer = loadFirst({
 				devRomPath.parent_path() / L"menu_vox.mp3",
 				devRomPath / L"sound" / L"bgm" / L"menu_vox.mp3",
@@ -1399,8 +1804,8 @@ namespace
 				return;
 			}
 
-			// SongSelect -> INSTANT preview cutoff & immediate start of the newly selected song's preview
-			if (appScreen == AppScreen::SongSelect)
+			// SongSelect / ModuleSelect -> keep current song preview playing seamlessly
+			if (appScreen == AppScreen::SongSelect || appScreen == AppScreen::ModuleSelect)
 			{
 				if (menuBgmActive)
 				{
@@ -1451,7 +1856,7 @@ namespace
 						previewCache.push_back({ loadedPath, buf });
 						if (previewCache.size() > 16)
 							previewCache.erase(previewCache.begin());
-						if (loadedPath == pendingPreviewPath && appScreen == AppScreen::SongSelect)
+						if (loadedPath == pendingPreviewPath && (appScreen == AppScreen::SongSelect || appScreen == AppScreen::ModuleSelect))
 							PlayPreviewBufferNow(loadedPath, buf);
 					}
 				}
@@ -1514,6 +1919,7 @@ namespace
 				UpdateFrontendAudio(dt);
 				frontendAnimElapsed += dt;
 				frontendSelectionElapsed += dt;
+                UpdateMenuMotion(dt);
 				{
 					const f32 targetOpen = (appScreen == AppScreen::SongSelect && modifiersOpen) ? 1.0f : 0.0f;
 					const f32 step = static_cast<f32>(std::clamp(dt, 0.0, 0.1)) * 5.5f;
@@ -1661,6 +2067,8 @@ namespace
 			if (!inResultScreen && showVideo && pv3dPlayer.IsLoaded())
 			{
 				const double pvSongSec = (chartTime - EffectiveTimingOffsetSeconds()) + songOffset;
+				pv3dPlayer.SetAntiAliasing(globalSettings.antiAliasing);
+                pv3dPlayer.SetMegaMix(globalSettings.megaMix);
 				pv3dPlayer.RenderAtSongTime(pvSongSec, winW, winH);
 				glBackend->SetViewport(winW, winH);
 				videoDrawn = true;
@@ -1695,9 +2103,8 @@ namespace
 				hud.ScreenLeft = vp.left;
 				hud.ScreenRight = vp.right;
 				hud.TopOffset = vp.top;
-				hud.ShowTouchPauseButton = !session->Frame().pauseMenu.active;
-				hud.PauseDoubleTapArmed = (WallSeconds() - lastPauseTapWall <= 0.45);
-				// Pass 1: Background -> Tap/Classic Touch Controls (STRICTLY UNDERNEATH chart notes!) -> Chart Notes/Trails/Buttons
+				hud.ShowTouchPauseButton = false;
+                // Pass 1: Background -> Tap/Classic Touch Controls (STRICTLY UNDERNEATH chart notes!) -> Chart Notes/Trails/Buttons
 				RenderPlaySessionFrame(*session, *renderer, *renderHelper, renderHelperEx,
 					!videoDrawn && (!showVideo || !hasPvBg),
 					[&](Render::Renderer2D& target) {
@@ -1742,6 +2149,17 @@ namespace
 
 		void AdjustFrontendOption(i32 row, i32 dir)
 		{
+            if (OptionMenu::Adjust(optionCursor, dir, globalSettings)) {
+                if(row==OptionMenu::Fullscreen) SetFullscreen(globalSettings.fullscreen);
+                if (row == OptionMenu::SoundTheme) {
+                    menuBgmActive = false;
+                    LoadMenuBgm();
+                }
+                frontendSelectionElapsed = 0;
+                SaveSettings();
+                TriggerUiSfx("se_ft_sys_vp_change_01");
+                return;
+            }
             if (row >= 7) {
                 if (row == 7) enable3d = !enable3d;
                 else if (row == 8) quality3d = (quality3d + (dir < 0 ? 2 : 1)) % 3;
@@ -1828,15 +2246,6 @@ namespace
 
 		void AdjustCustomOption(i32 row, i32 delta)
 		{
-			auto stepValid = [&](i32& idx, size_t count, auto isValid)
-			{
-				if (count == 0) return;
-				for (size_t attempt = 0; attempt < count; ++attempt)
-				{
-					idx = (idx + delta + static_cast<i32>(count)) % static_cast<i32>(count);
-					if (isValid(static_cast<size_t>(idx))) break;
-				}
-			};
 			switch (row)
 			{
 			case 0:
@@ -1847,27 +2256,6 @@ namespace
 				TriggerUiSfx("se_ft_sys_select_01");
 				break;
 			}
-			case 1:
-				stepValid(globalSettings.hitSoundIndex, devRomSfx.buttonNames.size(),
-					[&](size_t i) { return !devRomSfx.buttonNames[i].empty(); });
-				ApplyCustomization();
-				if (!devRomSfx.buttonNames.empty())
-					TriggerUiSfx(devRomSfx.buttonNames[globalSettings.hitSoundIndex].c_str());
-				break;
-			case 2:
-				stepValid(globalSettings.slideSoundIndex, devRomSfx.slideNames.size(),
-					[&](size_t i) { return !devRomSfx.slideNames[i].empty(); });
-				ApplyCustomization();
-				if (!devRomSfx.slideNames.empty())
-					TriggerUiSfx(devRomSfx.slideNames[globalSettings.slideSoundIndex].c_str());
-				break;
-			case 3:
-				stepValid(globalSettings.chainSlideSoundIndex, devRomSfx.chainSlideNames.size(),
-					[&](size_t i) { return !devRomSfx.chainSlideNames[i][0].empty(); });
-				ApplyCustomization();
-				if (!devRomSfx.chainSlideNames.empty())
-					TriggerUiSfx(devRomSfx.chainSlideNames[globalSettings.chainSlideSoundIndex][0].c_str());
-				break;
 			case 4:
 				globalSettings.tapPadOpacity = std::clamp(globalSettings.tapPadOpacity + delta * 10, 0, 100);
 				ApplyCustomization();
@@ -1912,7 +2300,7 @@ namespace
 			else if (mainMenuCursor == 1)
 			{
 				TriggerUiSfx("se_ft_sys_enter_01");
-				customCursor = 0;
+				customPage = soundCategory = customCursor = 0;
 				EnterScreen(AppScreen::Customization);
 			}
 			else if (mainMenuCursor == 5)
@@ -1991,16 +2379,15 @@ namespace
 
 			if (appScreen == AppScreen::Options)
 			{
-				const int optionCount = 12 + std::max(2, int(modRoots.size()));
 				switch (vk)
 				{
 				case VK_UP: case 'W':
-					optionCursor = (optionCursor + optionCount - 1) % optionCount;
+					optionCursor = OptionMenu::Move(optionCursor, -1);
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_sys_select_01");
 					break;
 				case VK_DOWN: case 'S':
-					optionCursor = (optionCursor + 1) % optionCount;
+					optionCursor = OptionMenu::Move(optionCursor, 1);
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_sys_select_01");
 					break;
@@ -2015,36 +2402,107 @@ namespace
 					break;
 				case VK_ESCAPE: case 'J':
 					TriggerUiSfx("se_ft_sys_cansel_01");
-					EnterScreen(optionsReturnScreen);
+					if (!OptionMenu::Back(optionCursor)) EnterScreen(optionsReturnScreen);
 					break;
 				}
 				return;
 			}
 
 			if (appScreen == AppScreen::Customization)
+            {
+                const bool back = vk == VK_ESCAPE || vk == 'J';
+                const bool ok = vk == VK_RETURN || vk == VK_SPACE || vk == 'K';
+                const int dy = vk == VK_UP || vk == 'W' ? -1 : vk == VK_DOWN || vk == 'S' ? 1 : 0;
+                const int dx = vk == VK_LEFT || vk == 'A' ? -1 : vk == VK_RIGHT || vk == 'D' ? 1 : 0;
+                if (back) {
+                    if (soundCategory) { PreviewSound(); soundCategory=customPage=customCursor=0; }
+                    else if (customPage) { customCursor = customPage - 1; customPage = 0; }
+                    else EnterMainMenu();
+                    TriggerUiSfx("se_ft_sys_cansel_01");
+                } else if (soundCategory) {
+                    if (dy || dx) MoveSound(dy + dx * 7);
+                    else if (vk == 'I') ImportSound();
+                    else if (vk == 'T') SelectSound(soundCursor, false);
+                    else if (vk=='Q' || vk=='E') OpenSoundList(1+(soundCategory+(vk=='Q'?1:0))%3);
+                    else if (ok) SelectSound(soundCursor);
+                } else if (dy) {
+                    const int count = customPage == 0 ? 2 : 14;
+                    customCursor = (customCursor + count + dy) % count;
+                    TriggerUiSfx("se_ft_sys_select_01");
+                } else if (customPage==2 && (vk=='Q' || vk=='E')) customCursor=customCursor<6?6:0;
+                else if (ok || dx) {
+                    if (!customPage) { customPage = customCursor + 1; customCursor = 0; if(customPage==1) OpenSoundList(1); }
+                    else if (customCursor>=6) {
+                        auto& bind=globalSettings.padButtons[customCursor-6];
+                        const int count=int(TriggerBind::Count);
+                        bind=static_cast<TriggerBind>((int(bind)+count+(dx?dx:1))%count);
+                        SaveSettings();
+                    } else {
+                        constexpr int rows[] = {0,4,6,7,8,9};
+                        AdjustCustomOption(rows[customCursor], dx ? dx : 1);
+                    }
+                }
+                return;
+            }
+
+			if (appScreen == AppScreen::ModuleSelect)
 			{
+				const int total = 1 + static_cast<int>(filteredModuleIndices.size());
 				switch (vk)
 				{
+				case VK_LEFT: case 'A':
+					if (total > 0)
+					{
+						moduleCursor = (moduleCursor + total - 1) % total;
+						frontendSelectionElapsed = 0.0;
+						TriggerUiSfx("se_ft_sys_select_01");
+					}
+					break;
+				case VK_RIGHT: case 'D':
+					if (total > 0)
+					{
+						moduleCursor = (moduleCursor + 1) % total;
+						frontendSelectionElapsed = 0.0;
+						TriggerUiSfx("se_ft_sys_select_01");
+					}
+					break;
 				case VK_UP: case 'W':
-					customCursor = (customCursor + 9) % 10;
+					moduleCharaFilter = (moduleCharaFilter + 7) % 8;
+					moduleCursor = 0;
+					RebuildFilteredModules();
+					SyncModuleCursorToSlot();
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_sys_select_01");
 					break;
 				case VK_DOWN: case 'S':
-					customCursor = (customCursor + 1) % 10;
+					moduleCharaFilter = (moduleCharaFilter + 1) % 8;
+					moduleCursor = 0;
+					RebuildFilteredModules();
+					SyncModuleCursorToSlot();
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_sys_select_01");
 					break;
-				case VK_LEFT: case 'A':
-					AdjustCustomOption(customCursor, -1);
+				case 'Q': case 'E':
+					if (modulePerformerCount > 1)
+					{
+						modulePerformerSlot = (modulePerformerSlot + (vk == 'Q' ? modulePerformerCount - 1 : 1)) % modulePerformerCount;
+						const std::string& ch = selectedModules[modulePerformerSlot].chara;
+						moduleCharaFilter = (ch == "MIK") ? 1 : (ch == "RIN") ? 2 : (ch == "LEN") ? 3
+							: (ch == "LUK") ? 4 : (ch == "KAI") ? 5 : (ch == "MEI") ? 6 : 0;
+						RebuildFilteredModules();
+						SyncModuleCursorToSlot();
+						frontendSelectionElapsed = 0.0;
+						TriggerUiSfx("se_ft_sys_select_01");
+					}
 					break;
-				case VK_RIGHT: case 'D':
 				case VK_RETURN: case VK_SPACE: case 'K':
-					AdjustCustomOption(customCursor, 1);
+					EquipHighlightedModule();
+					TriggerUiSfx("se_ft_sys_enter_01");
+					EnterSongSelect();
 					break;
 				case VK_ESCAPE: case 'J':
 					TriggerUiSfx("se_ft_sys_cansel_01");
-					EnterMainMenu();
+					EnterSongSelect();
 					break;
 				}
 				return;
@@ -2057,6 +2515,7 @@ namespace
 				if (!catalog.empty())
 				{
 					songCursor = (songCursor - 1 + static_cast<i32>(catalog.size())) % static_cast<i32>(catalog.size());
+					SyncCurrentSongModules();
 					frontendSelectionElapsed = 0.0;
 					frontendSelectionDirection = -1;
 					TriggerUiSfx("se_ft_music_selector_select_01");
@@ -2066,10 +2525,14 @@ namespace
 				if (!catalog.empty())
 				{
 					songCursor = (songCursor + 1) % static_cast<i32>(catalog.size());
+					SyncCurrentSongModules();
 					frontendSelectionElapsed = 0.0;
 					frontendSelectionDirection = 1;
 					TriggerUiSfx("se_ft_music_selector_select_01");
 				}
+				break;
+			case 'M':
+				OpenModuleSelect();
 				break;
 			case VK_LEFT: case 'A':
 				ChangeDifficulty(-1);
@@ -2159,7 +2622,8 @@ namespace
 			}
 		}
 
-		void HandleFrontendClick(f32 worldX, f32 worldY)
+
+        void HandleFrontendClick(f32 worldX, f32 worldY)
 		{
 			if (frontendExiting || appScreen == AppScreen::Loading || !renderHelper) return;
 			if (appScreen == AppScreen::Title)
@@ -2167,8 +2631,21 @@ namespace
 				HandleFrontendKey(VK_RETURN);
 				return;
 			}
-			const auto hit = HitTestFrontendUI(*renderHelper, FrontendData(), vec2(worldX, worldY));
-			switch (hit.kind) {
+			auto data = FrontendData();
+            const auto hit = HitTestFrontendUI(*renderHelper, data, vec2(worldX, worldY));
+            if (!MenuTouchState::Activate(data, hit)) {
+                if (hit.kind == FrontendHitKind::CustomOption && hit.index >= 1000) {
+                    if (hit.index - 1000 < int(soundRows.size())) SelectSound(data.soundCursor, false);
+                    return;
+                }
+                mainMenuCursor = data.mainMenuCursor;
+                optionCursor = data.optionCursor;
+                customCursor = data.customCursor;
+                frontendSelectionElapsed=0;
+                TriggerUiSfx("se_ft_sys_select_01");
+                return;
+            }
+            switch (hit.kind) {
 			case FrontendHitKind::Back:
 				HandleFrontendKey(VK_ESCAPE);
 				break;
@@ -2176,41 +2653,29 @@ namespace
 				HandleFrontendKey('T');
 				break;
 			case FrontendHitKind::Menu:
-				// 1st click selects the tab; 2nd click on the already-selected tab enters it.
-				if (hit.index != mainMenuCursor) {
-					mainMenuCursor = std::clamp(hit.index, 0, 5);
-					frontendSelectionElapsed = 0.0;
-					TriggerUiSfx("se_ft_sys_select_01");
-				} else {
-					ActivateMainMenu(hit.index);
-				}
-				break;
-			case FrontendHitKind::OptionPage:
-				optionCursor = (optionCursor >= 7) ? 0 : 7;
-				frontendSelectionElapsed = 0.0;
-				TriggerUiSfx("se_ft_sys_select_01");
-				break;
-			case FrontendHitKind::Option:
-				// 1st click selects the row; arrows (< / >) on the selected row change its value.
-				if (hit.index != optionCursor) {
-					optionCursor = hit.index;
-					frontendSelectionElapsed = 0.0;
-					TriggerUiSfx("se_ft_sys_select_01");
-				} else if (hit.direction != 0) {
-					AdjustFrontendOption(optionCursor, hit.direction);
-				}
-				break;
+				ActivateMainMenu(hit.index);
+                break;
+            case FrontendHitKind::Option:
+				optionCursor = hit.index;
+				frontendSelectionElapsed = 0;
+				AdjustFrontendOption(hit.index, hit.direction < 0 ? -1 : 1);
+                break;
 			case FrontendHitKind::CustomOption:
-				if (hit.index != customCursor) {
-					customCursor = hit.index;
-					frontendSelectionElapsed = 0.0;
-					TriggerUiSfx("se_ft_sys_select_01");
-				} else if (hit.index == 5) {
-					AdjustCustomOption(5, 1);
-				} else if (hit.direction != 0) {
-					AdjustCustomOption(customCursor, hit.direction);
-				}
-				break;
+                if (hit.index == 19) HandleFrontendKey('E');
+                else if (hit.index == 20) ImportSound();
+                else if (hit.index == 21) MoveSound(-7);
+                else if (hit.index == 22) MoveSound(7);
+                else if (hit.index == 23) HandleFrontendKey(VK_RETURN);
+                else if (hit.index == 24) SelectSound(soundCursor, false);
+                else if (hit.index >= 1000) SelectSound(hit.index - 1000);
+                else if (hit.index >= 30) {
+                    customCursor = hit.index - 30;
+                    OpenSoundList(customCursor + 1);
+                } else {
+                    customCursor = hit.index;
+                    HandleFrontendKey(hit.direction < 0 ? VK_LEFT : VK_RETURN);
+                }
+                break;
 			case FrontendHitKind::Difficulty:
 				if (!allCatalog.empty()) {
 					selectedDifficulty = std::clamp(hit.index, 0, 4);
@@ -2226,12 +2691,57 @@ namespace
 					const int count = static_cast<int>(catalog.size());
 					frontendSelectionDirection = (hit.index - songCursor + count) % count <= count / 2 ? 1 : -1;
 					songCursor = hit.index;
+					SyncCurrentSongModules();
 					frontendSelectionElapsed = 0.0;
 					TriggerUiSfx("se_ft_music_selector_select_01");
-				} else if (!catalog.empty()) {
-					TriggerUiSfx("se_ft_music_selector_enter_01");
-					StartSelectedCatalogSong();
 				}
+				break;
+			case FrontendHitKind::ModuleCard:
+				OpenModuleSelect();
+				break;
+			case FrontendHitKind::ModuleCharaTab:
+				moduleCharaFilter = std::clamp(hit.index, 0, 7);
+				RebuildFilteredModules();
+				SyncModuleCursorToSlot();
+				frontendSelectionElapsed = 0.0;
+				TriggerUiSfx("se_ft_sys_select_01");
+				break;
+			case FrontendHitKind::ModuleSlotTab:
+			{
+				modulePerformerSlot = std::clamp(hit.index, 0, std::max(0, modulePerformerCount - 1));
+				const std::string& ch = selectedModules[modulePerformerSlot].chara;
+				moduleCharaFilter = (ch == "MIK") ? 1 : (ch == "RIN") ? 2 : (ch == "LEN") ? 3
+					: (ch == "LUK") ? 4 : (ch == "KAI") ? 5 : (ch == "MEI") ? 6 : 0;
+				RebuildFilteredModules();
+				SyncModuleCursorToSlot();
+				frontendSelectionElapsed = 0.0;
+				TriggerUiSfx("se_ft_sys_select_01");
+				break;
+			}
+			case FrontendHitKind::ModuleRow:
+			{
+				const int total = 1 + static_cast<int>(filteredModuleIndices.size());
+				moduleCursor = std::clamp(hit.index, 0, std::max(0, total - 1));
+				EquipHighlightedModule();
+				frontendSelectionElapsed = 0.0;
+				TriggerUiSfx("se_ft_sys_select_01");
+				break;
+			}
+			case FrontendHitKind::ModuleScroll:
+			{
+				const int total = 1 + static_cast<int>(filteredModuleIndices.size());
+				if (total > 0)
+				{
+					moduleCursor = std::clamp(moduleCursor + hit.direction, 0, total - 1);
+					frontendSelectionElapsed = 0.0;
+					TriggerUiSfx("se_ft_sys_select_01");
+				}
+				break;
+			}
+			case FrontendHitKind::ModuleConfirm:
+				EquipHighlightedModule();
+				TriggerUiSfx("se_ft_sys_enter_01");
+				EnterSongSelect();
 				break;
 			case FrontendHitKind::Favorite:
 				if (songCursor >= 0 && songCursor < static_cast<i32>(catalog.size()))
@@ -2319,7 +2829,7 @@ namespace
 						frontendSelectionDirection = 0;
 						TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
 					}
-					else HandleFrontendKey(VK_LEFT);
+					else HandleFrontendKey(soundCategory ? 'Q' : VK_LEFT);
 				}
 				if (gamepad.RbPressed())
 				{
@@ -2333,12 +2843,13 @@ namespace
 						frontendSelectionDirection = 0;
 						TriggerUiSfx("se_ft_music_selector_sortfilter_change_01");
 					}
-					else HandleFrontendKey(VK_RIGHT);
+					else HandleFrontendKey(soundCategory ? 'E' : VK_RIGHT);
 				}
 				if (gamepad.SouthPressed() || gamepad.StartPressed()) HandleFrontendKey(VK_RETURN);
 				if (gamepad.EastPressed()) HandleFrontendKey(VK_ESCAPE);
-				if (gamepad.WestPressed() && appScreen == AppScreen::SongSelect) HandleFrontendKey('T');
-				if (gamepad.NorthPressed() && appScreen == AppScreen::SongSelect) HandleFrontendKey('O');
+				if (gamepad.WestPressed() && (appScreen == AppScreen::SongSelect || soundCategory)) HandleFrontendKey('T');
+				if (gamepad.NorthPressed() && soundCategory) HandleFrontendKey('I');
+                if (gamepad.NorthPressed() && appScreen == AppScreen::SongSelect) HandleFrontendKey('O');
 				if (gamepad.BackPressed()) HandleFrontendKey(VK_TAB);
 				return;
 			}
@@ -2388,15 +2899,15 @@ namespace
 			};
 			const auto& curSet = session->Settings();
 			const std::array<PadBind, 16> binds = {{
-				{ gp.north,     static_cast<u8>(1 << 0), SlidePosition::None, static_cast<u16>(1u << 4) },  // 800 Triangle/Y
-				{ gp.west,      static_cast<u8>(1 << 1), SlidePosition::None, static_cast<u16>(1u << 5) },  // 801 Square/X
-				{ gp.south,     static_cast<u8>(1 << 2), SlidePosition::None, static_cast<u16>(1u << 6) },  // 802 Cross/A
-				{ gp.east,      static_cast<u8>(1 << 3), SlidePosition::None, static_cast<u16>(1u << 7) },  // 803 Circle/B
-				{ gp.dpadUp,    static_cast<u8>(1 << 0), SlidePosition::None, static_cast<u16>(1u << 0) },  // 804 D-Pad Up
-				{ gp.dpadLeft,  static_cast<u8>(1 << 1), SlidePosition::None, static_cast<u16>(1u << 1) },  // 805 D-Pad Left
-				{ gp.dpadDown,  static_cast<u8>(1 << 2), SlidePosition::None, static_cast<u16>(1u << 2) },  // 806 D-Pad Down
-				{ gp.dpadRight, static_cast<u8>(1 << 3), SlidePosition::None, static_cast<u16>(1u << 3) },  // 807 D-Pad Right
-				{ gp.lx < -0.38f, static_cast<u8>(1 << 4), SlidePosition::Left,  0 },  // 808 LS Left
+				makeTriggerBind(gp.north, curSet.padButtons[0], true),
+                makeTriggerBind(gp.west, curSet.padButtons[1], true),
+                makeTriggerBind(gp.south, curSet.padButtons[2], true),
+                makeTriggerBind(gp.east, curSet.padButtons[3], true),
+                makeTriggerBind(gp.dpadUp, curSet.padButtons[4], false),
+                makeTriggerBind(gp.dpadLeft, curSet.padButtons[5], false),
+                makeTriggerBind(gp.dpadDown, curSet.padButtons[6], false),
+                makeTriggerBind(gp.dpadRight, curSet.padButtons[7], false),
+                { gp.lx < -0.38f, static_cast<u8>(1 << 4), SlidePosition::Left,  0 },  // 808 LS Left
 				{ gp.lx >  0.38f, static_cast<u8>(1 << 5), SlidePosition::Right, 0 },  // 809 LS Right
 				{ gp.rx < -0.38f, static_cast<u8>(1 << 4), SlidePosition::Left,  0 },  // 810 RS Left
 				{ gp.rx >  0.38f, static_cast<u8>(1 << 5), SlidePosition::Right, 0 },  // 811 RS Right
@@ -2463,8 +2974,20 @@ namespace
 				DragFinish(hDrop);
 			}
 			return 0;
-		case WM_KEYDOWN:
-			if (!app) break;
+		case WM_SYSKEYDOWN:
+            if(wParam!=VK_RETURN || !(lParam&(1LL<<29))) break;
+            [[fallthrough]];
+        case WM_KEYDOWN:
+            if (!app) break;
+            if(wParam==VK_F11 || msg==WM_SYSKEYDOWN) {
+                if(!(lParam&(1LL<<30))) {
+                    app->SetFullscreen(!app->borderless);
+                    app->globalSettings.fullscreen=app->borderless;
+                    if(app->session) app->session->SetSettings(app->globalSettings);
+                    app->SaveSettings();
+                }
+                return 0;
+            }
 			if ((lParam & (1LL << 30)) != 0) return 0; // ignore key auto-repeat
 			if ((GetKeyState(VK_CONTROL) & 0x8000) && wParam == 'O')
 			{
@@ -2485,8 +3008,6 @@ namespace
 				case VK_DOWN: case 'S': app->session->ResultMenuDown(); break;
 				case VK_RETURN: case VK_SPACE: case 'K': app->session->ResultMenuConfirm(); break;
 				case VK_ESCAPE: case 'J': app->session->ResultMenuCancel(); break;
-				case 'R': app->session->RestartFromResetPoint(); break;
-				case VK_BACK: app->session->Restart(0.0); break;
 				default: return 0;
 				}
 				app->ApplyCommands();
@@ -2504,8 +3025,6 @@ namespace
 				case VK_RETURN: case 'K': app->session->PauseMenuConfirm(); break;
 				case VK_ESCAPE: case 'J': app->session->PauseMenuCancel(); break;
 				case VK_SPACE: app->session->TogglePause(); break;
-				case 'R': app->session->RestartFromResetPoint(); break;
-				case VK_BACK: app->session->Restart(0.0); break;
 				default: return 0;
 				}
 				app->SyncAudioVolumes();
@@ -2533,31 +3052,6 @@ namespace
 				app->ApplyCommands();
 				app->FlushSounds();
 				return 0;
-			case 'R':
-				app->session->RestartFromResetPoint();
-				app->ApplyCommands();
-				app->FlushSounds();
-				return 0;
-			case VK_BACK:
-				app->session->Restart(0.0);
-				app->ApplyCommands();
-				app->FlushSounds();
-				return 0;
-			case VK_OEM_4: // '['
-				app->session->MoveResetPointBackward();
-				app->FlushSounds();
-				return 0;
-			case VK_OEM_6: // ']'
-				app->session->MoveResetPointToPlaybackTime();
-				app->FlushSounds();
-				return 0;
-			case 'B':
-				app->autoplay = !app->autoplay;
-				app->session->SetAutoplay(app->autoplay);
-				return 0;
-			case 'V':
-				app->showVideo = !app->showVideo;
-				return 0;
 			}
 			return 0;
 		case WM_KEYUP:
@@ -2577,7 +3071,10 @@ namespace
 			if (app && app->appScreen != LauncherApp::AppScreen::Playing)
 			{
 				const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-				app->HandleFrontendKey(delta > 0 ? VK_UP : VK_DOWN);
+				if (app->appScreen == LauncherApp::AppScreen::ModuleSelect)
+					app->HandleFrontendKey(delta > 0 ? VK_LEFT : VK_RIGHT);
+				else
+					app->HandleFrontendKey(delta > 0 ? VK_UP : VK_DOWN);
 				return 0;
 			}
 			break;
@@ -2622,26 +3119,9 @@ namespace
 					app->FlushSounds();
 					return 0;
 				}
-				// Integrated engine top-center semi-transparent Pause notch (double-tap within 0.45s to pause)
 				RECT rc {};
 				GetClientRect(app->hwnd, &rc);
 				const auto vp = AdaptiveViewport::FromFramebuffer(std::max<i32>(1, rc.right - rc.left), std::max<i32>(1, rc.bottom - rc.top));
-				if (HitTestTopCenterPauseButton(vp, world))
-				{
-					const double now = WallSeconds();
-					if (now - app->lastPauseTapWall <= 0.45)
-					{
-						app->lastPauseTapWall = -10.0;
-						app->session->TogglePause();
-						app->ApplyCommands();
-						app->FlushSounds();
-					}
-					else
-					{
-						app->lastPauseTapWall = now;
-					}
-					return 0;
-				}
 				const double cbfTime = app->LiveInputChartTime(static_cast<DWORD>(GetMessageTime()));
 				// Classic Gamepad Mode: dual diamonds (independent left/right!) + 4 diagonal 2-note combo zones + corner QUAD + slide zone
 				if (app->session->Settings().classicControls)
@@ -2712,6 +3192,7 @@ namespace
 					const int step = (app->songDragAccumY < 0.0f) ? 1 : -1;
 					const i32 count = static_cast<i32>(app->catalog.size());
 					app->songCursor = (app->songCursor + step + count) % count;
+					app->SyncCurrentSongModules();
 					app->frontendSelectionElapsed = 0.0;
 					app->frontendSelectionDirection = step;
 					app->TriggerUiSfx("se_ft_music_selector_select_01");
@@ -2801,6 +3282,8 @@ int main(int argc, char**)
 	const int pv3dProbeId = pv3dProbe ? std::atoi(argUtf8(2).c_str()) : -1;
 	const double pv3dProbeTime = pv3dProbe ? std::atof(argUtf8(3).c_str()) : 20.0;
 	const std::string pv3dProbeOut = pv3dProbe ? argUtf8(4) : std::string();
+	const std::string probeChara = pv3dProbe ? argUtf8(5) : std::string();
+	const int probeCostume = pv3dProbe ? std::atoi(argUtf8(6).c_str()) : 0;
 	const bool longSmoke = (argUtf8(1) == "--smoke-long" || argUtf8(1) == "--mod-smoke-long" ||
 		menuProbe || menuStabilityProbe || videoSoak);
 	const bool smokeGuiOnly = (argUtf8(1) == "--smoke") || modSmokeOnly || longSmoke || pv3dProbe;
@@ -2828,19 +3311,43 @@ int main(int argc, char**)
 	LauncherApp app;
 	app.bypassLoadingScreen = smokeGuiOnly;
 	app.settingsStore.SetPath(WideToUtf8((ExeDir() / L"settings.cfg").wstring()));
+	app.recordStore.SetPath(WideToUtf8((ExeDir() / L"records.tsv").wstring()));
+	app.favoriteStore.SetPath(WideToUtf8((ExeDir() / L"favorites.txt").wstring()));
+	app.songModuleStore.SetPath(WideToUtf8((ExeDir() / L"song_modules.tsv").wstring()));
 	const auto packagedMounts = ExeDir() / L"mods" / L"mounts.txt";
 	std::vector<fs::path> mountFiles {ExeDir() / L"mods.txt", ExeDir().parent_path() / L"mods.txt"};
 	if (fs::is_regular_file(packagedMounts)) mountFiles = {packagedMounts};
 	auto normalizeModRoot = [](const fs::path& p) -> fs::path {
 		std::error_code ec;
 		const fs::path nested = p / L"rom";
-		if (fs::is_directory(nested, ec) &&
-			(fs::is_regular_file(nested / L"stage_data.bin", ec) ||
-			 fs::is_regular_file(nested / L"pv_db.txt", ec) ||
-			 fs::is_regular_file(nested / L"mod_pv_db.txt", ec) ||
-			 fs::is_regular_file(nested / L"pv_db_switch.txt", ec)))
-			return nested;
+		if (fs::is_directory(nested, ec))
+		{
+			if (fs::is_regular_file(nested / L"stage_data.bin", ec) ||
+				fs::is_directory(nested / L"sound", ec) ||
+                fs::is_directory(nested / L"objset", ec) ||
+				fs::is_directory(nested / L"auth_3d", ec) ||
+				fs::is_directory(nested / L"2d", ec))
+				return nested;
+			for (fs::directory_iterator dit(nested, ec), dend; !ec && dit != dend; dit.increment(ec))
+				if (dit->is_regular_file(ec) && IsPvDbFileName(PathToUtf8(dit->path().filename())))
+					return nested;
+		}
 		return p;
+	};
+	auto appendUniqueModRoot = [&](const fs::path& rawPath) {
+		if (rawPath.empty()) return;
+		std::error_code ec;
+		fs::path norm = fs::weakly_canonical(rawPath, ec);
+		if (ec || norm.empty()) norm = rawPath.lexically_normal();
+		norm.make_preferred();
+		for (const auto& existing : app.modRoots) {
+			std::error_code eqEc;
+			if (fs::equivalent(PathFromUtf8(existing), norm, eqEc) && !eqEc)
+				return;
+		}
+		const std::string utf8Root = PathToUtf8(norm);
+		if (std::find(app.modRoots.begin(), app.modRoots.end(), utf8Root) == app.modRoots.end())
+			app.modRoots.push_back(utf8Root);
 	};
 	for (const auto& config : mountFiles) {
 		std::istringstream lines(IO::File::ReadAllText(WideToUtf8(config.wstring())));
@@ -2852,12 +3359,12 @@ int main(int argc, char**)
 			line = line.substr(begin, line.find_last_not_of(" \t\r") - begin + 1);
 			const auto root = PathFromUtf8(line);
 			const auto resolved = normalizeModRoot(root.is_absolute() ? root : config.parent_path() / root);
-			app.modRoots.push_back(PathToUtf8(resolved));
+			appendUniqueModRoot(resolved);
 		}
 	}
 	for (const auto& argMod : modArguments)
-		app.modRoots.push_back(PathToUtf8(normalizeModRoot(PathFromUtf8(argMod))));
-	if (app.modRoots.empty())
+		appendUniqueModRoot(normalizeModRoot(PathFromUtf8(argMod)));
+	if (modArguments.empty())
 	{
 		std::error_code ec;
 		const fs::path modsDir = ExeDir() / L"mods";
@@ -2868,9 +3375,15 @@ int main(int argc, char**)
 				if (entry.is_directory(ec)) subdirs.push_back(entry.path());
 			std::sort(subdirs.begin(), subdirs.end());
 			for (const auto& dir : subdirs)
-				app.modRoots.push_back(PathToUtf8(normalizeModRoot(dir)));
+				appendUniqueModRoot(normalizeModRoot(dir));
 		}
 	}
+	for (const auto* name : { L"rom", L"MEGA" }) {
+		const auto folder = ExeDir() / L"assets" / name;
+		std::error_code ec;
+		if (fs::is_directory(folder, ec)) appendUniqueModRoot(normalizeModRoot(folder));
+	}
+	SetGlobalModRoots(app.modRoots);
 	app.devRomDir = FindDevRomDir(argDevRom);
 	if (app.devRomDir.empty())
 	{
@@ -2911,6 +3424,19 @@ int main(int argc, char**)
 		return 1;
 	}
 	app.LoadCustomSfxOverrides();
+	app.LoadImportedSounds();
+    if(selfTestOnly && std::getenv("MOD_CHECK")) {
+        const auto modules=Comfy::Diva3D::Diva3DPvPlayer::LoadModuleCatalog(app.modRoots);
+        for(const auto& m:modules) if(m.id>=1000)
+            std::printf("[module] %d %s %d %s\n",m.id,m.chara.c_str(),m.cosId,m.name.c_str());
+        for(const auto& name:app.devRomSfx.buttonNames) if(name.find(" / ")!=std::string::npos) {
+            const auto it=app.buttonAudio.Sources().find(name);
+            if(it!=app.buttonAudio.Sources().end()) {
+                const auto& pcm=*it->second;
+                std::printf("[mod clip] %s %u Hz %u channels %.3fs\n",name.c_str(),pcm.rate,pcm.channels,pcm.Duration());
+            }
+        }
+    }
 
 	const std::string initialChart = FindDefaultChart(argChart);
 	if (initialChart.empty() && app.modRoots.empty())
@@ -3031,6 +3557,15 @@ int main(int argc, char**)
 	if (!app.hwnd) return 1;
 	app.LoadRendererSettings();
 	if (!smokeGuiOnly) app.ApplyWindowSize(0);
+    if(smokeGuiOnly && std::getenv("WINDOW_CHECK")) {
+        RECT before{},after{},full{};
+        GetWindowRect(app.hwnd,&before);
+        app.SetFullscreen(true);
+        GetWindowRect(app.hwnd,&full);
+        app.SetFullscreen(false);
+        GetWindowRect(app.hwnd,&after);
+        std::printf("[window] fullscreen %ldx%ld restored=%d\n",full.right-full.left,full.bottom-full.top,int(EqualRect(&before,&after)));
+    }
 
 	app.hdc = GetDC(app.hwnd);
 	PIXELFORMATDESCRIPTOR pfd {};
@@ -3104,8 +3639,8 @@ int main(int argc, char**)
 				fs::is_regular_file(p / "rom" / "pv_db_switch.txt", ec) ||
 				fs::is_directory(p / "rom_steam", ec) ||
 				fs::is_directory(p / "rom_ps4", ec);
-			if (isOfficial)
-				base3dRoots.push_back(r);
+			if (isOfficial || fs::is_regular_file(p/"mod_chritm_prop.farc",ec))
+                base3dRoots.push_back(r);
 		}
 		app.pv3dPlayer.SetRomRoots(base3dRoots);
 	}
@@ -3122,8 +3657,9 @@ int main(int argc, char**)
 	app.audioEngine.Start(app.buttonAudio);
 	if (!smokeGuiOnly)
 	{
-		app.LoadMenuBgm();
 		app.LoadSavedSettings();
+        app.SetFullscreen(app.globalSettings.fullscreen);
+		app.LoadMenuBgm();
 		if (app.gamepad.Poll(0.0))
 		{
 			app.globalSettings.tapMode = false;
@@ -3141,6 +3677,9 @@ int main(int argc, char**)
 		});
 		const std::string perRoot = (it != app.catalog.end()) ? it->ui.artworkRoot : std::string();
 		const std::string chartP = (it != app.catalog.end()) ? it->variants[it->ui.difficulty].chart : std::string();
+		if (!probeChara.empty() && probeCostume > 0)
+			app.pv3dPlayer.SetModuleOverrides({{probeChara, probeCostume}});
+		std::printf("[PV_AVAILABLE] %d\n", app.pv3dPlayer.Has3DPv(pv3dProbeId, perRoot, false));
 		if (!app.pv3dPlayer.LoadPV(pv3dProbeId, perRoot, chartP))
 		{
 			std::fprintf(stderr, "pv3d-probe failed to load PV %03d\n", pv3dProbeId);
@@ -3155,6 +3694,8 @@ int main(int argc, char**)
         const int steps = sweep ? std::clamp(int(pv3dProbeTime*60.0),0,36000) : 19;
         for (int k = steps; k >= 0; --k)
         {
+            if(auto aa=std::getenv("PV_AA")) app.pv3dPlayer.SetAntiAliasing(std::atoi(aa));
+            app.pv3dPlayer.SetMegaMix(app.globalSettings.megaMix || std::getenv("PV_MEGA_MIX"));
             app.pv3dPlayer.RenderAtSongTime(std::max(0.0, pv3dProbeTime - k / 60.0), w, h);
             if (!sweep || k==0) SwapBuffers(app.hdc);
 		}
@@ -3247,12 +3788,46 @@ int main(int argc, char**)
 		}
 		if (app.shouldQuit) break;
 
+		if (!smokeGuiOnly && app.globalSettings.fpsLimit > 0) {
+			const double remaining = 1.0 / app.globalSettings.fpsLimit - (WallSeconds() - prevTime);
+			if (remaining > 0) std::this_thread::sleep_for(std::chrono::duration<double>(remaining));
+		}
 		const double now = WallSeconds();
 		const double dt = std::clamp(now - prevTime, 0.0, 0.05);
 		prevTime = now;
 		if (!smokeGuiOnly)
 			app.HandleGamepadFrame(dt);
-		if (menuProbe && smokeFrames > 0) {
+		if (menuProbe && std::getenv("MODULE_MOTION_PROBE")) {
+            if (!smokeFrames) {
+                app.SyncCurrentSongModules();
+                app.RebuildFilteredModules();
+                app.appScreen=LauncherApp::AppScreen::ModuleSelect;
+                app.frontendAnimElapsed=0;
+            }
+            if(smokeFrames && smokeFrames%48==0) app.HandleFrontendKey(VK_RIGHT);
+        } else if (menuProbe && std::getenv("SOUND_LIST_PROBE")) {
+            app.appScreen = LauncherApp::AppScreen::Customization;
+            app.customPage = smokeFrames < 30 ? 0 : smokeFrames < 60 ? 2 : 1;
+            app.customCursor = smokeFrames>=210 ? 6 : 0;
+            if(smokeFrames>=210) app.customPage=2;
+            app.soundCategory = smokeFrames < 60 || smokeFrames>=210 ? 0 : 1 + (smokeFrames - 60) / 50;
+            if(app.soundCategory) app.BuildSoundRows(app.soundCategory);
+            app.frontendAnimElapsed = app.frontendSelectionElapsed = 1.0;
+        } else if (menuProbe && std::getenv("OPTIONS_PROBE")) {
+            const int page = smokeFrames / 30;
+            constexpr int cursors[] = {100,103,20,21,7,1,100,100};
+            app.appScreen = page < 6 ? LauncherApp::AppScreen::Options : LauncherApp::AppScreen::MainMenu;
+            app.optionCursor = cursors[page];
+            app.globalSettings.soundTheme = page % 3;
+            app.globalSettings.megaMix = page == 1;
+            if (smokeFrames % 30 == 0) {
+                app.LoadMenuBgm();
+                fprintf(stderr, "BGM theme %d menu %d result %d\n", page % 3,
+                    !!app.menuBgmBuffer, !!app.resultBgmBuffer);
+            }
+            app.frontendAnimElapsed = app.frontendSelectionElapsed = 1.0;
+        }
+        else if (menuProbe && smokeFrames > 0) {
 			if (smokeFrames % 36 == 0) app.HandleFrontendKey(VK_DOWN);
 			if (smokeFrames == 144) app.HandleFrontendKey('T');
 			if (smokeFrames == 180) app.HandleFrontendKey('D');

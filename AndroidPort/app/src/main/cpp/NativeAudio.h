@@ -9,6 +9,7 @@
 
 namespace Comfy::Android
 {
+    void PreviewPreset(int category,int index);
     void SetCustomSfxPreset(int buttonIdx, int slideIdx, int chainIdx);
     const std::vector<std::string>& ButtonSfxPresetNames();
     const std::vector<std::string>& SlideSfxPresetNames();
@@ -84,7 +85,7 @@ namespace Comfy::Android
         std::array<int, 32> touch {};
         int button = -1, slide = -1;
         std::array<Voice, 128> voices {};
-        size_t voiceCursor = 4;
+        size_t voiceCursor = 5;
         std::array<int64_t, 8> lastEvent {};
         std::atomic<NativeSong*> activeSong {nullptr};
         std::unique_ptr<NativeSong> ownedSong;

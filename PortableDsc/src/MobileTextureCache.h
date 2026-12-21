@@ -407,18 +407,21 @@ namespace Comfy::Diva3D
 
     inline uint64_t HashTextureMipBytes(u32 tag, int w, int h, const u8* data, size_t size)
     {
-        // v2 salt: invalidates old 4-bit-only ETC2 cache entries so upgraded 5-bit Differential ETC2 regenerates cleanly
-        uint64_t hash = 14695981039346656037ull ^ 0x4554433256320002ull;
+        // v3: include every byte. A fixed stride through BC blocks sampled
+        // only alpha for some sizes and aliased day/night variants.
+        uint64_t hash = 14695981039346656037ull ^ 0x4554433256330003ull;
         auto mix = [&](uint64_t v) { hash = (hash ^ v) * 1099511628211ull; };
         mix(tag);
         mix(static_cast<uint64_t>(w));
         mix(static_cast<uint64_t>(h));
         mix(static_cast<uint64_t>(size));
-        // Sample full small textures or strided chunks for large textures (>64KB) for instant hashing
-        const size_t step = (size > 65536) ? (size / 4096) : 1;
-        for (size_t i = 0; i < size; i += step)
-            hash = (hash ^ data[i]) * 1099511628211ull;
-        if (size > 0) hash = (hash ^ data[size - 1]) * 1099511628211ull;
+        size_t i = 0;
+        for (; size - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+            uint64_t word;
+            std::memcpy(&word, data + i, sizeof(word));
+            mix(word);
+        }
+        for (; i < size; ++i) mix(data[i]);
         return hash;
     }
 

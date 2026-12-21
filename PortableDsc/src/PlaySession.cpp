@@ -620,7 +620,7 @@ namespace Comfy::PortableDsc
     void PlaySession::ResultMenuUp()
     {
         if (!score.failed && !score.completed) return;
-        const i32 count = score.failed ? 2 : 3;
+        constexpr i32 count = static_cast<i32>(ResultMenuItem::Count);
         resultCursor = (resultCursor - 1 + count) % count;
         EmitOneShot("se_ft_sys_select_01", lastPlaybackTime);
     }
@@ -628,7 +628,7 @@ namespace Comfy::PortableDsc
     void PlaySession::ResultMenuDown()
     {
         if (!score.failed && !score.completed) return;
-        const i32 count = score.failed ? 2 : 3;
+        constexpr i32 count = static_cast<i32>(ResultMenuItem::Count);
         resultCursor = (resultCursor + 1) % count;
         EmitOneShot("se_ft_sys_select_01", lastPlaybackTime);
     }
@@ -636,25 +636,8 @@ namespace Comfy::PortableDsc
     void PlaySession::ResultMenuConfirm()
     {
         if (!score.failed && !score.completed) return;
-        if (score.failed)
-        {
-            if (resultCursor == 0)
-            {
-                EmitOneShot("se_ft_sys_enter_01", lastPlaybackTime);
-                Restart(0.0);
-            }
-            else
-            {
-                EmitOneShot("se_ft_sys_enter_01", lastPlaybackTime);
-                exitRequest = PlayExitRequest::ReturnCurrentTime;
-            }
-            return;
-        }
-        // Clear result: 0 = Next, 1 = Retry, 2 = Back
         EmitOneShot("se_ft_sys_enter_01", lastPlaybackTime);
         if (resultCursor == 0)
-            exitRequest = PlayExitRequest::ReturnPrePlayTest;
-        else if (resultCursor == 1)
             Restart(0.0);
         else
             exitRequest = PlayExitRequest::ReturnCurrentTime;
@@ -670,32 +653,12 @@ namespace Comfy::PortableDsc
     bool PlaySession::ClickResultMenu(f32 worldX, f32 worldY)
     {
         if (!score.failed && !score.completed) return false;
-        if (score.failed)
-        {
-            if (std::abs(worldY - 1005.0f) <= 45.0f)
-            {
-                if (std::abs(worldX - 380.0f) <= 155.0f) { resultCursor = 0; ResultMenuConfirm(); return true; }
-                if (std::abs(worldX - 740.0f) <= 155.0f) { resultCursor = 1; ResultMenuConfirm(); return true; }
-            }
-            if (worldX >= 720.0f && worldX <= 1200.0f)
-            {
-                if (std::abs(worldY - 480.0f) <= 52.0f) { resultCursor = 0; ResultMenuConfirm(); return true; }
-                if (std::abs(worldY - 600.0f) <= 52.0f) { resultCursor = 1; ResultMenuConfirm(); return true; }
-            }
-            return true;
-        }
         if (std::abs(worldY - 1005.0f) <= 45.0f)
         {
-            constexpr std::array<f32, 3> btnX = { 260.0f, 570.0f, 880.0f };
-            for (i32 i = 0; i < 3; ++i)
-            {
-                if (std::abs(worldX - btnX[i]) <= 150.0f)
-                {
-                    resultCursor = i;
-                    ResultMenuConfirm();
-                    return true;
-                }
-            }
+            if (std::abs(worldX - 380.0f) <= 155.0f) resultCursor = 0;
+            else if (std::abs(worldX - 740.0f) <= 155.0f) resultCursor = 1;
+            else return true;
+            ResultMenuConfirm();
         }
         return true;
     }

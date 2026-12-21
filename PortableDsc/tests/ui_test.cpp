@@ -525,7 +525,7 @@ int main(int argc, char** argv)
             ps.TogglePause(); // unpause
             ps.Update(10.0, 0.016);
             ps.Update(21.0, 0.016); // complete song -> Result menu
-            if (!ps.Frame().resultMenu.active || !ps.ClickResultMenu(570.0f, 1005.0f)) {
+            if (!ps.Frame().resultMenu.active || !ps.ClickResultMenu(380.0f, 1005.0f) || !ps.IsPlaying()) {
                 std::fprintf(stderr, "Result Menu button click hit-test failed\n");
                 return 1;
             }

@@ -159,7 +159,7 @@ object DmaStoreHelper {
             mainHandler.post {
                 Toast.makeText(
                     context.applicationContext,
-                    "${pack.fileName}: поддерживаются только .zip архивы.",
+                    "${pack.fileName}: only .zip archives are supported.",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -184,7 +184,7 @@ object DmaStoreHelper {
                         pack = pack,
                         state = DmaQueueItemState.QUEUED,
                         progress = -1,
-                        detail = "В очереди #$position"
+                        detail = "Queued #$position"
                     )
                     if (!workerRunning) {
                         workerRunning = true
@@ -195,8 +195,8 @@ object DmaStoreHelper {
         }
 
         if (alreadyInQueue) {
-            val msg = if (position > 0) "Уже в очереди (#$position): ${pack.name}"
-            else "Уже скачивается: ${pack.name}"
+            val msg = if (position > 0) "Already queued (#$position): ${pack.name}"
+            else "Already downloading: ${pack.name}"
             mainHandler.post { Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show() }
             return false
         }
@@ -221,7 +221,7 @@ object DmaStoreHelper {
                         pack = next.pack,
                         state = DmaQueueItemState.DOWNLOADING,
                         progress = -1,
-                        detail = "Подключение..."
+                        detail = "Connecting..."
                     )
                     next
                 }
@@ -282,7 +282,7 @@ object DmaStoreHelper {
             }
             conn.disconnect()
 
-            updateJobStatus(pack, DmaQueueItemState.EXTRACTING, -1, "Распаковка...")
+            updateJobStatus(pack, DmaQueueItemState.EXTRACTING, -1, "Extracting...")
             val destDir = File(resolveModsInstallBase(job.modsDir), safePackFolderName(pack)).apply { mkdirs() }
             val destCanon = destDir.canonicalPath
             var count = 0
@@ -316,24 +316,24 @@ object DmaStoreHelper {
                         val now = System.currentTimeMillis()
                         if (count % 25 == 0 && now - lastUi >= 150) {
                             lastUi = now
-                            updateJobStatus(pack, DmaQueueItemState.EXTRACTING, -1, "Распаковано $count файлов...")
+                            updateJobStatus(pack, DmaQueueItemState.EXTRACTING, -1, "Extracted $count files...")
                         }
                     }
                     zis.closeEntry()
                 }
             }
             tmpZip.delete()
-            updateJobStatus(pack, DmaQueueItemState.INSTALLED, 100, "Установлено ($count файлов)")
+            updateJobStatus(pack, DmaQueueItemState.INSTALLED, 100, "Installed ($count files)")
             mainHandler.post {
-                Toast.makeText(job.appContext, "Установлен: ${pack.name}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(job.appContext, "Installed: ${pack.name}", Toast.LENGTH_SHORT).show()
                 runCatching { job.onInstalled() }
             }
         } catch (e: Exception) {
             tmpZip.delete()
-            val err = e.message ?: "Ошибка сети"
+            val err = e.message ?: "Network error"
             updateJobStatus(pack, DmaQueueItemState.FAILED, -1, err)
             mainHandler.post {
-                Toast.makeText(job.appContext, "Ошибка ${pack.name}: $err", Toast.LENGTH_LONG).show()
+                Toast.makeText(job.appContext, "Failed ${pack.name}: $err", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -439,7 +439,7 @@ object DmaStoreHelper {
             setTextColor(Color.parseColor("#0277BD"))
         }
         val clearQueueBtn = TextView(activity).apply {
-            text = "Очистить"
+            text = "Clear"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(Color.parseColor("#C62828"))
@@ -448,7 +448,7 @@ object DmaStoreHelper {
             setOnClickListener {
                 val cleared = clearPendingQueue()
                 if (cleared > 0) {
-                    Toast.makeText(activity, "Удалено из очереди: $cleared", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "Removed from queue: $cleared", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -468,13 +468,13 @@ object DmaStoreHelper {
             gravity = Gravity.CENTER_VERTICAL
         }
         val searchInput = EditText(activity).apply {
-            hint = "Поиск пака или автора..."
+            hint = "Search song pack or author..."
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         }
         val searchBtn = Button(activity).apply {
-            text = "Найти"
+            text = "Search"
             isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             minimumHeight = dp(38)
@@ -485,7 +485,7 @@ object DmaStoreHelper {
 
         // ---- Hint / Page Loading Indicator ----
         val pageStatusText = TextView(activity).apply {
-            text = "Загрузка списка с divamodarchive.com..."
+            text = "Loading packs from divamodarchive.com..."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(2), dp(2), dp(2), dp(6))
         }
@@ -546,7 +546,7 @@ object DmaStoreHelper {
 
                 when {
                     st?.state == DmaQueueItemState.DOWNLOADING -> {
-                        badgeTv.text = "⬇ Загрузка: ${st.detail}"
+                        badgeTv.text = "⬇ Downloading: ${st.detail}"
                         badgeTv.setTextColor(Color.parseColor("#0288D1"))
                     }
                     st?.state == DmaQueueItemState.EXTRACTING -> {
@@ -555,23 +555,23 @@ object DmaStoreHelper {
                     }
                     pendingPos != null || st?.state == DmaQueueItemState.QUEUED -> {
                         val posText = if (pendingPos != null) "#$pendingPos" else ""
-                        badgeTv.text = "⏳ В очереди $posText"
+                        badgeTv.text = "⏳ Queued $posText"
                         badgeTv.setTextColor(Color.parseColor("#5E35B1"))
                     }
                     st?.state == DmaQueueItemState.INSTALLED || isPackAlreadyOnDisk(modsDir, pack) -> {
-                        badgeTv.text = "✓ Установлено (нажмите, чтобы переустановить)"
+                        badgeTv.text = "✓ Installed (tap to reinstall)"
                         badgeTv.setTextColor(Color.parseColor("#2E7D32"))
                     }
                     st?.state == DmaQueueItemState.FAILED -> {
-                        badgeTv.text = "✕ Ошибка: ${st.detail} (нажмите для повтора)"
+                        badgeTv.text = "✕ Error: ${st.detail} (tap to retry)"
                         badgeTv.setTextColor(Color.parseColor("#C62828"))
                     }
                     !isZip -> {
-                        badgeTv.text = "Не ZIP архив (автоустановка недоступна)"
+                        badgeTv.text = "Non-ZIP archive (auto-install unavailable)"
                         badgeTv.setTextColor(Color.parseColor("#757575"))
                     }
                     else -> {
-                        badgeTv.text = "+ Нажмите, чтобы добавить в очередь"
+                        badgeTv.text = "+ Tap to add to download queue"
                         badgeTv.setTextColor(Color.parseColor("#00796B"))
                     }
                 }
@@ -594,11 +594,11 @@ object DmaStoreHelper {
         root.addView(listView, LinearLayout.LayoutParams(-1, listHeight))
 
         val dialog = AlertDialog.Builder(activity)
-            .setTitle("DMA Song Packs — очередь загрузок")
+            .setTitle("DMA Song Packs — Download Queue")
             .setView(root)
-            .setPositiveButton("След. стр.", null)
-            .setNeutralButton("Пред. стр.", null)
-            .setNegativeButton("Закрыть", null)
+            .setPositiveButton("Next Page", null)
+            .setNeutralButton("Prev Page", null)
+            .setNegativeButton("Close", null)
             .create()
 
         fun refreshQueueUi() {
@@ -609,11 +609,11 @@ object DmaStoreHelper {
                 queueBox.visibility = View.VISIBLE
                 clearQueueBtn.visibility = if (snap.pendingCount > 0) View.VISIBLE else View.GONE
                 val activeText = when (active?.state) {
-                    DmaQueueItemState.DOWNLOADING -> "Загрузка: ${active.pack.name} (${active.detail})"
-                    DmaQueueItemState.EXTRACTING -> "Распаковка: ${active.pack.name} (${active.detail})"
-                    else -> "Подготовка очереди..."
+                    DmaQueueItemState.DOWNLOADING -> "Downloading: ${active.pack.name} (${active.detail})"
+                    DmaQueueItemState.EXTRACTING -> "Extracting: ${active.pack.name} (${active.detail})"
+                    else -> "Preparing queue..."
                 }
-                val suffix = if (snap.pendingCount > 0) "\nВ очереди ещё: ${snap.pendingCount}" else ""
+                val suffix = if (snap.pendingCount > 0) "\nQueued: ${snap.pendingCount} more" else ""
                 queueSummaryText.text = activeText + suffix
                 if (active?.state == DmaQueueItemState.DOWNLOADING && active.progress >= 0) {
                     queueProgress.isIndeterminate = false
@@ -629,7 +629,7 @@ object DmaStoreHelper {
 
         fun loadPage(offset: Int, query: String) {
             val gen = ++fetchGeneration
-            pageStatusText.text = "Загрузка страницы ${offset / 80 + 1}..."
+            pageStatusText.text = "Loading page ${offset / 80 + 1}..."
             thread(name = "DmaFetch") {
                 try {
                     val fetched = fetchSongPacks(offset, query)
@@ -641,11 +641,11 @@ object DmaStoreHelper {
                         loadedPacks.addAll(fetched)
                         adapter.notifyDataSetChanged()
                         listView.setSelection(0)
-                        val qLabel = if (query.isNotEmpty()) " • поиск: \"$query\"" else ""
+                        val qLabel = if (query.isNotEmpty()) " • query: \"$query\"" else ""
                         pageStatusText.text = if (fetched.isEmpty()) {
-                            "На этой странице ничего не найдено (стр. ${offset / 80 + 1}$qLabel). Попробуйте След. стр."
+                            "No song packs found on page ${offset / 80 + 1}$qLabel. Try Next Page."
                         } else {
-                            "Стр. ${offset / 80 + 1}$qLabel • Нажимайте на паки — они добавятся в очередь"
+                            "Page ${offset / 80 + 1}$qLabel • Tap packs to queue downloads"
                         }
                     }
                 } catch (e: Exception) {
@@ -653,7 +653,7 @@ object DmaStoreHelper {
                         if (gen != fetchGeneration || activity.isFinishing || activity.isDestroyed || !dialog.isShowing) {
                             return@runOnUiThread
                         }
-                        pageStatusText.text = "Ошибка загрузки списка: ${e.message}"
+                        pageStatusText.text = "Failed to load list: ${e.message}"
                     }
                 }
             }
@@ -678,7 +678,7 @@ object DmaStoreHelper {
                     currentOffset -= 80
                     loadPage(currentOffset, currentQuery)
                 } else {
-                    Toast.makeText(activity, "Это первая страница", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "Already on the first page", Toast.LENGTH_SHORT).show()
                 }
             }
             loadPage(0, "")

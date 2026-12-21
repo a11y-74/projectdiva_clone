@@ -31,7 +31,7 @@
     <string name="launcher_assets_desc">No copyrighted SEGA assets are bundled in this APK. Import ProjectDivaFT_Assets.zip — it will be unpacked directly into the game folder.</string>
     <string name="launcher_assets_ready">Assets ready</string>
     <string name="launcher_assets_missing">Assets not installed</string>
-    <string name="launcher_btn_import_assets_zip">Import assets ZIP</string>
+    <string name="launcher_btn_import_assets_zip">Import or update assets ZIP</string>
     <string name="launcher_mods_title">Mods &amp; song packs</string>
     <string name="launcher_mods_desc">Install one or multiple mod ZIP archives at once. Tap any mod below to inspect its songs and difficulties.</string>
     <string name="launcher_mods_summary">%1$d mod(s) • %2$d song(s)</string>

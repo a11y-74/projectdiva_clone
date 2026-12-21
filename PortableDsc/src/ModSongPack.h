@@ -29,11 +29,17 @@ namespace Comfy::PortableDsc
         std::vector<AlternateSong> alternateSongs;
     };
 
+    // Global mounted mod/ROM roots shared across all packs (by pv_id, stage, module, 2D artwork).
+    void SetGlobalModRoots(const std::vector<std::string>& roots);
+    std::vector<std::string> GetGlobalModRoots();
+    bool IsPvDbFileName(std::string_view fileName);
+
     // PVDB slots/editions are authoritative, even if a HARD slot references
     // a file named "_extreme.dsc". First '=' only; UTF-8 values are untouched.
     bool ParseModPvDatabase(std::string_view text, const std::string& romRoot,
         std::vector<ModSong>& songs, std::string& error);
-    bool LoadModSongPack(const std::string& romRoot, std::vector<ModSong>& songs, std::string& error);
+    bool LoadModSongPack(const std::string& romRoot, std::vector<ModSong>& songs, std::string& error,
+                         const std::vector<std::string>& additionalRoots = {});
     std::unique_ptr<Graphics::SprSet> LoadModSongArtwork(const std::string& romRoot, int pvId);
     int NextAvailableDifficulty(const std::array<bool, 5>& available, int current, int direction);
 }
