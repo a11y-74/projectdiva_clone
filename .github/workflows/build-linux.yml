@@ -40,7 +40,7 @@ jobs:
           ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=2 menu_vox.mp3 tone.ogg 'menu_sfx/se_ft_main_enter_01 (1).wav'
           cp menu_vox.mp3 result_bgm.mp3
           cp menu_vox.mp3 result_fail_bgm.mp3
-          ffmpeg -loglevel error -f lavfi -i color=c=red:s=64x64:d=1 -c:v libvpx-vp9 -pix_fmt yuv420p test.ivf
+          ffmpeg -loglevel error -f lavfi -i 'color=c=red:s=64x64:d=1,drawbox=color=blue:t=fill:enable=gte(t\,0.5)' -c:v libvpx-vp9 -g 5 -pix_fmt yuv420p test.ivf
           python3 - <<'PY'
           import pathlib, struct
           def chunk(name, data):
