@@ -1,6 +1,10 @@
 #pragma once
 #include "UsmVideo.h"
+#ifdef __APPLE__
 #include <OpenGLES/ES3/gl.h>
+#else
+#include <GLES3/gl3.h>
+#endif
 #include <vpx/vpx_decoder.h>
 #include <fstream>
 #include <atomic>

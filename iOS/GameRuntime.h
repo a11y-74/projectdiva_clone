@@ -31,6 +31,8 @@ public:
     std::vector<SongChoice> Songs() const;
     SongChoice SelectedSong() const;
     void MenuAction(int action);
+    // Same directional, confirm and back actions for the pause and result screens.
+    void PlayMenuAction(int action);
     // Mirrors the Android port's menu touch result codes:
     // 1 = start, 2 = song selected, 3 = difficulty, 4 = menu action,
     // 5 = back, 6 = alternate vocal, 7 = title accepted, 9 = game files.

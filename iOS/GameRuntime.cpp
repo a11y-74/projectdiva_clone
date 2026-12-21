@@ -871,6 +871,30 @@ void GameRuntime::MenuAction(int action) {
     f.selectionElapsed = 0;
     if (f.mode == Mode::SongSelect) { p.RefreshAlternate(); p.SyncCurrentSongModules(); }
 }
+void GameRuntime::PlayMenuAction(int action) {
+    auto& session = impl_->game;
+    if (Finished()) {
+        switch (action) {
+        case 0: session->ResultMenuUp(); break;
+        case 1: session->ResultMenuDown(); break;
+        case 4: session->ResultMenuConfirm(); break;
+        case 5: session->ResultMenuCancel(); break;
+        }
+    } else if (Paused()) {
+        switch (action) {
+        case 0: session->PauseMenuUp(); break;
+        case 1: session->PauseMenuDown(); break;
+        case 2: session->PauseMenuLeft(); break;
+        case 3: session->PauseMenuRight(); break;
+        case 4: session->PauseMenuConfirm(); break;
+        case 5: session->PauseMenuCancel(); break;
+        }
+        if (action >= 2 && action <= 4) {
+            impl_->frontend.settings = session->Settings();
+            impl_->SaveSettings();
+        }
+    }
+}
 void GameRuntime::MenuScroll(int steps) {
     auto& f = impl_->frontend;
     if (f.mode != PortableDsc::FrontendMode::SongSelect || f.songs.empty() || !steps) return;

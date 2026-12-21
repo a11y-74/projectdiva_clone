@@ -1,0 +1,55 @@
+name: Linux build and smoke test
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Linux/**'
+      - '.github/workflows/build-linux.yml'
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ninja-build libsdl2-dev libgles2-mesa-dev libegl1-mesa-dev libvpx-dev ffmpeg xvfb xauth
+      - name: Build
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S Linux -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLINUX_SMOKE_TEST=ON
+          cmake --build build --target project-diva linux-smoke -j 4
+          strip -o ProjectDivaFT-Linux-x86_64 build/project-diva
+          ./ProjectDivaFT-Linux-x86_64 --version
+          ldd ProjectDivaFT-Linux-x86_64
+      - name: Exercise audio, controls and USM with generated media
+        env:
+          SDL_AUDIODRIVER: disk
+          SDL_DISKAUDIOFILE: output.raw
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          mkdir menu_sfx
+          ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=2 menu_vox.mp3 tone.ogg 'menu_sfx/se_ft_main_enter_01 (1).wav'
+          cp menu_vox.mp3 result_bgm.mp3
+          cp menu_vox.mp3 result_fail_bgm.mp3
+          ffmpeg -loglevel error -f lavfi -i color=c=red:s=64x64:d=1 -c:v libvpx-vp9 -pix_fmt yuv420p test.ivf
+          python3 - <<'PY'
+          import pathlib, struct
+          def chunk(name, data):
+              return struct.pack('>4sIH22x', name, 24+len(data), 24) + data
+          pathlib.Path('test.usm').write_bytes(chunk(b'CRID', b'') + chunk(b'@SFV', pathlib.Path('test.ivf').read_bytes()))
+          PY
+          xvfb-run -a ./build/linux-smoke
+          python3 -c "assert any(open('output.raw','rb').read()), 'Silent SDL output'"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linux-x86_64
+          path: ProjectDivaFT-Linux-x86_64
+          if-no-files-found: error
