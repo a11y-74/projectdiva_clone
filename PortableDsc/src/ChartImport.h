@@ -13,6 +13,13 @@ namespace Comfy::PortableDsc
         i32 mode = 0;
     };
 
+    struct ModeSection
+    {
+        double startTime = 0.0;
+        double endTime = 0.0;
+        bool valid = false;
+    };
+
     // Data actually consumed by PlayTestCore's ChartToPlayTestTargets:
     // original timeline, sync/chain flags, target spawn times and song offset.
     struct ImportedGameChart
@@ -25,6 +32,10 @@ namespace Comfy::PortableDsc
         TimeSpan duration = TimeSpan::Zero();
         std::vector<GameTarget> playable;
         std::vector<LyricCue> lyrics;
+        PlayStyleMode detectedStyle = PlayStyleMode::Arcade;
+        ModeSection chanceTime {};
+        std::vector<ModeSection> challengeTimes;
+        std::vector<ModeSection> techZones;
     };
 
     struct ScriptNameInfo
@@ -39,5 +50,6 @@ namespace Comfy::PortableDsc
 
     // Replicates the non-UI import pipeline in PVScriptUtil.cpp:25-92 and
     // PVScriptImportWindow.cpp:14-125, 127-144, 631-640.
-    bool ImportChart(const Chart& script, ImportedGameChart& out, std::string& error);
+    // targetDifficulty: 0=Easy, 1=Normal, 2=Hard, 3=Extreme, 4=ExExtreme, or -1 for unfiltered.
+    bool ImportChart(const Chart& script, ImportedGameChart& out, std::string& error, i32 targetDifficulty = -1);
 }

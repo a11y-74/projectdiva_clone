@@ -9,11 +9,15 @@ param(
     [string]$Zig,
     [switch]$Run,
     [switch]$UiOnly,
+    [switch]$WinOnly,
     [ValidatePattern('^[a-zA-Z0-9_-]+\.exe$')][string]$WinExeName = 'dsc-win.exe'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+$env:ZIG_GLOBAL_CACHE_DIR = 'C:\Users\Public\zig\cache'
+$env:ZIG_LOCAL_CACHE_DIR = 'C:\Users\Public\zig\local_cache'
+New-Item -ItemType Directory -Force -Path $env:ZIG_GLOBAL_CACHE_DIR, $env:ZIG_LOCAL_CACHE_DIR | Out-Null
 
 if (-not $Zig) { $Zig = $env:ZIG }
 if (-not $Zig) {
@@ -21,8 +25,12 @@ if (-not $Zig) {
     if ($onPath) { $Zig = $onPath.Source }
 }
 if (-not $Zig) {
-    $candidate = Join-Path $env:LOCALAPPDATA 'Temp\opencode\zig-x86_64-windows-0.14.1\zig.exe'
-    if (Test-Path $candidate) { $Zig = $candidate }
+    foreach ($candidate in @(
+        'C:\Users\Public\zig\zig-x86_64-windows-0.14.1\zig.exe',
+        (Join-Path $env:LOCALAPPDATA 'Temp\opencode\zig-x86_64-windows-0.14.1\zig.exe')
+    )) {
+        if (Test-Path $candidate) { $Zig = $candidate; break }
+    }
 }
 if (-not $Zig -or -not (Test-Path $Zig)) {
     throw 'zig.exe was not found. Pass -Zig <path>, set $env:ZIG, or add zig to PATH.'
@@ -55,6 +63,7 @@ $sources = @(
     (Join-Path $PSScriptRoot 'src\PortableChrome.cpp'),
     (Join-Path $PSScriptRoot 'src\PortableFArc.cpp'),
     (Join-Path $PSScriptRoot 'src\ModSongPack.cpp'),
+    (Join-Path $PSScriptRoot 'src\UsmDemux.cpp'),
     (Join-Path $PSScriptRoot 'src\MenuMusic.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Aet\AetSet.cpp'),
     (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth2D\Aet\AetSetFile.cpp'),
@@ -93,60 +102,92 @@ $includes = @(
     "-I$(Join-Path $root 'engine\Dependencies\dr_libs')"
 )
 
-$common = @('-std=c++17', '-O2', '-Wno-abstract-final-class') + $includes
+$common = @('-std=c++17', '-O3', '-DNDEBUG', '-march=x86_64_v2', '-ffunction-sections', '-fdata-sections', '-fms-extensions', '-Wno-abstract-final-class', '-Wno-switch', '-Wno-deprecated-declarations') + $includes
+$linkFlags = @('-Wl,--gc-sections')
 $outDir = Join-Path $PSScriptRoot 'build-pc'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+$music = Join-Path $root 'AndroidPort\app\src\main\apk_assets\music'
+if (Test-Path $music) {
+    $musicOut = New-Item -ItemType Directory -Force -Path (Join-Path $outDir 'assets/music')
+    Copy-Item -Force -Path (Join-Path $music '*.mp3') -Destination $musicOut.FullName
+}
 
-$zlibLib = Join-Path $outDir 'libcomfy_zlib.a'
-Write-Host "Building $zlibLib"
-$zlibInc = "-I$(Join-Path $root 'engine\Dependencies\zlib\include')"
-$zlibCArgs = @('-O2', $zlibInc) + ($zlibSources | ForEach-Object { $_ })
-Push-Location $outDir
-try {
-    & $Zig build-lib -static -lc -O ReleaseFast --name comfy_zlib $zlibInc @zlibSources
-    if ($LASTEXITCODE -ne 0) { throw "comfy_zlib build failed ($LASTEXITCODE)" }
-}
-finally {
-    Pop-Location
-}
+
 $zlibObj = Join-Path $outDir 'comfy_zlib.lib'
+if (-not $WinOnly -or -not (Test-Path $zlibObj)) {
+    Write-Host "Building $zlibObj"
+    $zlibInc = "-I$(Join-Path $root 'engine\Dependencies\zlib\include')"
+    Push-Location $outDir
+    try {
+        & $Zig build-lib -static -lc -O ReleaseFast --name comfy_zlib $zlibInc @zlibSources
+        if ($LASTEXITCODE -ne 0) { throw "comfy_zlib build failed ($LASTEXITCODE)" }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+$coreLib = Join-Path $outDir 'comfy_dsc.lib'
+$objDir = Join-Path $outDir 'obj'
+New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+Write-Host "Building $coreLib (compiling shared engine sources once)"
+$objFiles = New-Object System.Collections.Generic.List[string]
+$idx = 0
+foreach ($src in $sources) {
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($src)
+    $objPath = Join-Path $objDir ("{0:D2}_{1}.o" -f $idx, $baseName)
+    $objFiles.Add($objPath)
+    & $Zig c++ -c @common $src -o $objPath
+    if ($LASTEXITCODE -ne 0) { throw "Failed compiling $src ($LASTEXITCODE)" }
+    $idx++
+}
+if (Test-Path $coreLib) { Remove-Item -Force $coreLib }
+& $Zig ar rcs $coreLib @objFiles
+if ($LASTEXITCODE -ne 0) { throw "comfy_dsc.lib archive failed ($LASTEXITCODE)" }
+
 if ($UiOnly) {
-    & $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\ui_test.cpp') $zlibObj -o (Join-Path $outDir 'dsc-ui-test.exe')
+    & $Zig c++ @common (Join-Path $PSScriptRoot 'tests\ui_test.cpp') $coreLib $zlibObj @linkFlags -o (Join-Path $outDir 'dsc-ui-test.exe')
     if ($LASTEXITCODE -ne 0) { throw "dsc-ui-test build failed ($LASTEXITCODE)" }
-    & $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\chrome_test.cpp') $zlibObj -o (Join-Path $outDir 'dsc-chrome-test.exe')
+    & $Zig c++ @common (Join-Path $PSScriptRoot 'tests\chrome_test.cpp') $coreLib $zlibObj @linkFlags -o (Join-Path $outDir 'dsc-chrome-test.exe')
     if ($LASTEXITCODE -ne 0) { throw "dsc-chrome-test build failed ($LASTEXITCODE)" }
     return
 }
 
-$testExe = Join-Path $outDir 'dsc-test.exe'
-Write-Host "Building $testExe"
-& $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\test.cpp') $zlibObj -o $testExe
-if ($LASTEXITCODE -ne 0) { throw "dsc-test build failed ($LASTEXITCODE)" }
-
-$inspectExe = Join-Path $outDir 'dsc-inspect.exe'
-Write-Host "Building $inspectExe"
-& $Zig c++ @common @sources (Join-Path $PSScriptRoot 'src\main.cpp') $zlibObj -o $inspectExe
-if ($LASTEXITCODE -ne 0) { throw "dsc-inspect build failed ($LASTEXITCODE)" }
-
-$playExe = Join-Path $outDir 'dsc-play.exe'
-Write-Host "Building $playExe"
-& $Zig c++ @common @sources (Join-Path $PSScriptRoot 'src\play_harness.cpp') $zlibObj -o $playExe
-if ($LASTEXITCODE -ne 0) { throw "dsc-play build failed ($LASTEXITCODE)" }
-
 $winExe = Join-Path $outDir $WinExeName
-$uiExe = Join-Path $outDir 'dsc-ui-test.exe'
-Write-Host "Building $uiExe"
-& $Zig c++ @common @sources (Join-Path $PSScriptRoot 'tests\ui_test.cpp') $zlibObj -o $uiExe
-if ($LASTEXITCODE -ne 0) { throw "dsc-ui-test build failed ($LASTEXITCODE)" }
+if (-not $WinOnly) {
+    $testExe = Join-Path $outDir 'dsc-test.exe'
+    Write-Host "Building $testExe"
+    & $Zig c++ @common (Join-Path $PSScriptRoot 'tests\test.cpp') $coreLib $zlibObj @linkFlags -o $testExe
+    if ($LASTEXITCODE -ne 0) { throw "dsc-test build failed ($LASTEXITCODE)" }
+
+    $inspectExe = Join-Path $outDir 'dsc-inspect.exe'
+    Write-Host "Building $inspectExe"
+    & $Zig c++ @common (Join-Path $PSScriptRoot 'src\main.cpp') $coreLib $zlibObj @linkFlags -o $inspectExe
+    if ($LASTEXITCODE -ne 0) { throw "dsc-inspect build failed ($LASTEXITCODE)" }
+
+    $playExe = Join-Path $outDir 'dsc-play.exe'
+    Write-Host "Building $playExe"
+    & $Zig c++ @common (Join-Path $PSScriptRoot 'src\play_harness.cpp') $coreLib $zlibObj @linkFlags -o $playExe
+    if ($LASTEXITCODE -ne 0) { throw "dsc-play build failed ($LASTEXITCODE)" }
+
+    $uiExe = Join-Path $outDir 'dsc-ui-test.exe'
+    Write-Host "Building $uiExe"
+    & $Zig c++ @common (Join-Path $PSScriptRoot 'tests\ui_test.cpp') $coreLib $zlibObj @linkFlags -o $uiExe
+    if ($LASTEXITCODE -ne 0) { throw "dsc-ui-test build failed ($LASTEXITCODE)" }
+}
 
 Write-Host "Building $winExe"
 $winSources = @(
     (Join-Path $PSScriptRoot 'src\DesktopGlRender2DBackend.cpp'),
+    (Join-Path $PSScriptRoot 'src\Diva3DRenderer.cpp'),
+    (Join-Path $PSScriptRoot 'src\Diva3DPvPlayer.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth3D\ObjSet.cpp'),
+    (Join-Path $root 'engine\ComfyLib\src\Graphics\Auth3D\ObjSetFile.cpp'),
     (Join-Path $PSScriptRoot 'src\WinMediaPlayer.cpp'),
     (Join-Path $PSScriptRoot 'src\win_launcher.cpp')
 )
-$winLibs = @('-luser32', '-lgdi32', '-lwinmm', '-lopengl32', '-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lole32', '-lcomdlg32', '-lshell32')
-& $Zig c++ @common @sources @winSources $zlibObj @winLibs -o $winExe
+$winLibs = @('-luser32', '-lgdi32', '-lwinmm', '-lopengl32', '-lbcrypt', '-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lole32', '-lcomdlg32', '-lshell32', '-ldinput8', '-ldxguid')
+& $Zig c++ @common @winSources $coreLib $zlibObj @linkFlags @winLibs -o $winExe
 if ($LASTEXITCODE -ne 0) { throw "dsc-win build failed ($LASTEXITCODE)" }
 
 if ($Run) {

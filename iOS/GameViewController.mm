@@ -12,17 +12,282 @@
 #include "VideoPlayer.h"
 #include "VideoQuad.h"
 #include "UsmPlayer.h"
+#include "MobileStageVideo.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <zlib.h>
 
 namespace {
 struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
+
+uint16_t ZipLE16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
+uint32_t ZipLE32(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
+
+int ExtractZipArchive(const std::string& zipPath, const std::string& destDir) {
+    namespace fs = std::filesystem;
+    std::ifstream in(zipPath, std::ios::binary | std::ios::ate);
+    if (!in) return -1;
+    const size_t fileSize = static_cast<size_t>(in.tellg());
+    if (fileSize < 22) return -1;
+    // Locate End of Central Directory (EOCD 0x06054b50)
+    const size_t searchLen = std::min<size_t>(fileSize, 65557);
+    std::vector<uint8_t> tail(searchLen);
+    in.seekg(static_cast<std::streamoff>(fileSize - searchLen), std::ios::beg);
+    if (!in.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(searchLen))) return -1;
+    size_t eocdOff = std::string::npos;
+    for (size_t i = searchLen - 22; ; --i) {
+        if (ZipLE32(tail.data() + i) == 0x06054b50u) { eocdOff = i; break; }
+        if (i == 0) break;
+    }
+    if (eocdOff == std::string::npos) return -1;
+    const uint32_t cdSize = ZipLE32(tail.data() + eocdOff + 12);
+    const uint32_t cdOffset = ZipLE32(tail.data() + eocdOff + 16);
+    if (uint64_t(cdOffset) + cdSize > fileSize) return -1;
+
+    std::vector<uint8_t> cd(cdSize);
+    in.seekg(static_cast<std::streamoff>(cdOffset), std::ios::beg);
+    if (!in.read(reinterpret_cast<char*>(cd.data()), static_cast<std::streamsize>(cdSize))) return -1;
+
+    std::error_code ec;
+    fs::create_directories(destDir, ec);
+    const fs::path baseCanon = fs::weakly_canonical(destDir, ec);
+    int extracted = 0;
+    size_t pos = 0;
+    std::vector<uint8_t> compBuf, outBuf;
+    while (pos + 46 <= cd.size()) {
+        if (ZipLE32(cd.data() + pos) != 0x02014b50u) break;
+        const uint16_t method = ZipLE16(cd.data() + pos + 10);
+        const uint32_t compSize = ZipLE32(cd.data() + pos + 20);
+        const uint32_t uncompSize = ZipLE32(cd.data() + pos + 24);
+        const uint16_t nameLen = ZipLE16(cd.data() + pos + 28);
+        const uint16_t extraLen = ZipLE16(cd.data() + pos + 30);
+        const uint16_t commentLen = ZipLE16(cd.data() + pos + 32);
+        const uint32_t localOff = ZipLE32(cd.data() + pos + 42);
+        if (pos + 46 + nameLen + extraLen + commentLen > cd.size()) break;
+        std::string name(reinterpret_cast<const char*>(cd.data() + pos + 46), nameLen);
+        pos += 46 + nameLen + extraLen + commentLen;
+
+        std::replace(name.begin(), name.end(), '\\', '/');
+        while (!name.empty() && name.front() == '/') name.erase(name.begin());
+        if (name.empty() || name.find("..") != std::string::npos) continue;
+        const fs::path outPath = fs::path(destDir) / name;
+        if (name.back() == '/') {
+            fs::create_directories(outPath, ec);
+            continue;
+        }
+        if (uint64_t(localOff) + 30 > fileSize) continue;
+        uint8_t lfh[30];
+        in.seekg(static_cast<std::streamoff>(localOff), std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(lfh), 30) || ZipLE32(lfh) != 0x04034b50u) continue;
+        const uint64_t dataOff = uint64_t(localOff) + 30 + ZipLE16(lfh + 26) + ZipLE16(lfh + 28);
+        if (dataOff + compSize > fileSize) continue;
+
+        fs::create_directories(outPath.parent_path(), ec);
+        compBuf.resize(compSize);
+        in.seekg(static_cast<std::streamoff>(dataOff), std::ios::beg);
+        if (compSize > 0 && !in.read(reinterpret_cast<char*>(compBuf.data()), static_cast<std::streamsize>(compSize)))
+            continue;
+        std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+        if (!out) continue;
+        if (method == 0) {
+            if (compSize > 0) out.write(reinterpret_cast<const char*>(compBuf.data()), static_cast<std::streamsize>(compSize));
+            extracted++;
+        } else if (method == 8) {
+            outBuf.resize(std::max<size_t>(1, uncompSize));
+            z_stream zs {};
+            zs.next_in = compBuf.data();
+            zs.avail_in = static_cast<uInt>(compSize);
+            zs.next_out = outBuf.data();
+            zs.avail_out = static_cast<uInt>(outBuf.size());
+            if (inflateInit2(&zs, -MAX_WBITS) == Z_OK) {
+                const int rc = inflate(&zs, Z_FINISH);
+                const size_t produced = zs.total_out;
+                inflateEnd(&zs);
+                if (rc == Z_STREAM_END || produced == uncompSize) {
+                    if (produced > 0) out.write(reinterpret_cast<const char*>(outBuf.data()), static_cast<std::streamsize>(produced));
+                    extracted++;
+                }
+            }
+        }
+    }
+    return extracted;
+}
+}
+
+@interface DmaStoreViewController : UITableViewController <UISearchBarDelegate>
+@property (nonatomic, copy) NSString* modsRoot;
+@property (nonatomic, copy) void (^onInstalled)(void);
+@end
+
+@implementation DmaStoreViewController {
+    NSMutableArray<NSDictionary*>* _packs;
+    UISearchBar* _searchBar;
+    NSInteger _offset;
+    NSString* _query;
+    BOOL _loading;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"DMA Song Packs";
+    _packs = [NSMutableArray array];
+    _offset = 0;
+    _query = @"";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(closeTapped)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"Next Page" style:UIBarButtonItemStylePlain target:self action:@selector(nextPageTapped)];
+    _searchBar = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 48)];
+    _searchBar.placeholder = @"Search Song Pack or Author...";
+    _searchBar.delegate = self;
+    self.tableView.tableHeaderView = _searchBar;
+    [self fetchPage];
+}
+- (void)closeTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)nextPageTapped { _offset += 80; [self fetchPage]; }
+- (void)searchBarSearchButtonClicked:(UISearchBar*)searchBar {
+    [searchBar resignFirstResponder];
+    _query = searchBar.text ?: @"";
+    _offset = 0;
+    [self fetchPage];
+}
+- (void)fetchPage {
+    if (_loading) return;
+    _loading = YES;
+    self.title = @"Loading DMA...";
+    NSString* urlStr = [NSString stringWithFormat:@"https://divamodarchive.com/api/v1/posts?limit=80&offset=%ld", (long)_offset];
+    NSURL* url = [NSURL URLWithString:urlStr];
+    __weak DmaStoreViewController* weakSelf = self;
+    [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData* data, NSURLResponse*, NSError* err) {
+        NSMutableArray* parsed = [NSMutableArray array];
+        if (!err && data) {
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([json isKindOfClass:[NSArray class]]) {
+                NSString* qLow = [weakSelf ? _query : @"" lowercaseString];
+                for (NSDictionary* post in (NSArray*)json) {
+                    if (![post isKindOfClass:[NSDictionary class]]) continue;
+                    NSString* ptype = [post[@"post_type"] isKindOfClass:[NSString class]] ? post[@"post_type"] : @"";
+                    if ([ptype caseInsensitiveCompare:@"Song"] != NSOrderedSame) continue;
+                    NSString* name = [post[@"name"] isKindOfClass:[NSString class]] ? post[@"name"] : @"";
+                    NSArray* files = [post[@"files"] isKindOfClass:[NSArray class]] ? post[@"files"] : @[];
+                    NSArray* fnames = [post[@"file_names"] isKindOfClass:[NSArray class]] ? post[@"file_names"] : @[];
+                    NSString* chosenUrl = @"";
+                    NSString* chosenName = @"";
+                    for (NSUInteger i = 0; i < files.count; ++i) {
+                        NSString* u = [files[i] isKindOfClass:[NSString class]] ? files[i] : @"";
+                        NSString* fn = (i < fnames.count && [fnames[i] isKindOfClass:[NSString class]]) ? fnames[i] : @"";
+                        if (u.length == 0) continue;
+                        if ([[fn lowercaseString] hasSuffix:@".zip"]) { chosenUrl = u; chosenName = fn; break; }
+                        if (chosenUrl.length == 0) { chosenUrl = u; chosenName = fn.length ? fn : @"pack.zip"; }
+                    }
+                    if (chosenUrl.length == 0) continue;
+                    NSString* author = @"";
+                    NSArray* authors = [post[@"authors"] isKindOfClass:[NSArray class]] ? post[@"authors"] : @[];
+                    if (authors.count > 0 && [authors[0] isKindOfClass:[NSDictionary class]]) {
+                        id dn = authors[0][@"display_name"];
+                        if ([dn isKindOfClass:[NSString class]]) author = dn;
+                    }
+                    if (qLow.length > 0 && ![[name lowercaseString] containsString:qLow] && ![[author lowercaseString] containsString:qLow])
+                        continue;
+                    [parsed addObject:@{
+                        @"id": post[@"id"] ?: @0,
+                        @"name": name,
+                        @"author": author,
+                        @"fileName": chosenName,
+                        @"url": chosenUrl
+                    }];
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DmaStoreViewController* s = weakSelf;
+            if (!s) return;
+            s->_loading = NO;
+            s.title = [NSString stringWithFormat:@"DMA Song Packs (%lu)", (unsigned long)parsed.count];
+            [s->_packs setArray:parsed];
+            [s.tableView reloadData];
+        });
+    }] resume];
+}
+- (NSInteger)tableView:(UITableView*)tv numberOfRowsInSection:(NSInteger)section { return _packs.count; }
+- (UITableViewCell*)tableView:(UITableView*)tv cellForRowAtIndexPath:(NSIndexPath*)ip {
+    UITableViewCell* cell = [tv dequeueReusableCellWithIdentifier:@"dma"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"dma"];
+    NSDictionary* p = _packs[ip.row];
+    cell.textLabel.text = p[@"name"];
+    NSString* author = p[@"author"];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@%@", author.length ? [@"by " stringByAppendingString:author] : @"", author.length ? @" • " : @"", p[@"fileName"]];
+    return cell;
+}
+- (void)tableView:(UITableView*)tv didSelectRowAtIndexPath:(NSIndexPath*)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    NSDictionary* p = _packs[ip.row];
+    NSString* fname = p[@"fileName"];
+    if (![[fname lowercaseString] hasSuffix:@".zip"]) {
+        UIAlertController* a = [UIAlertController alertControllerWithTitle:p[@"name"]
+            message:[NSString stringWithFormat:@"Only .zip archives auto-extract on iOS (%@).", fname]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:a animated:YES completion:nil];
+        return;
+    }
+    UIAlertController* confirm = [UIAlertController alertControllerWithTitle:p[@"name"]
+        message:[NSString stringWithFormat:@"Download and install %@ into mods/?", fname]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Download" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+        [self downloadPack:p];
+    }]];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+- (void)downloadPack:(NSDictionary*)p {
+    UIAlertController* prog = [UIAlertController alertControllerWithTitle:p[@"name"]
+        message:@"Downloading from DivaModArchive..." preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:prog animated:YES completion:nil];
+    NSURL* url = [NSURL URLWithString:p[@"url"]];
+    NSString* modsDir = self.modsRoot;
+    __weak DmaStoreViewController* weakSelf = self;
+    [[NSURLSession.sharedSession downloadTaskWithURL:url completionHandler:^(NSURL* location, NSURLResponse*, NSError* err) {
+        int count = -1;
+        NSString* errMsg = err ? err.localizedDescription : nil;
+        if (!err && location) {
+            NSString* rawName = p[@"name"];
+            NSCharacterSet* bad = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+            NSString* safe = [[rawName componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
+            if (safe.length == 0) safe = [NSString stringWithFormat:@"dma_%@", p[@"id"]];
+            if (safe.length > 48) safe = [safe substringToIndex:48];
+            NSString* dest = [modsDir stringByAppendingPathComponent:safe];
+            count = ExtractZipArchive(location.path.UTF8String, dest.UTF8String);
+            if (count <= 0) errMsg = @"Failed to extract ZIP archive.";
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DmaStoreViewController* s = weakSelf;
+            if (!s) return;
+            [prog dismissViewControllerAnimated:YES completion:^{
+                NSString* msg = (count > 0)
+                    ? [NSString stringWithFormat:@"Installed %d files!", count]
+                    : (errMsg ?: @"Download failed.");
+                UIAlertController* done = [UIAlertController alertControllerWithTitle:p[@"name"]
+                    message:msg preferredStyle:UIAlertControllerStyleAlert];
+                [done addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+                    if (count > 0 && s.onInstalled) s.onInstalled();
+                }]];
+                [s presentViewController:done animated:YES completion:nil];
+            }];
+        });
+    }] resume];
+}
+@end
 
 @implementation GameViewController {
     EAGLView* _glView;
@@ -38,8 +303,10 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     Comfy::IOS::VideoPlayer _video;
     std::unique_ptr<Comfy::IOS::VideoQuad> _videoQuad;
     std::unique_ptr<Comfy::IOS::UsmPlayer> _usmPlayer;
+    std::unique_ptr<Comfy::Diva3D::MobileStageVideo> _wmvPlayer;
     Comfy::IOS::GameOffsets _offsets;
-    bool _paused, _videoActive, _usmActive, _pvAspectFill;
+    bool _paused, _videoActive, _usmActive, _wmvActive;
+    int _videoScaleMode;
     bool _loading;
     bool _loadingPlayable;
     double _loadingElapsed;
@@ -71,6 +338,9 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     bool _gpStickRight;
     bool _gpL2Down;
     bool _gpR2Down;
+    int _lastFpsLimit;
+    int _loadedSoundTheme;
+    double _menuUnlockTime;
 }
 - (void)loadView {
     _glView = [[EAGLView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -94,11 +364,14 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     _gpStickRight = false;
     _gpL2Down = false;
     _gpR2Down = false;
+    _menuUnlockTime = 0.0;
     NSString* fitConfig = [NSString stringWithUTF8String:Comfy::IOS::DocumentsPath().c_str()];
     fitConfig = [fitConfig stringByAppendingPathComponent:@"config/pv_aspect_fit.txt"];
     NSString* value = [[NSString stringWithContentsOfFile:fitConfig
         encoding:NSUTF8StringEncoding error:nil] lowercaseString];
-    _pvAspectFill = [value hasPrefix:@"fill"];
+    _videoScaleMode = [value hasPrefix:@"fill"] ? 1 : 0;
+    if ([NSUserDefaults.standardUserDefaults objectForKey:@"videoScaleMode"])
+        _videoScaleMode = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"videoScaleMode"];
     _audio.Open();
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioInterrupted:)
         name:AVAudioSessionInterruptionNotification object:nil];
@@ -151,6 +424,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
             if (!s || !s->_runtime) return;
             if (!s->_runtime->Playing()) {
                 if (!pressed) return;
+                [s->_glView makeCurrent];
                 if (noteBit == 2) {
                     if (s->_runtime->Screen() == 2) { [s uiSound:"se_ft_music_selector_enter_01"]; [s startSelectedSong]; }
                     else { s->_runtime->MenuAction(4); [s uiSound:"se_ft_sys_select_01"]; }
@@ -177,7 +451,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         dispatch_async(dispatch_get_main_queue(), ^{
             GameViewController* s = weakSelf;
             if (!s || !s->_runtime) return;
-            if (!s->_runtime->Playing()) { if (pressed) { s->_runtime->MenuAction(0); [s uiSound:"se_ft_music_selector_select_01"]; } return; }
+            if (!s->_runtime->Playing()) { if (pressed) { [s->_glView makeCurrent]; s->_runtime->MenuAction(0); [s uiSound:"se_ft_music_selector_select_01"]; } return; }
             const double t = [s cbfInputTime:0.0];
             if (pressed) s->_runtime->Press(40004, 1 << 0, t, 1u << 0); else s->_runtime->Release(40004, t);
         });
@@ -186,7 +460,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         dispatch_async(dispatch_get_main_queue(), ^{
             GameViewController* s = weakSelf;
             if (!s || !s->_runtime) return;
-            if (!s->_runtime->Playing()) { if (pressed) { s->_runtime->MenuAction(2); [s uiSound:"se_ft_music_selector_difficulty_change_01"]; } return; }
+            if (!s->_runtime->Playing()) { if (pressed) { [s->_glView makeCurrent]; s->_runtime->MenuAction(2); [s uiSound:"se_ft_music_selector_difficulty_change_01"]; } return; }
             const double t = [s cbfInputTime:0.0];
             if (pressed) s->_runtime->Press(40005, 1 << 1, t, 1u << 1); else s->_runtime->Release(40005, t);
         });
@@ -195,7 +469,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         dispatch_async(dispatch_get_main_queue(), ^{
             GameViewController* s = weakSelf;
             if (!s || !s->_runtime) return;
-            if (!s->_runtime->Playing()) { if (pressed) { s->_runtime->MenuAction(1); [s uiSound:"se_ft_music_selector_select_01"]; } return; }
+            if (!s->_runtime->Playing()) { if (pressed) { [s->_glView makeCurrent]; s->_runtime->MenuAction(1); [s uiSound:"se_ft_music_selector_select_01"]; } return; }
             const double t = [s cbfInputTime:0.0];
             if (pressed) s->_runtime->Press(40006, 1 << 2, t, 1u << 2); else s->_runtime->Release(40006, t);
         });
@@ -204,7 +478,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         dispatch_async(dispatch_get_main_queue(), ^{
             GameViewController* s = weakSelf;
             if (!s || !s->_runtime) return;
-            if (!s->_runtime->Playing()) { if (pressed) { s->_runtime->MenuAction(3); [s uiSound:"se_ft_music_selector_difficulty_change_01"]; } return; }
+            if (!s->_runtime->Playing()) { if (pressed) { [s->_glView makeCurrent]; s->_runtime->MenuAction(3); [s uiSound:"se_ft_music_selector_difficulty_change_01"]; } return; }
             const double t = [s cbfInputTime:0.0];
             if (pressed) s->_runtime->Press(40007, 1 << 3, t, 1u << 3); else s->_runtime->Release(40007, t);
         });
@@ -319,7 +593,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     [self.view addSubview:_menu];
 
     _status = [[UILabel alloc] initWithFrame:CGRectZero];
-    _status.text = @"Loading Project Diva FT…";
+    _status.text = @"Loading Project Diva Future Tone…";
     _status.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
     _status.textColor = UIColor.whiteColor;
     _status.textAlignment = NSTextAlignmentCenter;
@@ -334,7 +608,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     [_menu addSubview:_spinner];
 
     _reloadButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_reloadButton setTitle:@"Проверить снова / Reload" forState:UIControlStateNormal];
+    [_reloadButton setTitle:@"Reload" forState:UIControlStateNormal];
     _reloadButton.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     [_reloadButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     _reloadButton.backgroundColor = [UIColor colorWithRed:10.0/255.0 green:115.0/255.0 blue:127.0/255.0 alpha:1.0];
@@ -346,7 +620,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     [_menu addSubview:_reloadButton];
 
     _filesButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_filesButton setTitle:@"Открыть «Файлы» / Open Files" forState:UIControlStateNormal];
+    [_filesButton setTitle:@"Open Files" forState:UIControlStateNormal];
     _filesButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
     [_filesButton setTitleColor:[UIColor colorWithRed:0.45 green:0.88 blue:0.95 alpha:1.0] forState:UIControlStateNormal];
     _filesButton.layer.cornerRadius = 20.0;
@@ -395,6 +669,26 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     NSURL* url = [NSURL URLWithString:[@"shareddocuments://" stringByAppendingString:docs]];
     if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
 }
+- (void)loadSoundTheme {
+    _loadedSoundTheme = _runtime->SoundTheme();
+    _audio.StopMenuMusic();
+    NSString* assetsRoot = [NSString stringWithUTF8String:Comfy::IOS::ResolveAssetsRoot().c_str()];
+    _audio.LoadResultFailMusic([assetsRoot stringByAppendingPathComponent:@"result_fail_bgm.mp3"].UTF8String);
+    if (_loadedSoundTheme) {
+        NSString* root = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"music"];
+        const bool ft = _loadedSoundTheme == 2;
+        _audio.LoadMenuMusic([root stringByAppendingPathComponent:(ft ? @"deadheat.mp3" : @"ironia.mp3")].UTF8String);
+        _audio.LoadResultMusic([root stringByAppendingPathComponent:(ft ? @"doitagain.mp3" : @"shine.mp3")].UTF8String);
+    } else {
+        NSString* menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
+        if (![NSFileManager.defaultManager fileExistsAtPath:menuMusic])
+            menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox.mp3"];
+        if (!_audio.LoadMenuMusic(menuMusic.UTF8String))
+            NSLog(@"Menu music failed to decode: %@", menuMusic);
+        NSString* resultMusic = [assetsRoot stringByAppendingPathComponent:@"result_bgm.mp3"];
+        _audio.LoadResultMusic(resultMusic.UTF8String);
+    }
+}
 - (void)initializeEngine {
     if (_runtime || ![_glView makeCurrent] || !_glView.framebufferWidth) return;
     _runtime = std::make_unique<Comfy::IOS::GameRuntime>();
@@ -417,18 +711,11 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         // user-supplied menu WAV overrides from Files -> Project Diva FT -> Assets.
         _audio.LoadDevRomBank();
         _runtime->SetHitSoundNames(_audio.HitSoundNames());
+        _runtime->SetSlideNames(_audio.SlideSoundNames(),_audio.ChainSoundNames());
         _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
         _audio.LoadEffects([assetsRoot stringByAppendingPathComponent:@"sfx"].UTF8String);
         _audio.LoadEffects([assetsRoot stringByAppendingPathComponent:@"menu_sfx"].UTF8String);
-        NSString* menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox_ipad.mp3"];
-        if (![NSFileManager.defaultManager fileExistsAtPath:menuMusic])
-            menuMusic = [assetsRoot stringByAppendingPathComponent:@"menu_vox.mp3"];
-        if (!_audio.LoadMenuMusic(menuMusic.UTF8String))
-            NSLog(@"Menu music failed to decode: %@", menuMusic);
-        NSString* resultMusic = [assetsRoot stringByAppendingPathComponent:@"result_bgm.mp3"];
-        _audio.LoadResultMusic(resultMusic.UTF8String);
-        NSString* resultFailMusic = [assetsRoot stringByAppendingPathComponent:@"result_fail_bgm.mp3"];
-        _audio.LoadResultFailMusic(resultFailMusic.UTF8String);
+        [self loadSoundTheme];
         [self resizeEngine];
         [_spinner stopAnimating];
         _spinner.hidden = YES;
@@ -440,6 +727,24 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 - (void)refreshGesture:(UILongPressGestureRecognizer*)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan) [self refreshMods];
 }
+
+- (void)openDmaStore {
+    if (self.presentedViewController) return;
+    DmaStoreViewController* store = [[DmaStoreViewController alloc] initWithStyle:UITableViewStylePlain];
+    NSString* docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    std::string modsPath = (docsDir ? std::string(docsDir.UTF8String) : std::string()) + "/mods";
+    std::error_code ec;
+    std::filesystem::create_directories(modsPath, ec);
+    store.modsRoot = [NSString stringWithUTF8String:modsPath.c_str()];
+    __weak GameViewController* weakSelf = self;
+    store.onInstalled = ^{
+        [weakSelf refreshMods];
+    };
+    UINavigationController* nav = [[UINavigationController alloc] initWithRootViewController:store];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
 - (void)refreshMods {
     if (_runtime && _runtime->Playing()) return;
     if (![_glView makeCurrent]) return;
@@ -460,6 +765,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 }
 - (void)updateMenuAudio:(double)dt {
     if (!_runtime) return;
+    if (_loadedSoundTheme != _runtime->SoundTheme()) [self loadSoundTheme];
     _audio.SetVolumes(_runtime->ButtonVolume(), _runtime->SeVolume());
     _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
     // Only the main mode-selection menu (1) plays the looping VOX BGM;
@@ -551,8 +857,8 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
                 s->_audio.SetPreviewGain(0.55f);
                 s->_audio.PlayPreview();
             }
-            // Keep last 12 decoded previews in RAM for instant switching
-            if (s->_previewCache.size() >= 12) s->_previewCache.erase(s->_previewCache.begin());
+            // Keep last 4 decoded previews in RAM to avoid wasting ~55 MB on iOS
+            if (s->_previewCache.size() >= 4) s->_previewCache.erase(s->_previewCache.begin());
             s->_previewCache.emplace_back(decodePath, std::move(decoded));
         });
     });
@@ -576,7 +882,10 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 - (void)startSelectedSong {
     if (!_runtime) return;
     [self stopPreview];
+    _previewCache.clear();
+    _previewCache.shrink_to_fit();
     _audio.StopMenuMusic();
+    [_glView makeCurrent];
     const auto choice = _runtime->SelectedSong();
     if (choice.chart.empty()) return;
     _runtime->SetLoading();
@@ -610,9 +919,14 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     if (_audio.Duration() > 0.0)
         _runtime->SetSongAudioDuration(std::max(0.0, _audio.Duration() - _offsets.song));
     _audio.SetVocals(true);
-    _videoActive = _usmActive = false;
+    _videoActive = _usmActive = _wmvActive = false;
+    _wmvPlayer.reset();
     std::string videoMessage = "The PV decoder could not open this file.";
-    if (!choice.video.empty() && [_glView makeCurrent]) {
+    // If this song has a 3D PV (including 3D PVs with a stage-screen video like 2D Dream Fever),
+    // let Diva3DPvPlayer drive both the 3D stage and its stage-monitor video texture instead of
+    // opening a conflicting fullscreen 2D video player!
+    const bool willUse3D = _runtime->WillPlay3DPv(choice, false);
+    if (!willUse3D && !choice.video.empty() && [_glView makeCurrent]) {
         NSString* moviePath = [NSString stringWithUTF8String:choice.video.c_str()];
         if ([moviePath.pathExtension caseInsensitiveCompare:@"usm"] == NSOrderedSame) {
             _usmPlayer = std::make_unique<Comfy::IOS::UsmPlayer>();
@@ -620,11 +934,18 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
                 [NSString stringWithFormat:@"projectdiva-%@.ivf", [[NSUUID UUID] UUIDString]]];
             _usmActive = _usmPlayer->Open(choice.video, cache.UTF8String, videoMessage);
             if (!_usmActive) _usmPlayer.reset();
+        } else if ([moviePath.pathExtension caseInsensitiveCompare:@"wmv"] == NSOrderedSame ||
+                   [moviePath.pathExtension caseInsensitiveCompare:@"asf"] == NSOrderedSame) {
+            _wmvPlayer = Comfy::Diva3D::CreateMobileStageVideo();
+            _wmvActive = _wmvPlayer && _wmvPlayer->Open(choice.video);
+            if (!_wmvActive) _wmvPlayer.reset();
         } else {
             _videoActive = _video.Open([NSURL fileURLWithPath:moviePath], _glView.context);
         }
     }
-    const bool videoError = !choice.video.empty() && !_videoActive && !_usmActive;
+    const bool fallback3D = !willUse3D && !_videoActive && !_usmActive && !_wmvActive && _runtime->WillPlay3DPv(choice, true);
+    _runtime->SetExternalVideoActive(_videoActive || _usmActive || _wmvActive);
+    const bool videoError = !willUse3D && !fallback3D && !choice.video.empty() && !_videoActive && !_usmActive && !_wmvActive;
     if (videoError) {
         UIAlertController* notice = [UIAlertController alertControllerWithTitle:@"PV unavailable"
             message:[NSString stringWithUTF8String:videoMessage.c_str()]
@@ -669,6 +990,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 - (void)startDisplayLink {
     if (_displayLink) return;
     _lastTick = mach_absolute_time();
+    _lastFpsLimit = -1;
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(draw:)];
     if (@available(iOS 15.0, *)) {
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
@@ -699,6 +1021,26 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     if (![_glView makeCurrent] || !_glView.framebufferWidth || !_glView.framebufferHeight) return;
     [self initializeEngine];
+    if (_runtime && !_runtime->Playing() && _runtime->TakeRefreshModsRequest()) {
+        [self refreshMods];
+        return;
+    }
+    if (_runtime && !_runtime->Playing() && _runtime->TakeOpenStoreRequest()) {
+        [self openDmaStore];
+        return;
+    }
+    if (_runtime) _videoScaleMode = _runtime->VideoScaling();
+    const int limit = _runtime ? _runtime->FpsLimit() : 0;
+    if (limit != _lastFpsLimit) {
+        _lastFpsLimit = limit;
+        const int maximum = (int)UIScreen.mainScreen.maximumFramesPerSecond;
+        const int target = limit ? std::min(limit, maximum) : maximum;
+        if (@available(iOS 15.0, *)) {
+            _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(std::min(60, target), target, target);
+        } else {
+            _displayLink.preferredFramesPerSecond = target;
+        }
+    }
     [_glView bindFramebuffer];
     const uint64_t now = mach_absolute_time();
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
@@ -782,7 +1124,12 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     }
     if (_runtime && !_runtime->Playing()) _runtime->Update(0, dt);
     [self updateMenuAudio:dt];
-    if (_runtime) _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
+    if (_runtime) {
+        _audio.SetHitSoundIndex(_runtime->HitSoundIndex());
+        _audio.SetSlideSounds(_runtime->SlideIndex(),_runtime->ChainIndex());
+        Comfy::PortableDsc::SoundEvent preview {};
+        if (_runtime->TakePreview(preview)) _audio.Handle(preview);
+    }
     glViewport(0, 0, _glView.framebufferWidth, _glView.framebufferHeight);
     glClearColor(0.004f, 0.035f, 0.075f, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
@@ -796,15 +1143,25 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         if (frame) {
             if (!_videoQuad) _videoQuad = std::make_unique<Comfy::IOS::VideoQuad>();
             _videoQuad->Draw(frame, _videoWidth, _videoHeight, _glView.framebufferWidth,
-                             _glView.framebufferHeight, _pvAspectFill);
+                             _glView.framebufferHeight, _videoScaleMode);
             videoVisible = true;
         }
     }
     if (_usmActive && _runtime && _runtime->Playing() &&
         mediaTime + _offsets.movie >= 0.0 &&
         _usmPlayer->Frame(mediaTime + _offsets.movie)) {
-        _usmPlayer->Draw(_glView.framebufferWidth, _glView.framebufferHeight, _pvAspectFill);
+        _usmPlayer->Draw(_glView.framebufferWidth, _glView.framebufferHeight, _videoScaleMode);
         videoVisible = true;
+    }
+    if (_wmvActive && _wmvPlayer && _runtime && _runtime->Playing() &&
+        mediaTime + _offsets.movie >= 0.0) {
+        const GLuint wmvTex = _wmvPlayer->Frame(mediaTime + _offsets.movie);
+        if (wmvTex) {
+            if (!_videoQuad) _videoQuad = std::make_unique<Comfy::IOS::VideoQuad>();
+            _videoQuad->Draw(wmvTex, 1280, 720, _glView.framebufferWidth,
+                             _glView.framebufferHeight, _videoScaleMode);
+            videoVisible = true;
+        }
     }
     if (_usmActive && _usmPlayer->Failed()) {
         NSString* message = [NSString stringWithUTF8String:_usmPlayer->Error().c_str()];
@@ -854,8 +1211,12 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     _menuMomentumAccum = 0.0f;
     _loading = NO;
     [self stopPreview];
+    _audio.UnloadSong();
+    [_glView makeCurrent];
     _video.Close(); _videoActive = NO;
     _usmPlayer.reset(); _usmActive = NO;
+    _wmvPlayer.reset(); _wmvActive = NO;
+    _menuUnlockTime = CACurrentMediaTime() + 0.25;
     if (_runtime) _runtime->Stop();
 }
 - (void)togglePause {
@@ -900,6 +1261,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 }
 - (void)handleTouches:(NSSet<UITouch*>*)touches began:(BOOL)began {
     if (!_runtime || _loading) return;
+    [_glView makeCurrent];
     const auto vp = Comfy::PortableDsc::AdaptiveViewport::FromFramebuffer(
         _glView.framebufferWidth, _glView.framebufferHeight);
     for (UITouch* touch in touches) {
@@ -925,6 +1287,13 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
                 }
             }
             if (began) {
+                if (CACurrentMediaTime() < _menuUnlockTime) continue;
+                if (_menuDragTouchId < 0 && _runtime->MenuPointerDown(x, y)) {
+                    _menuDragTouchId = id;
+                    _menuDragScrolled = true;
+                    [self uiSound:"se_ft_sys_select_01"];
+                    continue;
+                }
                 _touchX[id] = x; _touchY[id] = y;
                 _menuMomentumY = 0.0f;
                 _menuMomentumAccum = 0.0f;
@@ -940,6 +1309,13 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
                 }
                 continue;
             }
+            if (_runtime->IsModDragging() && id == _menuDragTouchId) {
+                _runtime->MenuPointerUp();
+                _menuDragTouchId = -1;
+                _menuDragScrolled = false;
+                [self uiSound:"se_ft_sys_enter_01"];
+                continue;
+            }
             const bool wasDragged = (id == _menuDragTouchId && _menuDragScrolled);
             if (id == _menuDragTouchId) {
                 if (wasDragged && std::abs(_menuDragVelY) > 180.0f) {
@@ -952,12 +1328,15 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
                 _menuDragScrolled = false;
             }
             auto it = _touchX.find(id);
-            const float dx = it == _touchX.end() ? 0 : x - it->second;
             auto iy = _touchY.find(id);
-            const float dy = iy == _touchY.end() ? 0 : y - iy->second;
+            const bool hadOrigin = (it != _touchX.end() && iy != _touchY.end());
+            const float dx = hadOrigin ? x - it->second : 0.0f;
+            const float dy = hadOrigin ? y - iy->second : 0.0f;
             _touchX.erase(id);
             _touchY.erase(id);
-            if (wasDragged) continue;
+            // Ignore touches that did not begin in the menu (e.g. finger-lift after
+            // tapping Pause -> Exit to Song Select, which would otherwise land on Start!).
+            if (!hadOrigin || wasDragged) continue;
             if (std::abs(dy) > 65.0f && std::abs(dy) > std::abs(dx)) {
                 _runtime->MenuScroll(-static_cast<int>(std::clamp(std::round(dy / 55.0f), -6.0f, 6.0f)));
                 [self uiSound:"se_ft_music_selector_select_01"];
@@ -1009,8 +1388,18 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
 }
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self handleTouches:touches began:YES]; }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    if (_paused || !_runtime) return;
+    if (!_runtime) return;
     if (!_runtime->Playing()) {
+        if (_runtime->IsModDragging() && _menuDragTouchId >= 0) {
+            for (UITouch* touch in touches) {
+                const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
+                if (id != _menuDragTouchId) continue;
+                float x = 0.0f, y = 0.0f;
+                [self worldCoordsForTouch:touch outX:&x outY:&y];
+                _runtime->MenuPointerMove(x, y);
+            }
+            return;
+        }
         if (_runtime->Screen() == 2 && _menuDragTouchId >= 0) {
             const double now = CACurrentMediaTime();
             for (UITouch* touch in touches) {
@@ -1037,7 +1426,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         }
         return;
     }
-    if (_runtime->Paused() || _runtime->Finished()) return;
+    if (_paused || _runtime->Paused() || _runtime->Finished()) return;
     for (UITouch* touch in touches) {
         const int id = static_cast<int>(reinterpret_cast<uintptr_t>((__bridge void*)touch) & 0x3fffffff);
         auto it = _slideTouchX.find(id);
@@ -1067,6 +1456,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
         _heldSongArrows.erase(id);
         _touchX.erase(id); _touchY.erase(id);
         if (id == _menuDragTouchId) {
+            if (_runtime && _runtime->IsModDragging()) _runtime->MenuPointerUp();
             _menuDragTouchId = -1;
             _menuDragAccumY = 0.0f;
             _menuDragVelY = 0.0f;
@@ -1078,7 +1468,7 @@ struct HeldSongArrow { int direction; double elapsed = 0.0, next = 0.35; };
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self suspendGame];
     if ([_glView makeCurrent]) {
-        _video.Close(); _usmPlayer.reset(); _videoQuad.reset(); _runtime.reset();
+        _video.Close(); _usmPlayer.reset(); _wmvPlayer.reset(); _videoQuad.reset(); _runtime.reset();
     }
 }
 @end

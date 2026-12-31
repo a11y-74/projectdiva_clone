@@ -1,6 +1,7 @@
 #include "AetRenderer.h"
 #include "Renderer2D.h"
 #include "Misc/StringUtil.h"
+#include <climits>
 
 namespace Comfy::Render
 {
@@ -69,11 +70,18 @@ namespace Comfy::Render
 			if (handled) return;
 		}
 
-		auto[tex, spr] = GetSprite(obj.Video, obj.SpriteFrame);
+		const Graphics::Tex* tex = nullptr;
+		const Graphics::Spr* spr = nullptr;
 		if (obj.SourceLayer->RenderOverride.UseTexSpr)
 		{
 			tex = obj.SourceLayer->RenderOverride.Tex;
 			spr = obj.SourceLayer->RenderOverride.Spr;
+		}
+		else
+		{
+			auto resolved = GetSprite(obj.Video, obj.SpriteFrame);
+			tex = resolved.Tex;
+			spr = resolved.Spr;
 		}
 
 		const auto objTransform = AetUtil::CombineTransformsCopy(obj.Transform, transform);
@@ -115,18 +123,32 @@ namespace Comfy::Render
 		if (objMaskCallback && objMaskCallback(maskObj, obj, transform))
 			return;
 
-		auto[maskTex, maskSpr] = GetSprite(maskObj.Video, maskObj.SpriteFrame);
+		const Graphics::Tex* maskTex = nullptr;
+		const Graphics::Spr* maskSpr = nullptr;
 		if (maskObj.SourceLayer->RenderOverride.UseTexSpr)
 		{
 			maskTex = maskObj.SourceLayer->RenderOverride.Tex;
 			maskSpr = maskObj.SourceLayer->RenderOverride.Spr;
 		}
+		else
+		{
+			auto resolved = GetSprite(maskObj.Video, maskObj.SpriteFrame);
+			maskTex = resolved.Tex;
+			maskSpr = resolved.Spr;
+		}
 
-		auto[tex, spr] = GetSprite(obj.Video, obj.SpriteFrame);
+		const Graphics::Tex* tex = nullptr;
+		const Graphics::Spr* spr = nullptr;
 		if (obj.SourceLayer->RenderOverride.UseTexSpr)
 		{
 			tex = obj.SourceLayer->RenderOverride.Tex;
 			spr = obj.SourceLayer->RenderOverride.Spr;
+		}
+		else
+		{
+			auto resolved = GetSprite(obj.Video, obj.SpriteFrame);
+			tex = resolved.Tex;
+			spr = resolved.Spr;
 		}
 
 		const auto objTransform = AetUtil::CombineTransformsCopy(obj.Transform, transform);

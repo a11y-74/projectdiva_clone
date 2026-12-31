@@ -58,8 +58,13 @@ namespace Comfy::PortableDsc
 		hudData.TapPadOpacity = Clamp(static_cast<f32>(session.Settings().tapPadOpacity) * 0.01f, 0.0f, 1.0f);
 		hudData.Language = frame.pauseMenu.settings.language;
 		hudData.CurrentLyric = frame.hud.currentLyric;
+		hudData.ChanceTimeSlide = frame.chanceTime.slideProgress;
 		hudData.BottomOffset = bottomOffset;
-		hudData.ShowTouchPauseButton = !frame.pauseMenu.active && !frame.resultMenu.active;
+		#if defined(_WIN32)
+        hudData.ShowTouchPauseButton = false;
+#else
+        hudData.ShowTouchPauseButton = !frame.pauseMenu.active && !frame.resultMenu.active;
+#endif
 		return hudData;
 	}
 
@@ -96,7 +101,8 @@ namespace Comfy::PortableDsc
 
 		renderHelper.UpdateAsyncLoading(renderer);
 		renderHelper.SetAetSprGetter(renderer);
-		SetTargetRenderHelperMixMode(renderHelper, renderer, frame.hud.modifiers.tapMode);
+		const bool useMixUi = frame.hud.modifiers.tapMode || session.Settings().classicControls;
+		SetTargetRenderHelperMixMode(renderHelper, renderer, useMixUi);
 		SetTargetRenderHelperIconStyle(renderHelper, session.Settings().noteIconStyle);
 
 		// Result screen is a completely separate screen (never an overlay over gameplay video/HUD).
@@ -120,13 +126,12 @@ namespace Comfy::PortableDsc
 			bg.DrawDim = true;
 			bg.PlaybackTime = TimeSpan::FromSeconds(frame.hud.playbackTime);
 			renderHelper.DrawBackground(renderer, bg);
+			// Only draw the dark fallback band below y=1080 when no 3D PV or 2D video is behind it!
+			if (bottomHudOffset > 0.0f)
+				renderer.Draw(Render::RenderCommand2D(
+					vec2(0.0f, 1080.0f), vec2(virtualWidth, bottomHudOffset),
+					vec4(0.004f, 0.035f, 0.075f, 1.0f)));
 		}
-		// The 4:3 extension below the 1080 stage is a themed band, not a
-		// stretched playfield. Bottom HUD elements are anchored inside it.
-		if (bottomHudOffset > 0.0f)
-			renderer.Draw(Render::RenderCommand2D(
-				vec2(0.0f, 1080.0f), vec2(virtualWidth, bottomHudOffset),
-				vec4(0.004f, 0.035f, 0.075f, 1.0f)));
 
 		// Classic pads sit under every flying note and under the pause/result
 		// popups. Draw them before queueing targets so the later flush paints
@@ -221,6 +226,11 @@ namespace Comfy::PortableDsc
 			out.ChainStart = item.target.chainStart;
 			out.ChainHit = item.target.chainHit;
 			out.Chance = item.target.chance;
+			out.Double = item.target.isDouble;
+			out.Long = item.target.isLong;
+			out.Link = item.target.isLink;
+			out.Rush = item.target.isRush;
+			out.ChanceGold = item.target.chanceGold;
 			out.Position = vec2(chartX(item.target.x), item.target.y);
 			out.Progress = item.target.progress;
 			out.Scale = item.target.scale;
@@ -256,6 +266,12 @@ namespace Comfy::PortableDsc
 			out.Sync = b.sync;
 			out.Chain = b.chain;
 			out.ChainStart = b.chainStart;
+			out.Chance = b.chance;
+			out.Double = b.isDouble;
+			out.Long = b.isLong;
+			out.Link = b.isLink;
+			out.Rush = b.isRush;
+			out.ChanceGold = b.chanceGold;
 			out.Position = vec2(chartX(b.x), b.y);
 			out.Progress = b.progress;
 			out.Scale = b.scale;
@@ -263,8 +279,11 @@ namespace Comfy::PortableDsc
 
 		// In Tap Mode the four large pad sprites belong behind the chart,
 		// not on top of authored targets/buttons/trails.
-		if (!frame.hud.modifiers.tapMode)
+		if (!useMixUi)
+		{
+			DrawNewClassicsUnderlay(renderer, renderHelper, frame, chartScale, inset);
 			renderHelperEx.Flush(renderer, renderHelper);
+		}
 
 		// 3. Original Arcade / Future Tone HUD (Life, Clear Gauge %, Score, LevelInfo without Practice bar)
 		// drawHud=false lets the host draw the HUD in a separate top-pinned pass
@@ -278,10 +297,14 @@ namespace Comfy::PortableDsc
 				hudData.ScreenLeft = -extra;
 				hudData.ScreenRight = 1920.0f + extra;
 			}
+			DrawNewClassicsChanceFrame(renderer, renderHelper, frame);
 			DrawArcadeHUD(renderer, renderHelper, hudData);
 		}
-		if (frame.hud.modifiers.tapMode)
+		if (useMixUi)
+		{
+			DrawNewClassicsUnderlay(renderer, renderHelper, frame, chartScale, inset);
 			renderHelperEx.Flush(renderer, renderHelper);
+		}
 
 		// 4. Score text (PlayTestCore.cpp:775-830)
 		if (frame.hasChainText)
@@ -305,6 +328,8 @@ namespace Comfy::PortableDsc
 		}
 		if (frame.chanceSuccessElapsed >= 0.0f)
 			DrawChanceSuccessBanner(renderer, renderHelper, frame.chanceSuccessElapsed);
+		if (drawHud)
+			DrawNewClassicsOverlay(renderer, renderHelper, frame, chartScale, inset);
 
 		// 5. Pause toggle fade & Pause Menu (PlayTestCore.cpp:837-869).
 		// When drawHud=false the host draws DrawArcadeHUD right after this pass,

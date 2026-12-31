@@ -1,4 +1,5 @@
 #include "ChartImport.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <optional>
@@ -14,10 +15,17 @@ namespace Comfy::PortableDsc
             f32 bpm;
             TimeSignature signature;
         };
+        struct ModeCue
+        {
+            double time = 0.0;
+            i32 difficulty = 0;
+            i32 mode = 0;
+        };
         struct Decomposed
         {
             std::vector<FlyingCommand> flying;
             std::vector<LyricCue> lyrics;
+            std::vector<ModeCue> modes;
             std::optional<double> musicPlay, moviePlay;
             double pvEnd = 0.0;
         };
@@ -52,6 +60,10 @@ namespace Comfy::PortableDsc
                 }
                 else if (cmd.Type == PVCommandType::Lyric)
                     result.lyrics.push_back({ time, static_cast<i32>(cmd.Param[0]), static_cast<i32>(cmd.Param[1]) });
+                else if (cmd.Type == PVCommandType::ModeSelect)
+                    result.modes.push_back({ time, static_cast<i32>(cmd.Param[0]), static_cast<i32>(cmd.Param[1]) });
+                else if (cmd.Type == PVCommandType::EditModeSelect)
+                    result.modes.push_back({ time, -1, static_cast<i32>(cmd.Param[0]) });
                 else if (cmd.Type == PVCommandType::MusicPlay && !result.musicPlay)
                     result.musicPlay = time;
                 else if (cmd.Type == PVCommandType::MoviePlay && !result.moviePlay)
@@ -63,7 +75,7 @@ namespace Comfy::PortableDsc
         }
 
         bool Build(const Chart& script, const Decomposed& decomposed, double offset,
-                   ImportedGameChart& out, std::string& error)
+                   ImportedGameChart& out, std::string& error, i32 targetDifficulty)
         {
             out.tempo.Reset();
             out.tempo.RebuildAccelerationStructure();
@@ -94,7 +106,9 @@ namespace Comfy::PortableDsc
             }
 
             std::vector<TimelineTarget> timeline;
+            std::vector<double> extraDurations;
             timeline.reserve(script.notes.size());
+            extraDurations.reserve(script.notes.size());
             for (const auto& note : script.notes)
             {
                 GameTarget game {};
@@ -110,21 +124,48 @@ namespace Comfy::PortableDsc
                 target.Flags.IsHold = game.hold;
                 target.Flags.IsChain = game.chain;
                 target.Flags.IsChance = game.chance;
+                target.Flags.IsDouble = game.isDouble;
+                target.Flags.IsLong = game.isLong;
+                target.Flags.IsLongEnd = game.isLongEnd;
+                target.Flags.IsLink = game.isLink;
+                target.Flags.IsLinkEnd = game.isLinkEnd;
+                target.Flags.IsRush = game.isRush;
                 target.Properties.Position = { game.x, game.y };
                 target.Properties.Angle = game.angle;
                 target.Properties.Frequency = game.frequency;
                 target.Properties.Amplitude = game.amplitude;
                 target.Properties.Distance = game.distance;
                 timeline.push_back(target);
+                extraDurations.push_back(game.longDurationSeconds);
             }
+            // Mirror SortedTargetList's exact (Tick, Count - Type) stable sort order to preserve longDurationSeconds
+            std::vector<std::size_t> sortOrder(timeline.size());
+            for (std::size_t i = 0; i < sortOrder.size(); ++i) sortOrder[i] = i;
+            std::stable_sort(sortOrder.begin(), sortOrder.end(), [&](std::size_t a, std::size_t b) {
+                const u64 wa = (static_cast<u64>(timeline[a].Tick.Ticks()) << 32) | static_cast<u64>(static_cast<u8>(Studio::Editor::ButtonType::Count) - static_cast<u8>(timeline[a].Type));
+                const u64 wb = (static_cast<u64>(timeline[b].Tick.Ticks()) << 32) | static_cast<u64>(static_cast<u8>(Studio::Editor::ButtonType::Count) - static_cast<u8>(timeline[b].Type));
+                return wa < wb;
+            });
             out.targets.Clear();
             out.targets = std::move(timeline); // Original sort + sync and chain flag generation.
             out.playable.clear();
             out.playable.reserve(out.targets.size());
-            for (auto& target : out.targets)
+            bool inLinkChain = false;
+            for (std::size_t idx = 0; idx < out.targets.size(); ++idx)
             {
+                auto& target = out.targets[idx];
                 if (target.Flags.IsChain && !target.Flags.IsChainStart)
                     target.Properties.Position.x -= 32.0f * (target.Type == Studio::Editor::ButtonType::SlideL ? -1.0f : +1.0f);
+                if (target.Flags.IsLink)
+                {
+                    if (!inLinkChain)
+                    {
+                        target.Flags.IsLinkStart = true;
+                        inLinkChain = true;
+                    }
+                    if (target.Flags.IsLinkEnd)
+                        inLinkChain = false;
+                }
                 const auto times = out.tempo.GetTargetSpawnTimes(target);
                 GameTarget game {};
                 game.spawnSeconds = std::max(times.TargetTime.TotalSeconds(), 0.0);
@@ -133,6 +174,14 @@ namespace Comfy::PortableDsc
                 game.hold = target.Flags.IsHold;
                 game.chain = target.Flags.IsChain;
                 game.chance = target.Flags.IsChance;
+                game.isDouble = target.Flags.IsDouble;
+                game.isLong = target.Flags.IsLong;
+                game.isLongEnd = target.Flags.IsLongEnd;
+                game.isLink = target.Flags.IsLink;
+                game.isLinkStart = target.Flags.IsLinkStart;
+                game.isLinkEnd = target.Flags.IsLinkEnd;
+                game.isRush = target.Flags.IsRush;
+                game.longDurationSeconds = idx < sortOrder.size() ? extraDurations[sortOrder[idx]] : 0.0;
                 game.x = target.Properties.Position.x;
                 game.y = target.Properties.Position.y;
                 game.angle = target.Properties.Angle;
@@ -149,6 +198,64 @@ namespace Comfy::PortableDsc
             out.lyrics.reserve(decomposed.lyrics.size());
             for (const auto& lyr : decomposed.lyrics)
                 out.lyrics.push_back({ std::max(0.0, lyr.time + offset), lyr.index, lyr.mode });
+
+            // Extract MODE_SELECT sections (filtered by difficulty bitmask 1=Easy..16=ExExtreme when known):
+            //  - 1 -> 3: Arcade Challenge Time (rainbow trails only; NOT Console Chance Time!)
+            //  - 4 -> 5: New Classics / F / F2nd / X Console Chance Time (Star Gauge + black frames + banners)
+            //  - 8 -> 9: Technical Zone
+            // Matches nc-main/src/shared.h:21-28 & nc-main/src/mod.cpp:282-309.
+            out.detectedStyle = DetectChartStyle(script);
+            out.chanceTime = {};
+            out.challengeTimes.clear();
+            out.techZones.clear();
+            const i32 diffBit = (targetDifficulty >= 0 && targetDifficulty <= 4) ? (1 << targetDifficulty) : 0;
+            double pendingChallengeStart = -1.0;
+            double pendingChanceStart = -1.0;
+            double pendingTzStart = -1.0;
+            for (const auto& mc : decomposed.modes)
+            {
+                if (diffBit != 0 && mc.difficulty > 0 && (mc.difficulty & diffBit) == 0)
+                    continue;
+                const double t = std::max(0.0, mc.time + offset);
+                if (mc.mode == 1) // ModeSelect_ChallengeStart (Arcade Challenge Time)
+                {
+                    if (pendingChallengeStart < 0.0) pendingChallengeStart = t;
+                }
+                else if (mc.mode == 3) // ModeSelect_ChallengeEnd (Arcade Challenge Time)
+                {
+                    if (pendingChallengeStart >= 0.0)
+                    {
+                        out.challengeTimes.push_back({ pendingChallengeStart, t, true });
+                        pendingChallengeStart = -1.0;
+                    }
+                }
+                else if (mc.mode == 4) // ModeSelect_ChanceStart (Console Chance Time)
+                {
+                    if (pendingChanceStart < 0.0) pendingChanceStart = t;
+                }
+                else if (mc.mode == 5) // ModeSelect_ChanceEnd (Console Chance Time)
+                {
+                    if (pendingChanceStart >= 0.0 && !out.chanceTime.valid)
+                    {
+                        out.chanceTime = { pendingChanceStart, t, true };
+                        pendingChanceStart = -1.0;
+                    }
+                }
+                else if (mc.mode == 8) // ModeSelect_TechZoneStart
+                {
+                    if (pendingTzStart < 0.0) pendingTzStart = t;
+                }
+                else if (mc.mode == 9) // ModeSelect_TechZoneEnd
+                {
+                    if (pendingTzStart >= 0.0)
+                    {
+                        out.techZones.push_back({ pendingTzStart, t, true });
+                        pendingTzStart = -1.0;
+                    }
+                }
+            }
+            if (pendingTzStart >= 0.0)
+                out.techZones.push_back({ pendingTzStart, std::max(pendingTzStart + 1.0, out.duration.TotalSeconds()), true });
             return true;
         }
     }
@@ -192,11 +299,11 @@ namespace Comfy::PortableDsc
         return info;
     }
 
-    bool ImportChart(const Chart& script, ImportedGameChart& out, std::string& error)
+    bool ImportChart(const Chart& script, ImportedGameChart& out, std::string& error, i32 targetDifficulty)
     {
         error.clear();
         const auto decomposed = Decompose(script);
-        if (!Build(script, decomposed, 0.0, out, error))
+        if (!Build(script, decomposed, 0.0, out, error, targetDifficulty))
             return false;
         double alignment = 0.0;
         if (out.targets.size() > 0)
@@ -206,6 +313,6 @@ namespace Comfy::PortableDsc
                 std::round(static_cast<double>(firstTick.Ticks()) / BeatTick::TicksPerBeat) * BeatTick::TicksPerBeat));
             alignment = (out.tempo.TickToTime(rounded) - out.tempo.TickToTime(firstTick)).TotalSeconds();
         }
-        return Build(script, decomposed, alignment, out, error);
+        return Build(script, decomposed, alignment, out, error, targetDifficulty);
     }
 }

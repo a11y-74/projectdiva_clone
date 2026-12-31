@@ -9,9 +9,11 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.SurfaceTexture
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.opengl.GLSurfaceView
+import android.opengl.Matrix
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -21,19 +23,22 @@ import android.view.Choreographer
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.SurfaceView
+import android.view.Surface
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -69,28 +74,49 @@ class MainActivity : Activity() {
     private external fun gameTouchUp(pointerId: Int, time: Double)
     private external fun gameTouchCancel(time: Double)
     private external fun gameTakeExit(): Int
+    private external fun gameSetWmvVideo(path: String, movieOffset: Double)
+    private external fun prepareUsmVideoNative(usmPath: String, cacheDir: String): String?
+    private external fun prepareSoundMods(root: String)
     private external fun openSongPack(root: String, sharedMedia: Boolean): Boolean
     private external fun menuScreen(): Int
     private external fun menuMainCursor(): Int
     private external fun menuVolumes(): IntArray
+    private external fun menuVideoScaling(): Int
+    private external fun menuPresentation(): Int
     private external fun menuUpdate(delta: Double)
     private external fun menuInput(action: Int)
     private external fun menuScroll(steps: Int)
     private external fun menuTouch(x: Float, y: Float): Int
+    private external fun menuPointerDown(x: Float, y: Float): Boolean
+    private external fun menuPointerMove(x: Float, y: Float)
+    private external fun menuPointerUp(): Boolean
     private external fun selectedSong(): Array<String>?
     private external fun menuSetPlaying(playing: Boolean)
+    private external fun renderPrepared(): Boolean
     private external fun menuSetLoading()
     private external fun menuSetDefaultStandardForGamepad()
 
     private external fun renderSurfaceCreated()
     private external fun renderSurfaceChanged(width: Int, height: Int)
     private external fun renderSurfaceDestroyed()
-    private external fun renderDrawFrame(drawBackground: Boolean)
+    private external fun renderGetBgVideoTexture(): Int
+    private external fun renderDrawFrame(drawBackground: Boolean, hasBgVideoFrame: Boolean, bgVideoW: Int, bgVideoH: Int, bgVideoMatrix: FloatArray)
 
     private lateinit var movie: ExoPlayer
     private lateinit var menuAudio: ExoPlayer
-    private lateinit var videoView: SurfaceView
     private lateinit var glView: GLSurfaceView
+    private var bgSurfaceTexture: SurfaceTexture? = null
+    private var bgVideoSurface: Surface? = null
+    private val bgVideoFrameDirty = AtomicBoolean(false)
+    @Volatile private var bgVideoHasFrame = false
+    @Volatile private var bgVideoWidth = 0
+    @Volatile private var bgVideoHeight = 0
+    private val bgVideoMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private var currentUsmSourceUri = ""
+    private var currentUsmLocalPath = ""
+    private var currentPreparedVideoFile: File? = null
+    private var currentUsmUsedNative = false
+    private var currentUsmRetried = false
     private lateinit var touchOverlay: TouchOverlayView
     private lateinit var startupOverlay: FrameLayout
     @Volatile private var startupPacksReady = false
@@ -98,7 +124,6 @@ class MainActivity : Activity() {
     private var startupOverlayDismissed = false
     private lateinit var buttonSounds: ButtonSoundPlayer
 
-    private var startNano = 0L
     private var songOffset = 0.0
     private var movieOffset = 0.0
     private var musicStarted = false
@@ -111,16 +136,19 @@ class MainActivity : Activity() {
     private var transportTime = 0.0
     private var clockAnchor = 0L
     @Volatile private var movieStarted = false
+    @Volatile private var hasPendingExternalVideo = false
     private var videoFirstFrameReady = false
     private var videoWarmupStartedAt = 0L
     private var lastVideoSync = 0L
     private var largeVideoDriftCount = 0
+    private var nextRenderNanos = 0L
     private var lastFrameTime = Double.NaN
     private var frameLoopActive = false
     private var lastUiFrameNanos = 0L
     private var buttonVolume = 1f
     private var seVolume = 1f
     private var lastOverlayMode = -1
+    private var lastVideoScaling = -1
     private var lastGamepadNav = -1
     private var lastGamepadNavAt = 0L
     private var heldSongArrowId = -1
@@ -181,7 +209,7 @@ class MainActivity : Activity() {
                     }
                 }
             } else {
-                if (menuScreen() == 5 && musicReady &&
+                if (renderPrepared() && menuScreen() == 5 && musicReady &&
                     (movie.currentMediaItem == null || videoFirstFrameReady ||
                         (videoWarmupStartedAt != 0L &&
                             SystemClock.uptimeMillis() - videoWarmupStartedAt >= 2500L))) {
@@ -189,10 +217,11 @@ class MainActivity : Activity() {
                     // clock or note judgement runs during OGG/USM preparation.
                     menuSetPlaying(true)
                     transportPlaying = true
-                    clockAnchor = SystemClock.elapsedRealtimeNanos()
+                    clockAnchor = System.nanoTime()
                     lastFrameTime = Double.NaN
-                    if (songOffset >= 0.0) {
-                        buttonSounds.seekSeconds(songOffset)
+                    val start = audioAt(transportTime)
+                    if (start >= 0.0) {
+                        buttonSounds.seekSeconds(start)
                         buttonSounds.setPlaying(true)
                         musicStarted = true
                     }
@@ -209,19 +238,44 @@ class MainActivity : Activity() {
                     touchOverlay.invalidate()
                 }
             }
-            updateMenuAudio()
+            val presentation = menuPresentation()
+            updateMenuAudio(presentation and 3)
             val overlayMode = if (menuScreen() == 4) 4 + gameMenuActive() else menuScreen()
             if (overlayMode != lastOverlayMode) {
                 lastOverlayMode = overlayMode
                 touchOverlay.invalidate()
             }
-            glView.requestRender()
+            val cap = presentation ushr 2
+            val step = if (cap > 0) 1_000_000_000L / cap else 0L
+            if (step == 0L || frameTimeNanos + 500_000L >= nextRenderNanos || nextRenderNanos - frameTimeNanos > step) {
+                nextRenderNanos = when {
+                    step == 0L -> 0L
+                    frameTimeNanos - nextRenderNanos > step || nextRenderNanos - frameTimeNanos > step -> frameTimeNanos + step
+                    else -> nextRenderNanos + step
+                }
+                glView.requestRender()
+            }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Request highest supported display refresh rate (90Hz / 120Hz / 144Hz) for ultra-smooth rhythm gameplay!
+        runCatching {
+            val disp = if (android.os.Build.VERSION.SDK_INT >= 30) display else windowManager.defaultDisplay
+            if (disp != null) {
+                val cur = disp.mode
+                val best = disp.supportedModes
+                    .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                    .maxByOrNull { it.refreshRate }
+                if (best != null && best.refreshRate > cur.refreshRate) {
+                    val lp = window.attributes
+                    lp.preferredDisplayModeId = best.modeId
+                    window.attributes = lp
+                }
+            }
+        }
         window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
             View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -239,6 +293,13 @@ class MainActivity : Activity() {
 
         movie = ExoPlayer.Builder(this).build()
         movie.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    bgVideoWidth = videoSize.width
+                    bgVideoHeight = videoSize.height
+                }
+            }
+
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY && menuScreen() == 5 &&
                     !videoFirstFrameReady && videoWarmupStartedAt == 0L) {
@@ -248,22 +309,51 @@ class MainActivity : Activity() {
             }
 
             override fun onRenderedFirstFrame() {
+                bgVideoHasFrame = true
+                bgVideoFrameDirty.set(true)
                 if (menuScreen() == 5) {
                     videoFirstFrameReady = true
                     movie.pause()
                 }
+                glView.requestRender()
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Log.e("ComfyGame", "Video prepare/playback failed", error)
-                if (menuScreen() == 5) {
-                    ++songGeneration
-                    buttonSounds.setPlaying(false)
-                    movie.stop()
-                    menuSetPlaying(false)
-                    touchOverlay.message = getString(R.string.video_prepare_failed, error.message)
-                    touchOverlay.invalidate()
+                Log.e("ComfyGame", "Video prepare/playback failed (usedNative=$currentUsmUsedNative retried=$currentUsmRetried file=${currentPreparedVideoFile?.absolutePath})", error)
+                val gen = songGeneration
+                val retryUri = currentUsmSourceUri
+                val retryLocal = currentUsmLocalPath
+                // Delete broken cached WebM/TS before retrying the alternate muxer
+                runCatching { currentPreparedVideoFile?.delete() }
+                currentPreparedVideoFile = null
+                if (!currentUsmRetried && (retryUri.isNotEmpty() || retryLocal.isNotEmpty())) {
+                    currentUsmRetried = true
+                    val useNativeNext = !currentUsmUsedNative
+                    currentUsmUsedNative = useNativeNext
+                    thread(name = "ComfyUsmRetry") {
+                        val altFile = prepareUsmFile(retryUri, retryLocal, preferNative = useNativeNext, forceSingleMethod = true)
+                        runOnUiThread {
+                            if (gen == songGeneration && !shuttingDown) {
+                                if (altFile != null) {
+                                    currentPreparedVideoFile = altFile
+                                    hasPendingExternalVideo = true
+                                    bgVideoHasFrame = false
+                                    bgVideoSurface?.let { movie.setVideoSurface(it) }
+                                    movie.setMediaItem(MediaItem.fromUri(Uri.fromFile(altFile)))
+                                    movie.prepare()
+                                } else {
+                                    hasPendingExternalVideo = false
+                                    bgVideoHasFrame = false
+                                }
+                            }
+                        }
+                    }
+                    return
                 }
+                hasPendingExternalVideo = false
+                bgVideoHasFrame = false
+                movie.stop()
+                movie.clearMediaItems()
             }
         })
         // Audio is authoritative; video locks via PLL playback-speed nudging for small
@@ -275,8 +365,14 @@ class MainActivity : Activity() {
         val fastAudioLoadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(1500, 5000, 50, 100)
             .build()
+        val recordableAudioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .setAllowedCapturePolicy(C.ALLOW_CAPTURE_BY_ALL)
+            .build()
         menuAudio = ExoPlayer.Builder(this)
             .setLoadControl(fastAudioLoadControl)
+            .setAudioAttributes(recordableAudioAttrs, false)
             .build()
         // Pre-prepare main menu BGM immediately so it starts instantaneously on Main Menu entry
         val preloadedMenuTrack = externalAssetAudioUri("menu_vox.mp3", "menu_vox_ipad.mp3")
@@ -288,24 +384,63 @@ class MainActivity : Activity() {
             menuAudio.prepare()
         }
 
-        videoView = SurfaceView(this)
-        movie.setVideoSurfaceView(videoView)
-
+        // Single GLES3 surface owns the window, 2D MV SurfaceTexture, 3D PV and 2D HUD.
+        // Rendering ExoPlayer directly via GL_TEXTURE_EXTERNAL_OES eliminates all dual-SurfaceView
+        // Z-order / translucency black-screen bugs across Android OEMs!
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
             setEGLConfigChooser(8, 8, 8, 8, 0, 0)
-            holder.setFormat(PixelFormat.TRANSLUCENT)
-            setZOrderMediaOverlay(true)
             preserveEGLContextOnPause = true
             setRenderer(object : GLSurfaceView.Renderer {
                 override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
                     renderSurfaceCreated()
+                    val oesTex = renderGetBgVideoTexture()
+                    val oldSurf = bgVideoSurface
+                    val oldSt = bgSurfaceTexture
+                    bgVideoSurface = null
+                    bgSurfaceTexture = null
+                    bgVideoHasFrame = false
+                    bgVideoFrameDirty.set(false)
+                    Matrix.setIdentityM(bgVideoMatrix, 0)
+                    if (oesTex != 0) {
+                        val st = SurfaceTexture(oesTex)
+                        st.setOnFrameAvailableListener {
+                            bgVideoFrameDirty.set(true)
+                            bgVideoHasFrame = true
+                            glView.requestRender()
+                        }
+                        val surf = Surface(st)
+                        bgSurfaceTexture = st
+                        bgVideoSurface = surf
+                        runOnUiThread {
+                            if (!shuttingDown) movie.setVideoSurface(surf)
+                            oldSurf?.release()
+                            oldSt?.release()
+                        }
+                    } else {
+                        runOnUiThread {
+                            oldSurf?.release()
+                            oldSt?.release()
+                        }
+                    }
                 }
                 override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
                     renderSurfaceChanged(width, height)
                 }
                 override fun onDrawFrame(gl: GL10?) {
-                    renderDrawFrame(!movieStarted)
+                    val st = bgSurfaceTexture
+                    val needUpdate = bgVideoFrameDirty.getAndSet(false) ||
+                        (movieStarted && !bgVideoHasFrame)
+                    if (st != null && needUpdate) {
+                        runCatching {
+                            st.updateTexImage()
+                            st.getTransformMatrix(bgVideoMatrix)
+                        }.onFailure {
+                            Log.w("ComfyVideo", "SurfaceTexture.updateTexImage failed", it)
+                        }
+                    }
+                    val showOesVideo = bgVideoHasFrame && (movieStarted || hasPendingExternalVideo)
+                    renderDrawFrame(!showOesVideo && !hasPendingExternalVideo, showOesVideo, bgVideoWidth, bgVideoHeight, bgVideoMatrix)
                     if (!startupFirstFrameRendered) {
                         startupFirstFrameRendered = true
                         runOnUiThread { maybeDismissStartupOverlay() }
@@ -339,34 +474,20 @@ class MainActivity : Activity() {
             addView(box, FrameLayout.LayoutParams(-2, -2, android.view.Gravity.CENTER))
         }
         val stage = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        val content = FrameLayout(this)
-        content.addView(videoView, FrameLayout.LayoutParams(-1, -1, android.view.Gravity.CENTER))
-        content.addView(glView, FrameLayout.LayoutParams(-1, -1))
-        // Always lock PV SurfaceView strictly to centered 16:9 (never stretch to ultrawide / 4:3)
-        content.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
-            val w = r - l
-            val h = b - t
-            if (w > 0 && h > 0) {
-                val fit = ViewportFit.calculate(w, h)
-                val lp = videoView.layoutParams as FrameLayout.LayoutParams
-                if (lp.width != fit.width || lp.height != fit.height || lp.gravity != android.view.Gravity.CENTER) {
-                    lp.width = fit.width
-                    lp.height = fit.height
-                    lp.gravity = android.view.Gravity.CENTER
-                    videoView.layoutParams = lp
-                }
-            }
-        }
-        stage.addView(content, FrameLayout.LayoutParams(-1, -1))
+        stage.addView(glView, FrameLayout.LayoutParams(-1, -1))
         stage.addView(touchOverlay, FrameLayout.LayoutParams(-1, -1))
         stage.addView(startupOverlay, FrameLayout.LayoutParams(-1, -1))
+        val rom = externalModsDir.apply { mkdirs() }
+        // Populate global mod roots BEFORE setContentView starts the GL thread so
+        // TargetRenderHelper immediately finds New Classics and mod 2D archives!
+        prepareSoundMods(rom.absolutePath)
         setContentView(stage)
 
-        val rom = externalModsDir.apply { mkdirs() }
         thread(name = "ComfyStartupInit") {
             try {
                 File(cacheDir, "usm").listFiles()?.filter { it.name.startsWith("smoke-") }
                     ?.forEach { it.delete() }
+                prepareSoundMods(rom.absolutePath)
                 buttonSounds = ButtonSoundPlayer(this)
                 check(hasGameAssets()) { getString(R.string.assets_missing) }
                 if (packageName == "org.comfy.port.latency512") {
@@ -461,8 +582,9 @@ class MainActivity : Activity() {
     }
 
     private fun songMediaUri(path: String): String {
-        if (packageName != "org.comfy.port.latency512") {
-            return path.takeIf { File(it).isFile }?.let { File(it).toURI().toString() } ?: ""
+        val local = File(path)
+        if (packageName != "org.comfy.port.latency512" || (local.isFile && local.length() > 0L)) {
+            return path.takeIf { local.isFile }?.let { Uri.fromFile(local).toString() } ?: ""
         }
         val root = File(getExternalFilesDir(null), "rom").canonicalFile
         val file = File(path).canonicalFile
@@ -472,6 +594,51 @@ class MainActivity : Activity() {
         return SongPackProvider.uri(relative).toString()
     }
 
+    private fun prepareUsmFile(video: String, rawLocalPath: String, preferNative: Boolean, forceSingleMethod: Boolean = false): File? {
+        val videoUri = if (video.isNotEmpty()) Uri.parse(video) else Uri.EMPTY
+        val localFile = when {
+            rawLocalPath.isNotEmpty() && File(rawLocalPath).isFile -> File(rawLocalPath)
+            videoUri.scheme == "file" && !videoUri.path.isNullOrEmpty() -> File(videoUri.path!!)
+            videoUri.scheme.isNullOrEmpty() && video.isNotEmpty() -> File(video)
+            else -> null
+        }
+        val usmCacheDir = File(cacheDir, "usm").apply { mkdirs() }
+        fun tryKotlinMux(): File? {
+            val size = localFile?.length()
+                ?: contentResolver.query(videoUri, arrayOf(OpenableColumns.SIZE),
+                    null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getLong(0) else -1L
+                    } ?: -1L
+            val modified = localFile?.lastModified() ?: 0L
+            val keySource = localFile?.absolutePath ?: video
+            val key = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("v2:$keySource:$size:$modified".toByteArray(Charsets.UTF_8))
+                .take(16).joinToString("") { "%02x".format(it) }
+            val output = File(usmCacheDir, "v2_$key.webm")
+            val input = localFile?.inputStream()
+                ?: contentResolver.openInputStream(videoUri)
+                ?: return null
+            return runCatching { UsmVideo.prepare(input, output) }.onFailure {
+                Log.w("USM", "UsmVideo.prepare failed for $keySource", it)
+            }.getOrNull()
+        }
+        fun tryNativeDemux(): File? {
+            if (localFile == null || !localFile.isFile) return null
+            return runCatching { prepareUsmVideoNative(localFile.absolutePath, usmCacheDir.absolutePath) }
+                .onFailure { Log.w("USM", "prepareUsmVideoNative failed for ${localFile.absolutePath}", it) }
+                .getOrNull()?.takeIf { it.isNotEmpty() }?.let(::File)?.takeIf { it.isFile && it.length() > 64 }
+        }
+        val prepared = if (preferNative) {
+            tryNativeDemux()?.also { currentUsmUsedNative = true }
+                ?: if (forceSingleMethod) null else tryKotlinMux()?.also { currentUsmUsedNative = false }
+        } else {
+            tryKotlinMux()?.also { currentUsmUsedNative = false }
+                ?: if (forceSingleMethod) null else tryNativeDemux()?.also { currentUsmUsedNative = true }
+        }
+        Log.i("USM", "Prepared USM '${localFile?.absolutePath ?: video}' -> '${prepared?.absolutePath ?: "NULL"}' (native=$currentUsmUsedNative)")
+        return prepared
+    }
+
     private fun uiSound(name: String) {
         if (::buttonSounds.isInitialized)
             buttonSounds.onEvent("7|0|0|1.0|$name", buttonVolume, seVolume)
@@ -479,7 +646,8 @@ class MainActivity : Activity() {
 
     private fun startChart(bytes: ByteArray, fileName: String,
                            audio: String = "",
-                           video: String = "") {
+                           video: String = "",
+                           videoLocalPath: String = "") {
         val offsets = loadGame(bytes, fileName)
             ?: throw IllegalArgumentException(getString(R.string.chart_import_failed))
         menuAudio.stop()
@@ -495,15 +663,41 @@ class MainActivity : Activity() {
         musicStarted = false
         musicReady = false
         movieStarted = false
+        hasPendingExternalVideo = false
+        bgVideoHasFrame = false
+        // Do NOT clear bgVideoFrameDirty to false here: any pending SurfaceTexture buffer
+        // from the previous song MUST still be drained by updateTexImage() on the GL thread
+        // or MediaCodec's BufferQueue can stall permanently!
+        bgVideoWidth = 0
+        bgVideoHeight = 0
+        val isUsmVideo = video.endsWith(".usm", true) || videoLocalPath.endsWith(".usm", true)
+        val isWmvVideo = video.endsWith(".wmv", true) || video.endsWith(".asf", true) ||
+            videoLocalPath.endsWith(".wmv", true) || videoLocalPath.endsWith(".asf", true)
+        currentUsmSourceUri = if (isUsmVideo) video else ""
+        currentUsmLocalPath = if (isUsmVideo) videoLocalPath else ""
+        currentPreparedVideoFile = null
+        currentUsmUsedNative = false
+        currentUsmRetried = false
         largeVideoDriftCount = 0
         videoFirstFrameReady = false
         videoWarmupStartedAt = 0L
         transportTime = 0.0
         transportPlaying = false
-        clockAnchor = SystemClock.elapsedRealtimeNanos()
-        if (video.isNotEmpty() && !video.endsWith(".usm", true)) {
-            movie.setMediaItem(MediaItem.fromUri(video))
-            movie.prepare()
+        clockAnchor = System.nanoTime()
+        if (isWmvVideo) {
+            val wmvLocal = videoLocalPath.takeIf { it.isNotEmpty() } ?: run {
+                val vUri = android.net.Uri.parse(video)
+                if (vUri.scheme == "file") vUri.path.orEmpty() else video
+            }
+            gameSetWmvVideo(wmvLocal, movieOffset)
+        } else {
+            gameSetWmvVideo("", 0.0)
+            if (video.isNotEmpty() && !isUsmVideo) {
+                hasPendingExternalVideo = true
+                bgVideoSurface?.let { movie.setVideoSurface(it) }
+                movie.setMediaItem(MediaItem.fromUri(video))
+                movie.prepare()
+            }
         }
         lastFrameTime = Double.NaN
         applyCommands()
@@ -511,40 +705,33 @@ class MainActivity : Activity() {
         flushSounds()
         touchOverlay.message = ""
         touchOverlay.invalidate()
-        Log.i("ComfyGame", "Game chart loaded ($fileName). songOffset=$songOffset movieOffset=$movieOffset lastHit=${offsets[2]}")
+        Log.i("ComfyGame", "Game chart loaded ($fileName). songOffset=$songOffset movieOffset=$movieOffset video='$videoLocalPath' uri='$video'")
         glView.requestRender()
-        if (audio.isEmpty()) {
+        if (audio.isEmpty() && !isUsmVideo) {
             buttonSounds.installSong(0L)
             musicReady = true
             touchOverlay.message = ""
             return
         }
+        buttonSounds.installSong(0L)
         val loader = thread(name = "ComfySongDecode") {
             var song = 0L
             try {
-                val uri = android.net.Uri.parse(audio)
-                val data = if (uri.scheme == "asset")
-                    assets.open(uri.path!!.trimStart('/')).use { it.readBytes() }
-                else contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error(getString(R.string.audio_open_failed, audio))
-                song = buttonSounds.decodeSong(data)
-                val preparedVideo = if (video.endsWith(".usm", true)) {
-                    val videoUri = android.net.Uri.parse(video)
-                    val size = if (videoUri.scheme == "file")
-                        File(videoUri.path!!).length()
-                    else contentResolver.query(videoUri, arrayOf(OpenableColumns.SIZE),
-                        null, null, null)?.use { cursor ->
-                            if (cursor.moveToFirst()) cursor.getLong(0) else -1L
-                        } ?: -1L
-                    val modified = if (videoUri.scheme == "file")
-                        File(videoUri.path!!).lastModified() else 0L
-                    val key = java.security.MessageDigest.getInstance("SHA-256")
-                        .digest("$video:$size:$modified".toByteArray(Charsets.UTF_8))
-                        .take(16).joinToString("") { "%02x".format(it) }
-                    val output = File(cacheDir, "usm/$key.webm")
-                    val input = contentResolver.openInputStream(videoUri)
-                        ?: error(getString(R.string.usm_missing, video))
-                    UsmVideo.prepare(input, output)
+                if (audio.isNotEmpty()) {
+                    val uri = android.net.Uri.parse(audio)
+                    if (uri.scheme == "file") song = buttonSounds.decodeLocalSong(uri)
+                    if (song == 0L) {
+                        val data = if (uri.scheme == "asset")
+                            assets.open(uri.path!!.trimStart('/')).use { it.readBytes() }
+                        else contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: error(getString(R.string.audio_open_failed, audio))
+                        song = buttonSounds.decodeSong(data)
+                    }
+                }
+                val preparedVideo = if (isUsmVideo) {
+                    // Prefer native C++ UsmDemux (writes full EBML WebM with DefaultDuration + Cues and
+                    // supports encrypted CRI USMs), automatically falling back to Kotlin MediaMuxer.
+                    prepareUsmFile(video, videoLocalPath, preferNative = true, forceSingleMethod = false)
                 } else null
                 val decoded = song
                 runOnUiThread {
@@ -552,13 +739,19 @@ class MainActivity : Activity() {
                         buttonSounds.discardSong(decoded)
                     } else {
                         buttonSounds.installSong(decoded)
-                        buttonSounds.seekSeconds((transportTime + songOffset).coerceAtLeast(0.0))
+                        buttonSounds.seekSeconds(audioAt(transportTime).coerceAtLeast(0.0))
                         if (preparedVideo != null) {
+                            currentPreparedVideoFile = preparedVideo
+                            hasPendingExternalVideo = true
+                            bgVideoSurface?.let { movie.setVideoSurface(it) }
                             movie.setMediaItem(MediaItem.fromUri(android.net.Uri.fromFile(preparedVideo)))
                             movie.prepare()
+                        } else if (isUsmVideo) {
+                            hasPendingExternalVideo = false
+                            Log.e("ComfyGame", "USM video preparation returned null for '$videoLocalPath' / '$video'")
                         }
                         musicReady = true
-                        clockAnchor = SystemClock.elapsedRealtimeNanos()
+                        clockAnchor = System.nanoTime()
                     }
                 }
             } catch (e: Exception) {
@@ -585,7 +778,7 @@ class MainActivity : Activity() {
             val chart = File(paths[0])
             check(chart.isFile) { getString(R.string.song_missing, chart) }
             startChart(chart.readBytes(), chart.name,
-                songMediaUri(paths[1]), songMediaUri(paths[2]))
+                songMediaUri(paths[1]), songMediaUri(paths[2]), paths[2])
         } catch (e: Exception) {
             Log.e("ComfyGame", "Cannot start selected song", e)
             touchOverlay.message = e.message ?: getString(R.string.song_open_failed)
@@ -600,10 +793,16 @@ class MainActivity : Activity() {
         setStickSlide(true, false)
         setStickSlide(false, false)
         buttonSounds.setPlaying(false)
+        gameSetWmvVideo("", 0.0)
         movie.pause()
         musicStarted = false
         musicReady = false
         movieStarted = false
+        hasPendingExternalVideo = false
+        bgVideoHasFrame = false
+        currentUsmSourceUri = ""
+        currentUsmLocalPath = ""
+        currentPreparedVideoFile = null
         menuSetPlaying(false)
         lastFrameTime = Double.NaN
         touchOverlay.invalidate()
@@ -617,15 +816,16 @@ class MainActivity : Activity() {
         return ""
     }
 
-    private fun updateMenuAudio() {
+    private fun updateMenuAudio(theme: Int) {
         val screen = menuScreen()
         val inResult = (screen == 4 && gameMenuActive() == 2)
         if (inResult) {
             previewCandidate = ""
-            val targetResultTrack = if (gameResultFailed())
-                externalAssetAudioUri("result_fail_bgm.mp3")
-            else
-                externalAssetAudioUri("result_bgm.mp3")
+            val targetResultTrack = if (gameResultFailed()) externalAssetAudioUri("result_fail_bgm.mp3") else when (theme) {
+                1 -> "asset:///music/shine.mp3"
+                2 -> "asset:///music/doitagain.mp3"
+                else -> externalAssetAudioUri("result_bgm.mp3")
+            }
             if (targetResultTrack.isNotEmpty() && lastPreviewPath != targetResultTrack) {
                 lastPreviewPath = targetResultTrack
                 menuAudio.setMediaItem(MediaItem.fromUri(lastPreviewPath))
@@ -642,7 +842,11 @@ class MainActivity : Activity() {
                 if (menuAudio.playWhenReady) menuAudio.pause()
                 return
             }
-            val targetMenuTrack = externalAssetAudioUri("menu_vox.mp3", "menu_vox_ipad.mp3")
+            val targetMenuTrack = when (theme) {
+                1 -> "asset:///music/ironia.mp3"
+                2 -> "asset:///music/deadheat.mp3"
+                else -> externalAssetAudioUri("menu_vox.mp3", "menu_vox_ipad.mp3")
+            }
             if (targetMenuTrack.isEmpty()) return
             if (lastPreviewPath != targetMenuTrack) {
                 lastPreviewPath = targetMenuTrack
@@ -700,15 +904,17 @@ class MainActivity : Activity() {
         buttonVolume = volumes[1] / 100f
         seVolume = volumes[2] / 100f
         menuAudio.volume = (volumes[0] / 100f) * 0.6f
-        if (::buttonSounds.isInitialized)
+        if (::buttonSounds.isInitialized) {
             buttonSounds.setVolumes(volumes[0] / 100f, buttonVolume, seVolume)
+        }
+        lastVideoScaling = menuVideoScaling()
     }
 
     private fun frontendAction(action: Int) {
         val screen = menuScreen()
         if (screen == 1 && action == 4 && menuMainCursor() == 4) {
             uiSound("se_ft_sys_select_01")
-            openGameFiles()
+            openDmaStoreInGame()
             return
         }
         val sound = when (action) {
@@ -732,9 +938,18 @@ class MainActivity : Activity() {
         touchOverlay.invalidate()
     }
 
+    private fun openDmaStoreInGame() {
+        DmaStoreHelper.showDmaStoreDialog(this, externalModsDir) {
+            thread(name = "ReloadSongPack") {
+                openSongPack(externalModsDir.absolutePath, false)
+                runOnUiThread { glView.requestRender() }
+            }
+        }
+    }
+
     private fun openGameFiles() {
         val authority = "$packageName.files"
-        File(getExternalFilesDir(null), "rom/mods").mkdirs()
+        File(LauncherPrefs.getModsDir(this), "mods").mkdirs()
         // The actual mod directory used by openSongPack(), exposed through
         // our DocumentsProvider (not Android's generic storage root).
         val root = DocumentsContract.buildDocumentUri(authority, "root/rom/mods")
@@ -771,18 +986,16 @@ class MainActivity : Activity() {
                 0, 1 -> {
                     if (!flag) transportTime = chartTime()
                     transportPlaying = flag
-                    clockAnchor = SystemClock.elapsedRealtimeNanos()
+                    clockAnchor = System.nanoTime()
                     if (musicStarted) buttonSounds.setPlaying(flag)
                 }
                 // SeekSong
                 2 -> {
-                    val position = ((time + songOffset) * 1000).toLong().coerceAtLeast(0L)
                     buttonSounds.setPlaying(false)
-                    buttonSounds.seekSeconds(position / 1000.0)
+                    buttonSounds.seekSeconds(audioAt(time).coerceAtLeast(0.0))
                     buttonSounds.setVocalsEnabled(true)
                     vocalsEnabled = true
-                    startNano = SystemClock.elapsedRealtimeNanos()
-                    clockAnchor = startNano
+                    clockAnchor = System.nanoTime()
                     transportTime = time
                     musicStarted = false
                     lastFrameTime = Double.NaN
@@ -827,28 +1040,24 @@ class MainActivity : Activity() {
         } else lastPauseTouchTapAt = eventTime
     }
 
+    private fun audioAt(chart: Double) = chart + songOffset - gameTimingOffsetSeconds()
+
     private fun chartTime(): Double {
-        val now = SystemClock.elapsedRealtimeNanos()
+        val now = System.nanoTime()
         val delta = if (clockAnchor == 0L) 0.0 else (now - clockAnchor) / 1e9
         clockAnchor = now
-        if (!transportPlaying) return transportTime
-        if (!musicReady) return transportTime
+        if (!transportPlaying || !musicReady) return transportTime
+        val origin = gameTimingOffsetSeconds() - songOffset
         if (musicStarted) {
-            val pos = buttonSounds.positionSeconds()
-            val audioTime = pos - songOffset + gameTimingOffsetSeconds()
-            // Keep clock advancing smoothly past audio EOF so Result screen always triggers.
-            if (delta > 0.0 && pos > 1.0 && audioTime <= transportTime + 0.0005)
-                transportTime += delta
-            else
-                transportTime = audioTime
+            transportTime = buttonSounds.positionSeconds() + origin
         } else {
-            if (transportTime + songOffset < 0.0)
-                transportTime = min(transportTime + delta, -songOffset)
-            if (transportTime + songOffset >= 0.0) {
-                buttonSounds.seekSeconds((transportTime + songOffset).coerceAtLeast(0.0))
+            // Only the silent lead-in uses elapsed time. Once audio starts,
+            // both the chart and input use the same PCM presentation clock.
+            if (transportTime < origin) transportTime = min(transportTime + delta, origin)
+            if (transportTime >= origin) {
+                buttonSounds.seekSeconds(transportTime - origin)
                 buttonSounds.setPlaying(true)
                 musicStarted = true
-                Log.i("ComfyGame", "AAudio timestamp master active at $transportTime")
             }
         }
         return transportTime
@@ -856,9 +1065,9 @@ class MainActivity : Activity() {
 
     private fun hitTime(eventTimeMs: Long): Double {
         if (!musicStarted || !musicReady || !transportPlaying) return chartTime()
-        val nowNs = SystemClock.elapsedRealtimeNanos()
-        // Android input timestamps are uptime; align their age with the
-        // CLOCK_MONOTONIC AAudio timestamp without quantizing to a video frame.
+        // System.nanoTime() uses CLOCK_MONOTONIC on Android — the exact same clock domain as
+        // AAudioStream_getTimestamp(CLOCK_MONOTONIC) (unlike elapsedRealtimeNanos / CLOCK_BOOTTIME).
+        val nowNs = System.nanoTime()
         val queuedMs = (SystemClock.uptimeMillis() - eventTimeMs).coerceAtLeast(0L)
         return buttonSounds.positionSeconds(nowNs - queuedMs * 1_000_000L) - songOffset + gameTimingOffsetSeconds()
     }
@@ -1084,13 +1293,17 @@ class MainActivity : Activity() {
     private var currentVideoSpeed = 1.0f
 
     private fun syncVideo(time: Double) {
-        if (!transportPlaying || !musicReady) return
+        if (!transportPlaying || !musicReady || movie.currentMediaItem == null) return
         // Lock video strictly to the audio master clock (independent of user hit-timing offset).
         val mediaTime = time - gameTimingOffsetSeconds()
         val desiredMs = ((mediaTime + movieOffset) * 1000.0).toLong()
-        if (desiredMs < 0 || movie.playbackState != Player.STATE_READY) return
-        if (!movieStarted) {
-            if (abs(movie.currentPosition - desiredMs) > 35L)
+        if (movie.playbackState != Player.STATE_READY) return
+        if (desiredMs < 0L) {
+            if (movie.isPlaying) movie.pause()
+            return
+        }
+        if (!movieStarted || !movie.isPlaying) {
+            if (abs(movie.currentPosition - desiredMs) > 60L)
                 movie.seekTo(desiredMs)
             if (currentVideoSpeed != 1.0f) {
                 currentVideoSpeed = 1.0f
@@ -1161,16 +1374,51 @@ class MainActivity : Activity() {
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         for (loader in songLoaders) loader.join()
         glView.queueEvent { renderSurfaceDestroyed() }
+
         if (::buttonSounds.isInitialized) buttonSounds.release()
         menuAudio.release()
-        movie.clearVideoSurfaceView(videoView)
+        movie.clearVideoSurface()
         movie.release()
+        bgVideoSurface?.release()
+        bgVideoSurface = null
+        bgSurfaceTexture?.release()
+        bgSurfaceTexture = null
         super.onDestroy()
     }
 
     @Deprecated("Kept for compatibility with the native chart file picker")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode in 11..13 && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            val category = requestCode - 10
+            thread(name = "ImportSFX") {
+                val dir = File(externalAssetsDir, "custom_sfx/$category")
+                val result = runCatching {
+                    dir.mkdirs()
+                    val title = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                        ?.substringBeforeLast('.')?.replace(Regex("[^a-zA-Z0-9 _-]"), "_")?.take(64) ?: "SFX"
+                    val tmp = File.createTempFile("clip", ".tmp", dir)
+                    try {
+                        SfxImport.decode(this, uri, tmp)
+                        val file = File(dir, "${System.currentTimeMillis()}_$title.wav")
+                        check(tmp.renameTo(file))
+                        file
+                    } finally { tmp.delete() }
+                }
+                runOnUiThread {
+                    val file = result.getOrNull()
+                    if (shuttingDown || isDestroyed) return@runOnUiThread
+                    if (file == null || !buttonSounds.addSound(category, file.name)) {
+                        file?.delete()
+                        android.widget.Toast.makeText(this, "Cannot import SFX. Choose mono or stereo audio up to 30 seconds.",
+                            android.widget.Toast.LENGTH_LONG).show()
+                    } else glView.requestRender()
+                }
+            }
+            return
+        }
         if (requestCode != 1 || resultCode != RESULT_OK) return
         try {
             val uri = data?.data ?: return
@@ -1201,6 +1449,7 @@ class MainActivity : Activity() {
         private var menuDragLastY = 0f
         private var menuDragAccumY = 0f
         private var menuDragScrolled = false
+        private var modDragPointerId = -1
 
         fun releaseAllGameTouches() {
             heldSongArrowId = -1
@@ -1209,6 +1458,10 @@ class MainActivity : Activity() {
             menuDragPointerId = -1
             menuDragAccumY = 0f
             menuDragScrolled = false
+            if (modDragPointerId >= 0) {
+                menuPointerUp()
+                modDragPointerId = -1
+            }
             pauseTouchId = -1
             lastPauseTouchTapAt = 0L
         }
@@ -1257,6 +1510,12 @@ class MainActivity : Activity() {
                 val sy = event.getY(index)
                 if (menuScreen() != 4) {
                     val pt = screenToAdaptiveWorld(sx, sy)
+                    if (modDragPointerId < 0 && menuPointerDown(pt.first, pt.second)) {
+                        modDragPointerId = id
+                        uiSound("se_ft_sys_select_01")
+                        glView.requestRender()
+                        return true
+                    }
                     menuTouches[id] = pt
                     if (menuScreen() == 2 && menuDragPointerId < 0 &&
                         pt.first < 920f && pt.second in 110f..980f &&
@@ -1271,6 +1530,13 @@ class MainActivity : Activity() {
                 if (gameTouchDown(id, sx / w, sy / h, hitTime(event.eventTime))) {
                     applyCommands()
                     flushSounds()
+                    if (nextRenderNanos == 0L) glView.requestRender()
+                }
+            } else if (action == MotionEvent.ACTION_MOVE && modDragPointerId >= 0) {
+                val pIdx = event.findPointerIndex(modDragPointerId)
+                if (pIdx >= 0) {
+                    val (wx, wy) = screenToAdaptiveWorld(event.getX(pIdx), event.getY(pIdx))
+                    menuPointerMove(wx, wy)
                     glView.requestRender()
                 }
             } else if (action == MotionEvent.ACTION_MOVE && menuScreen() == 2 && menuDragPointerId >= 0) {
@@ -1285,7 +1551,7 @@ class MainActivity : Activity() {
                         scrollSongs(step)
                         menuDragAccumY -= if (menuDragAccumY < 0f) -stepPx else stepPx
                         menuDragScrolled = true
-                        glView.requestRender()
+                        if (nextRenderNanos == 0L) glView.requestRender()
                     }
                 }
             } else if (action == MotionEvent.ACTION_MOVE && menuScreen() == 4) {
@@ -1300,6 +1566,13 @@ class MainActivity : Activity() {
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
                 val index = event.actionIndex
                 val id = event.getPointerId(index)
+                if (id == modDragPointerId) {
+                    menuPointerUp()
+                    modDragPointerId = -1
+                    uiSound("se_ft_sys_enter_01")
+                    glView.requestRender()
+                    return true
+                }
                 val origin = menuTouches.remove(id)
                 val wasDragged = (id == menuDragPointerId && menuDragScrolled)
                 if (id == menuDragPointerId) {
@@ -1309,7 +1582,7 @@ class MainActivity : Activity() {
                 }
                 if (origin != null && menuScreen() != 4) {
                     if (wasDragged) {
-                        glView.requestRender()
+                        if (nextRenderNanos == 0L) glView.requestRender()
                         return true
                     }
                     val (x, y) = screenToAdaptiveWorld(event.getX(index), event.getY(index))
@@ -1321,18 +1594,23 @@ class MainActivity : Activity() {
                         frontendAction(if (dx > 0) 2 else 3)
                     else {
                         val before = menuScreen()
-                        when (menuTouch(x, y)) {
+                        when (val hit = menuTouch(x, y)) {
+                            in 11..13 -> startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "audio/*"
+                            }, hit)
                             1 -> { uiSound("se_ft_music_selector_enter_01"); selectSong() }
                             2, 6 -> uiSound("se_ft_music_selector_select_01")
                             3 -> uiSound("se_ft_music_selector_difficulty_change_01")
                             4 -> uiSound("se_ft_sys_select_01")
                             5 -> uiSound("se_ft_sys_cansel_01")
                             7 -> uiSound("se_ft_main_enter_01")
+                            8 -> { uiSound("se_ft_sys_select_01"); openDmaStoreInGame() }
                             else -> if (menuScreen() != before) uiSound("se_ft_sys_select_01")
                         }
                     }
                     syncVolumes()
-                    glView.requestRender()
+                    if (nextRenderNanos == 0L) glView.requestRender()
                 } else if (menuScreen() == 4) {
                     gameTouchUp(id, hitTime(event.eventTime))
                     flushSounds()

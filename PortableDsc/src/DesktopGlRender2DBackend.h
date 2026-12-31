@@ -14,10 +14,10 @@ namespace Comfy::PortableDsc
 
 		bool InitGL();
 		void DestroyGL();
-		void SetViewport(i32 width, i32 height);
+		void SetViewport(i32 width, i32 height) override;
 
-		void DrawVideoBackground(const Render::Camera2D& camera, const u8* bgraPixels, i32 width, i32 height, bool flipY, bool fresh = true);
-		void DrawVideoBackgroundNv12(const Render::Camera2D& camera, const u8* nv12Bytes, i32 width, i32 height, bool bt709, bool fullRange, bool flipY, bool fresh = true);
+		void DrawVideoBackground(const Render::Camera2D& camera, const u8* bgraPixels, i32 width, i32 height, bool flipY, bool fresh = true, int scaling = 0);
+		void DrawVideoBackgroundNv12(const Render::Camera2D& camera, const u8* nv12Bytes, i32 width, i32 height, bool bt709, bool fullRange, bool flipY, bool fresh = true, int scaling = 0);
 
 		void UploadTexture(const Graphics::Tex& tex) override;
 		void FreeTexture(const Graphics::Tex* tex) override;
@@ -44,16 +44,25 @@ namespace Comfy::PortableDsc
 			DecodedRG8 pendingCbCr;
 			DecodedRGBA8 pendingRGBA;
 			bool uploaded = false;
+			mutable bool samplerInit = false;
+			mutable Graphics::TextureAddressMode cachedAddrU = Graphics::TextureAddressMode::ClampBorder;
+			mutable Graphics::TextureAddressMode cachedAddrV = Graphics::TextureAddressMode::ClampBorder;
+			mutable Graphics::TextureFilter cachedFilter = Graphics::TextureFilter::Linear;
 		};
 
 		const GlTexture* GetOrUpload(const Graphics::Tex* tex);
 		void UploadPendingToGL(GlTexture& entry);
-		void BindSamplerParams(u32 texId, Graphics::TextureAddressMode addrU, Graphics::TextureAddressMode addrV, Graphics::TextureFilter filter);
+		void BindTexSampler(int unit, u32 texId, const GlTexture& entry, Graphics::TextureAddressMode addrU, Graphics::TextureAddressMode addrV, Graphics::TextureFilter filter, u32 boundTex[4]);
 		void SetBlendMode(Graphics::AetBlendMode mode);
 
+		static constexpr int kVboRingSlots = 3;
+		static constexpr size_t kMaxStaticQuads = 8192;
+
 		u32 program = 0;
-		u32 vao = 0;
-		u32 vbo = 0;
+		u32 vaoRing[kVboRingSlots] = {};
+		u32 vboRing[kVboRingSlots] = {};
+		size_t vboSlotCap[kVboRingSlots] = {};
+		int vboRingSlot = 0;
 		u32 ebo = 0;
 		i32 uViewProj = -1;
 		i32 uTex = -1;
@@ -82,6 +91,5 @@ namespace Comfy::PortableDsc
 		bool glInitialized = false;
 
 		std::unordered_map<const Graphics::Tex*, GlTexture> textures;
-		std::vector<u16> cpuIndices;
 	};
 }

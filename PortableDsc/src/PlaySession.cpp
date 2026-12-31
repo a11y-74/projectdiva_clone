@@ -9,6 +9,8 @@ namespace Comfy::PortableDsc
     {
         constexpr ButtonFlags TypeFlag(ButtonType type) { return static_cast<ButtonFlags>(1u << static_cast<u8>(type)); }
         bool IsSlide(ButtonType type) { return type == ButtonType::SlideL || type == ButtonType::SlideR; }
+        bool IsStar(ButtonType type) { return type == ButtonType::Star; }
+        bool IsSlideOrStar(ButtonType type) { return IsSlide(type) || IsStar(type); }
 
         bool IsDown(const std::vector<InputBinding>& down, int id)
         {
@@ -27,19 +29,19 @@ namespace Comfy::PortableDsc
         // PlayTestCore.cpp:252-287.
         PlayTarget* NextTarget(PlayPair& pair, ButtonType type, SlidePosition position)
         {
-            if (IsSlide(type))
+            if (IsSlideOrStar(type))
             {
                 for (std::size_t i = 0; i < pair.targetCount; ++i)
                 {
                     auto& t = pair.targets[i];
                     if (!t.hit && !t.timedOut && !t.flags.IsChain &&
-                        t.game.button == type && t.slidePosition == position)
+                        (t.game.button == type || IsStar(t.game.button)) && t.slidePosition == position)
                         return &t;
                 }
                 for (std::size_t i = 0; i < pair.targetCount; ++i)
                 {
                     auto& t = pair.targets[i];
-                    if (!t.hit && !t.timedOut && !t.flags.IsChain && t.game.button == type)
+                    if (!t.hit && !t.timedOut && !t.flags.IsChain && (t.game.button == type || IsStar(t.game.button)))
                         return &t;
                 }
             }
@@ -70,9 +72,11 @@ namespace Comfy::PortableDsc
             float frequency = properties.frequency;
             if (static_cast<int>(frequency) % 2 != 0)
                 frequency *= -1.0f;
+            if (properties.distance < 0.0f)
+                frequency *= -1.0f;
             const float reverse = 1.0f - progress;
             const float localX = reverse * properties.distance;
-            const float localY = std::sin(reverse * 3.14159265358979323846f * frequency) / 12.0f * properties.amplitude;
+            const float localY = std::sin(reverse * 3.14159265358979323846f * frequency) / 12.5f * properties.amplitude;
             const float radians = (properties.angle - 90.0f) * 3.14159265358979323846f / 180.0f;
             outX = localX * std::cos(radians) - localY * std::sin(radians) + properties.x;
             outY = localX * std::sin(radians) + localY * std::cos(radians) + properties.y;
@@ -135,6 +139,67 @@ namespace Comfy::PortableDsc
         }
 
         constexpr i32 kSafetyMinLife = 64; // Lower ~25% of 255 protected during Safety
+
+        bool IsTouchForgivingTiming(const PauseSettings& settings)
+        {
+#if defined(__ANDROID__)
+            return settings.tapMode || settings.classicControls;
+#else
+            (void)settings;
+            return false; // Desktop PC always uses exact authentic PDAFT 60Hz timing windows (+/-30/70/100/130ms)
+#endif
+        }
+
+        i32 LifeDeltaForEvaluation(Studio::Editor::HitEvaluation evaluation, i32 difficulty)
+        {
+            using Eval = Studio::Editor::HitEvaluation;
+            const i32 d = std::clamp(difficulty, 0, 3); // 0=Easy, 1=Normal, 2=Hard, 3=Extreme/ExExtreme
+            static constexpr i32 kSad[4]       = { -5,  -8,  -10, -12 };
+            static constexpr i32 kWorst[4]     = { -10, -14, -18, -22 };
+            static constexpr i32 kWrongCool[4] = { -2,  -3,  -4,  -5  };
+            static constexpr i32 kWrongFine[4] = { -4,  -6,  -8,  -10 };
+            static constexpr i32 kWrongSafe[4] = { -6,  -9,  -12, -14 };
+            static constexpr i32 kWrongSad[4]  = { -8,  -12, -15, -18 };
+            switch (evaluation)
+            {
+            case Eval::Cool:       return +2;
+            case Eval::Fine:       return +1;
+            case Eval::Safe:       return 0;
+            case Eval::Sad:        return kSad[d];
+            case Eval::Worst:      return kWorst[d];
+            case Eval::WrongCool:
+            case Eval::AlmostCool: return kWrongCool[d];
+            case Eval::WrongFine:
+            case Eval::AlmostFine: return kWrongFine[d];
+            case Eval::WrongSafe:
+            case Eval::AlmostSafe: return kWrongSafe[d];
+            case Eval::WrongSad:
+            case Eval::AlmostSad:  return kWrongSad[d];
+            default:               return 0;
+            }
+        }
+
+        i32 EvaluationSeverity(Studio::Editor::HitEvaluation e)
+        {
+            using Eval = Studio::Editor::HitEvaluation;
+            switch (e)
+            {
+            case Eval::Cool:       return 0;
+            case Eval::Fine:       return 1;
+            case Eval::Safe:       return 2;
+            case Eval::Sad:        return 3;
+            case Eval::AlmostCool: return 4;
+            case Eval::WrongCool:  return 5;
+            case Eval::AlmostFine: return 6;
+            case Eval::WrongFine:  return 7;
+            case Eval::AlmostSafe: return 8;
+            case Eval::WrongSafe:  return 9;
+            case Eval::AlmostSad:  return 10;
+            case Eval::WrongSad:   return 11;
+            case Eval::Worst:      return 12;
+            default:               return 12;
+            }
+        }
     }
 
     PlaySession::PlaySession(std::vector<PlayPair> source, std::string title, i32 difficultyValue, double durationSeconds)
@@ -142,14 +207,17 @@ namespace Comfy::PortableDsc
           chartDuration(durationSeconds > 0.0 ? durationSeconds : (initialPairs.empty() ? 60.0 : std::max(60.0, initialPairs.back().buttonTime + 1.5))),
           songTitle(std::move(title)), difficulty(difficultyValue)
     {
-        Restart();
+        resetPoint = 0.0;
+        fadeInElapsed = 0.0f;
+        InitializeChart(0.0, true);
+        soundEvents.clear();
     }
 
     void PlaySession::Restart(double startTime)
     {
         resetPoint = startTime;
-        fadeInElapsed = -1.0f;
-        RestartFromResetPoint();
+        fadeInElapsed = 0.0f;
+        InitializeChart(startTime, true);
     }
 
     void PlaySession::InitializeChart(double startTime, bool resetScore)
@@ -158,9 +226,13 @@ namespace Comfy::PortableDsc
         {
             EmitSound(SoundEventType::ChainFadeOut, startTime, ChainSoundSlot::Left);
             EmitSound(SoundEventType::ChainFadeOut, startTime, ChainSoundSlot::Right);
+            EmitSound(SoundEventType::LongFadeOut, startTime);
+            EmitSound(SoundEventType::LinkEnd, startTime);
+            EmitSound(SoundEventType::RushEnd, startTime);
         }
 
         heldTypes = 0;
+        activeLongSustain = false;
         holdHistory.clear();
         down.clear();
         for (auto& held : perTypeHoldBindings) held.clear();
@@ -218,7 +290,7 @@ namespace Comfy::PortableDsc
             score.cannotClear = false;
             accumulatedNoteScore = 0.0;
             evaluatedReferenceScore = 0.0;
-            evaluatedTargetCount = 0;
+            totalJudgedNotePairs = 0;
             completedHoldScore = 0;
             lifeBonusPoints = 0.0;
             lastLifeBonusTime = -1.0;
@@ -226,78 +298,489 @@ namespace Comfy::PortableDsc
             endAnimElapsed = 0.0;
             resultCursor = 0;
 
-            cumulativeRefScore.clear();
-            cumulativeRefScore.push_back(0.0);
+            // Authentic PDAFT Reference Score (all notes hit COOL with unbroken combo; no Hold or Life Bonus):
+            // - Regular single/multi pair of N notes: ++simCombo FIRST, then (500 * N + comboBonus).
+            // - Chain slide start: ++simCombo FIRST, then (500 + comboBonus).
+            // - Chain slide non-start fragment: +10 pts each; Chain end: +1000 MAX SLIDE bonus.
+            cumulativeRefScore.assign(pairs.size(), 0.0);
+            pairRefEvaluated.assign(pairs.size(), 0);
             i32 simCombo = 0;
             double refSum = 0.0;
-            for (const auto& pair : pairs)
+            for (std::size_t p = 0; p < pairs.size(); ++p)
             {
+                const auto& pair = pairs[p];
                 if (pair.invalid) continue;
-                bool hasNonChain = false;
+                i32 judgedTargetCount = 0;
+                double pairRef = 0.0;
                 for (std::size_t t = 0; t < pair.targetCount; ++t)
                 {
                     const auto& tg = pair.targets[t];
-                    const i64 cb = std::min<i64>(250, (simCombo / 10) * 50);
-                    refSum += static_cast<double>(500 + cb);
-                    cumulativeRefScore.push_back(refSum);
-                    if (tg.flags.IsChain)
+                    if (tg.flags.IsChain && !tg.flags.IsChainStart)
                     {
-                        if (tg.flags.IsChainStart)
-                            ++simCombo;
+                        pairRef += 10.0;
+                        if (tg.flags.IsChainEnd)
+                            pairRef += 1000.0;
                     }
                     else
                     {
-                        hasNonChain = true;
+                        ++judgedTargetCount;
                     }
                 }
-                if (hasNonChain)
+                if (judgedTargetCount > 0)
+                {
                     ++simCombo;
+                    ++totalJudgedNotePairs;
+                    const i64 cb = std::min<i64>(250, (simCombo / 10) * 50);
+                    pairRef += static_cast<double>(500 * judgedTargetCount + cb);
+                }
+                cumulativeRefScore[p] = pairRef;
+                refSum += pairRef;
             }
-            referenceNoteScore = std::max(1.0, cumulativeRefScore.back());
+            referenceNoteScore = std::max(1.0, refSum);
+            ResetNewClassicsRuntime();
         }
     }
 
-    void PlaySession::RecordEvaluation(Studio::Editor::HitEvaluation evaluation, double playbackTime)
+    void PlaySession::ConfigureNewClassics(const ImportedGameChart& chart, PlayStyleMode style)
+    {
+        ncStyle = style;
+        challengeTimeSections = chart.challengeTimes;
+        if (ncStyle == PlayStyleMode::Arcade)
+        {
+            // Authentic Future Tone / Arcade mode ignores leftover Console Technical Zones and Console Chance Time.
+            ncChanceSection = {};
+            ncTechZoneSections.clear();
+        }
+        else
+        {
+            ncChanceSection = chart.chanceTime;
+            ncTechZoneSections = chart.techZones;
+        }
+        forcedClassicForConsole = false;
+        EnforceConsoleControlRules();
+        ResetNewClassicsRuntime();
+    }
+
+    void PlaySession::ResetNewClassicsRuntime()
+    {
+        ncChance = {};
+        ncTechZones.clear();
+        ncActiveTechZone = 0;
+        ncTzBannerElapsed = -1.0f;
+        ncTzBannerKind = 0;
+        ncCtBannerElapsed = -1.0f;
+        ncCtBannerKind = 0;
+        ncCtScoreBonus = 0;
+        ncMaxCtScoreBonus = 0;
+        ncDoubleTapBonus = 0;
+        ncMaxDoubleTapBonus = 0;
+        ncSustainBonus = 0;
+        ncMaxSustainBonus = 0;
+        ncLinkBonus = 0;
+        ncRushBonus = 0;
+        ncTargetMaxRate = 1.0;
+        ncWrongJudgeCount.fill(0);
+        ncLastPressTime.fill(-10.0);
+        ncLastPressId.fill(-1);
+        ncAutoRushAccum = 0.0;
+        ncChanceSlide = 0.0f;
+        ncChanceDisplayFill = 0;
+        ncRushEffects.clear();
+
+        auto mapSectionPairs = [&](const ModeSection& sec, i32& outFirst, i32& outLast, i32& outCount) {
+            outFirst = -1;
+            outLast = -1;
+            outCount = 0;
+            if (!sec.valid) return;
+            for (std::size_t p = 0; p < pairs.size(); ++p)
+            {
+                if (pairs[p].invalid) continue;
+                const double bt = pairs[p].buttonTime;
+                if (bt >= sec.startTime - 0.02 && bt <= sec.endTime + 0.02)
+                {
+                    if (outFirst < 0) outFirst = static_cast<i32>(p);
+                    outLast = static_cast<i32>(p);
+                    ++outCount;
+                }
+            }
+        };
+
+        if (ncChanceSection.valid)
+        {
+            ncChance.startTime = ncChanceSection.startTime;
+            ncChance.endTime = ncChanceSection.endTime;
+            mapSectionPairs(ncChanceSection, ncChance.firstPair, ncChance.lastPair, ncChance.totalPairs);
+            // Exclude the final ChanceStar itself from the fill target count if it's the last pair
+            if (ncChance.firstPair >= 0 && ncChance.lastPair > ncChance.firstPair)
+            {
+                const auto& lp = pairs[static_cast<std::size_t>(ncChance.lastPair)];
+                for (u8 s = 0; s < lp.targetCount; ++s)
+                {
+                    if (lp.targets[s].game.button == ButtonType::Star && lp.targets[s].flags.IsChance)
+                    {
+                        ncChance.chanceStarPair = ncChance.lastPair;
+                        --ncChance.lastPair;
+                        if (ncChance.totalPairs > 0) --ncChance.totalPairs;
+                        break;
+                    }
+                }
+            }
+            // Also scan slightly past endTime in case ChanceStar sits right after MODE_SELECT(5)
+            if (ncChance.chanceStarPair < 0 && ncChance.lastPair >= 0)
+            {
+                for (std::size_t p = static_cast<std::size_t>(ncChance.lastPair); p < pairs.size(); ++p)
+                {
+                    if (pairs[p].buttonTime > ncChance.endTime + 1.5) break;
+                    for (u8 s = 0; s < pairs[p].targetCount; ++s)
+                    {
+                        if (pairs[p].targets[s].game.button == ButtonType::Star && pairs[p].targets[s].flags.IsChance)
+                        {
+                            ncChance.chanceStarPair = static_cast<i32>(p);
+                            break;
+                        }
+                    }
+                    if (ncChance.chanceStarPair >= 0) break;
+                }
+            }
+            ncChance.valid = (ncChance.totalPairs > 0);
+        }
+
+        for (const auto& sec : ncTechZoneSections)
+        {
+            NcTechZoneRuntime tz {};
+            tz.startTime = sec.startTime;
+            tz.endTime = sec.endTime;
+            mapSectionPairs(sec, tz.firstPair, tz.lastPair, tz.totalPairs);
+            if (tz.Total() > 0)
+                ncTechZones.push_back(tz);
+        }
+
+        if (ncChance.valid)
+            ncTargetMaxRate -= 0.05;
+        ncTargetMaxRate -= 0.03 * static_cast<double>(ncTechZones.size());
+        ncTargetMaxRate = std::max(0.10, ncTargetMaxRate);
+
+        for (std::size_t p = 0; p < pairs.size(); ++p)
+        {
+            if (pairs[p].invalid) continue;
+            if (ncChance.InRange(static_cast<i32>(p)))
+                ncMaxCtScoreBonus += 1000;
+            for (u8 s = 0; s < pairs[p].targetCount; ++s)
+            {
+                const auto& tg = pairs[p].targets[s];
+                if (tg.game.isDouble && !IsStar(tg.game.button))
+                    ncMaxDoubleTapBonus += 200;
+                if (tg.game.isLong && !tg.game.isLongEnd && tg.game.longDurationSeconds > 0.0)
+                    ncMaxSustainBonus += static_cast<i32>(tg.game.longDurationSeconds / 0.1) * 20;
+            }
+        }
+    }
+
+    void PlaySession::RecordNewClassicsPairResult(std::size_t pairIndex, Studio::Editor::HitEvaluation eval, double time)
+    {
+        using Eval = Studio::Editor::HitEvaluation;
+        const bool isGreat = (eval == Eval::Cool || eval == Eval::Fine);
+        const bool isCorrect = (eval == Eval::Cool || eval == Eval::Fine || eval == Eval::Safe || eval == Eval::Sad);
+        const i32 pIdx = static_cast<i32>(pairIndex);
+
+        if (ncChance.InRange(pIdx))
+        {
+            if (isGreat)
+                ++ncChance.hits;
+            if (isCorrect)
+            {
+                static constexpr i32 kCtBonus[4] = { 1000, 600, 200, 60 };
+                const int jIdx = (eval == Eval::Cool) ? 0 : (eval == Eval::Fine ? 1 : (eval == Eval::Safe ? 2 : 3));
+                const i32 bonus = kCtBonus[jIdx];
+                ncCtScoreBonus += bonus;
+                score.totalScore += bonus;
+            }
+        }
+
+        for (auto& tz : ncTechZones)
+        {
+            if (tz.firstPair >= 0 && pIdx >= tz.firstPair && pIdx <= tz.lastPair)
+            {
+                if (isGreat && !tz.failed)
+                    ++tz.hits;
+                else
+                    tz.failed = true;
+            }
+        }
+        (void)time;
+    }
+
+    void PlaySession::UpdateNewClassicsRuntime(double playbackTime, double deltaSeconds)
+    {
+        if (ncTzBannerElapsed >= 0.0f)
+        {
+            ncTzBannerElapsed += static_cast<f32>(deltaSeconds);
+            if (ncTzBannerElapsed > 2.2f) { ncTzBannerElapsed = -1.0f; ncTzBannerKind = 0; }
+        }
+        if (ncCtBannerElapsed >= 0.0f)
+        {
+            ncCtBannerElapsed += static_cast<f32>(deltaSeconds);
+            // Full 180-frame (3.0s) animation for chance_start_txt / chance_result_success_txt / chance_end_txt
+            if (ncCtBannerElapsed > 3.05f) { ncCtBannerElapsed = -1.0f; ncCtBannerKind = 0; }
+        }
+
+        // Chance Time start/end transitions
+        if (ncChance.valid)
+        {
+            if (ncChance.active)
+            {
+                ncChance.activeElapsed += static_cast<f32>(deltaSeconds);
+                ncChanceDisplayFill = ncChance.FillRate();
+            }
+            // Smooth 0.55s slide-in / slide-out for Chance Time top/bottom frames & Star Gauge (nc-main chance_time.cpp)
+            constexpr f32 kSlideSpeed = 1.0f / 0.55f;
+            if (ncChance.active)
+                ncChanceSlide = std::min(1.0f, ncChanceSlide + static_cast<f32>(deltaSeconds) * kSlideSpeed);
+            else if (ncChanceSlide > 0.0f)
+                ncChanceSlide = std::max(0.0f, ncChanceSlide - static_cast<f32>(deltaSeconds) * kSlideSpeed);
+
+            if (!ncChance.active && !ncChance.ended && playbackTime >= ncChance.startTime)
+            {
+                ncChance.active = true;
+                ncChance.activeElapsed = 0.0f;
+                ncCtBannerKind = 1; // Start
+                ncCtBannerElapsed = 0.0f;
+            }
+            else if (ncChance.active && !ncChance.ended && playbackTime >= ncChance.endTime)
+            {
+                // Do not prematurely fail Chance Time if the final ChanceStar is still inside its late hit window!
+                const bool ctForgiving = IsTouchForgivingTiming(Settings());
+                bool waitingForChanceStar = false;
+                if (ncChance.chanceStarPair >= 0 && static_cast<std::size_t>(ncChance.chanceStarPair) < pairs.size())
+                {
+                    const auto& csPair = pairs[static_cast<std::size_t>(ncChance.chanceStarPair)];
+                    if (!AllHit(csPair) && playbackTime < csPair.buttonTime + WorstWindowSeconds(ctForgiving) + 0.05)
+                        waitingForChanceStar = true;
+                }
+                if (!waitingForChanceStar)
+                {
+                    ncChance.active = false;
+                    ncChance.ended = true;
+                    if (ncChance.successful && ncStyle == PlayStyleMode::Console)
+                        score.totalScore += 50000;
+                    ncCtBannerKind = ncChance.successful ? 2 : 3; // Success or End
+                    ncCtBannerElapsed = 0.0f;
+                }
+            }
+        }
+
+        // Technical Zone start/end transitions
+        const bool tzForgiving = IsTouchForgivingTiming(Settings());
+        const double tzLateGrace = WorstWindowSeconds(tzForgiving) + 0.05;
+        for (std::size_t idx = 0; idx < ncTechZones.size(); ++idx)
+        {
+            auto& tz = ncTechZones[idx];
+            if (!tz.started && playbackTime >= tz.startTime)
+            {
+                tz.started = true;
+                ncActiveTechZone = idx;
+                ncTzBannerKind = 1; // Start
+                ncTzBannerElapsed = 0.0f;
+            }
+            if (tz.started && !tz.ended)
+            {
+                const bool allCleared = (!tz.failed && tz.Remaining() == 0);
+                const bool pastEndGrace = (playbackTime >= tz.endTime + tzLateGrace);
+                if (allCleared || pastEndGrace)
+                {
+                    tz.ended = true;
+                    if (allCleared)
+                    {
+                        tz.completed = true;
+                        if (ncStyle != PlayStyleMode::Arcade)
+                            score.totalScore += 5000;
+                        ncTzBannerKind = 2; // Complete
+                    }
+                    else
+                    {
+                        tz.failed = true;
+                        ncTzBannerKind = 3; // End / Failed
+                    }
+                    ncTzBannerElapsed = 0.0f;
+                }
+            }
+        }
+
+        if (!playing || score.failed || score.completed) return;
+
+        const bool touchForgiving = IsTouchForgivingTiming(Settings());
+        const double sadWindow = SadWindowSeconds(touchForgiving);
+        const double worstWindow = WorstWindowSeconds(touchForgiving);
+
+        // Update active Long Note sustains & active Rush Notes
+        for (std::size_t p = 0; p < pairs.size(); ++p)
+        {
+            auto& pair = pairs[p];
+            if (!pair.added) continue;
+            for (u8 s = 0; s < pair.targetCount; ++s)
+            {
+                auto& tg = pair.targets[s];
+                // Update ChanceStar gold transformation when Chance Time gauge reaches max (15)
+                if (tg.game.button == ButtonType::Star && tg.flags.IsChance && !tg.hit)
+                {
+                    if (!ncChance.valid || ncChance.FillRate() >= 15)
+                        tg.ncChanceStarGold = true;
+                }
+
+                // Active Long Note start sustain
+                if (tg.game.isLong && !tg.game.isLongEnd && tg.ncLongHolding)
+                {
+                    tg.ncSustainTimer += deltaSeconds;
+                    while (tg.ncSustainTimer >= 0.1)
+                    {
+                        tg.ncSustainTimer -= 0.1;
+                        const i32 bonus = (tg.evaluation == Studio::Editor::HitEvaluation::Cool) ? 20 : 10;
+                        tg.ncScoreBonus += bonus;
+                        ncSustainBonus += bonus;
+                        score.totalScore += bonus;
+                    }
+                    if (!autoplay && tg.ncLongBindingId >= 0 && !IsDown(down, tg.ncLongBindingId))
+                    {
+                        bool endInWindow = false;
+                        if (tg.longPartnerPair >= 0 && static_cast<std::size_t>(tg.longPartnerPair) < pairs.size())
+                        {
+                            const double rem = pairs[static_cast<std::size_t>(tg.longPartnerPair)].buttonTime - playbackTime;
+                            endInWindow = (rem >= -worstWindow && rem <= sadWindow);
+                        }
+                        if (!endInWindow)
+                        {
+                            tg.ncLongHolding = false;
+                            activeLongSustain = false;
+                            EmitSound(SoundEventType::LongFail, playbackTime);
+                            if (tg.longPartnerPair >= 0 && static_cast<std::size_t>(tg.longPartnerPair) < pairs.size())
+                            {
+                                auto& endTg = pairs[static_cast<std::size_t>(tg.longPartnerPair)].targets[static_cast<std::size_t>(tg.longPartnerSub)];
+                                endTg.ncForceWorst = true;
+                            }
+                        }
+                    }
+                }
+
+                // Active Rush Note countdown + autoplay mashing
+                if (tg.game.isRush && tg.ncRushActive)
+                {
+                    tg.ncRushElapsed += deltaSeconds;
+                    tg.ncRushRemaining -= deltaSeconds;
+                    if (autoplay)
+                    {
+                        ncAutoRushAccum += deltaSeconds;
+                        while (ncAutoRushAccum >= 0.09 && tg.ncRushHitCount < tg.ncRushMaxHits)
+                        {
+                            ncAutoRushAccum -= 0.09;
+                            ++tg.ncRushHitCount;
+                            tg.ncScoreBonus += 30;
+                            ncRushBonus += 30;
+                            score.totalScore += 30;
+                            const f32 balScale = std::clamp(static_cast<f32>(tg.ncRushHitCount) / static_cast<f32>(std::max(1, tg.ncRushMaxHits)), 0.0f, 1.0f);
+                            PushRushEffect(tg.game.x, tg.game.y, 0.6f * (1.0f + balScale), false);
+                            EmitSound(IsStar(tg.game.button) ? SoundEventType::Star : SoundEventType::RushPop, playbackTime);
+                        }
+                    }
+                    if (tg.ncRushRemaining <= 0.0)
+                    {
+                        tg.ncRushActive = false;
+                        tg.ncRushRemaining = 0.0;
+                        if (tg.ncRushHitCount >= tg.ncRushMaxHits)
+                        {
+                            const f32 balScale = std::clamp(static_cast<f32>(tg.ncRushHitCount) / static_cast<f32>(std::max(1, tg.ncRushMaxHits)), 0.0f, 1.0f);
+                            PushRushEffect(tg.game.x, tg.game.y, 1.0f + balScale, true);
+                        }
+                        EmitSound(SoundEventType::RushEnd, playbackTime);
+                    }
+                }
+            }
+        }
+
+        // Advance and prune active Rush Note hit/pop effects (hit_eff00: 1.0s, bal_hit_eff: 0.75s)
+        for (auto it = ncRushEffects.begin(); it != ncRushEffects.end();)
+        {
+            it->elapsed += deltaSeconds;
+            const double maxDur = it->pop ? 0.75 : 1.0;
+            if (it->elapsed >= maxDur)
+                it = ncRushEffects.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    void PlaySession::PushRushEffect(f32 x, f32 y, f32 scale, bool pop)
+    {
+        const std::size_t maxKeep = pop ? 4u : 2u;
+        auto sameSlot = [&](const RenderRushEffect& ef) {
+            return ef.pop == pop && std::abs(ef.x - x) < 4.0f && std::abs(ef.y - y) < 4.0f;
+        };
+        std::size_t count = 0;
+        for (const auto& ef : ncRushEffects)
+            if (sameSlot(ef)) ++count;
+        while (count >= maxKeep)
+        {
+            bool removed = false;
+            for (auto it = ncRushEffects.begin(); it != ncRushEffects.end(); ++it)
+            {
+                if (sameSlot(*it))
+                {
+                    ncRushEffects.erase(it);
+                    --count;
+                    removed = true;
+                    break;
+                }
+            }
+            if (!removed) break;
+        }
+        RenderRushEffect ef {};
+        ef.x = x;
+        ef.y = y;
+        ef.scale = scale;
+        ef.elapsed = 0.0;
+        ef.pop = pop;
+        ncRushEffects.push_back(ef);
+    }
+
+    void PlaySession::AdvanceEvaluatedReference(std::size_t pairIndex)
+    {
+        if (pairIndex < pairRefEvaluated.size() && !pairRefEvaluated[pairIndex])
+        {
+            pairRefEvaluated[pairIndex] = 1;
+            if (pairIndex < cumulativeRefScore.size())
+                evaluatedReferenceScore = std::min(referenceNoteScore, evaluatedReferenceScore + cumulativeRefScore[pairIndex]);
+        }
+    }
+
+    void PlaySession::RecordTargetBaseScoreAndLife(Studio::Editor::HitEvaluation evaluation, double playbackTime)
     {
         if (score.failed || score.completed)
             return;
         using Eval = Studio::Editor::HitEvaluation;
-        i32 lifeDelta = 0;
         i64 notePts = 0;
-        const i64 comboBonus = std::min<i64>(250, (score.comboCount / 10) * 50);
-
         switch (evaluation)
         {
-        case Eval::Cool:
-            lifeDelta = 2; notePts = 500 + comboBonus; ++score.coolCount; break;
-        case Eval::Fine:
-            lifeDelta = 1; notePts = 300 + comboBonus; ++score.fineCount; break;
-        case Eval::Safe:
-            lifeDelta = 0; notePts = 100; ++score.safeCount; break;
-        case Eval::Sad:
-            lifeDelta = -10; notePts = 50; ++score.sadCount; break;
-        case Eval::Worst:
-            lifeDelta = -20; notePts = 0; ++score.worstCount; break;
+        case Eval::Cool:       notePts = 500; break;
+        case Eval::Fine:       notePts = 300; break;
+        case Eval::Safe:       notePts = 100; break;
+        case Eval::Sad:        notePts = 50;  break;
+        case Eval::Worst:      notePts = 0;   break;
         case Eval::WrongCool:
-        case Eval::AlmostCool:
-            lifeDelta = -3; notePts = 250; ++score.wrongCount; break;
+        case Eval::AlmostCool: notePts = 250; break;
         case Eval::WrongFine:
-        case Eval::AlmostFine:
-            lifeDelta = -6; notePts = 150; ++score.wrongCount; break;
+        case Eval::AlmostFine: notePts = 150; break;
         case Eval::WrongSafe:
-        case Eval::AlmostSafe:
-            lifeDelta = -9; notePts = 50; ++score.wrongCount; break;
+        case Eval::AlmostSafe: notePts = 50;  break;
         case Eval::WrongSad:
-        case Eval::AlmostSad:
-            lifeDelta = -15; notePts = 30; ++score.wrongCount; break;
-        default:
-            break;
+        case Eval::AlmostSad:  notePts = 30;  break;
+        default: break;
         }
 
-        if (score.life >= score.maxLife && (evaluation == Eval::Cool || evaluation == Eval::Fine))
+        // Authentic PDAFT Life Bonus: triggers ONLY at FULL life (255) on COOL (+10 per note, added to totalScore!).
+        if (score.life >= score.maxLife && evaluation == Eval::Cool)
         {
             lifeBonusPoints += 10.0;
             score.lifeBonusTotal += 10;
+            score.totalScore += 10;
             if (lastLifeBonusTime >= 0.0 && std::abs(playbackTime - lastLifeBonusTime) < 0.025)
                 lastLifeBonusAmount += 10;
             else
@@ -307,16 +790,16 @@ namespace Comfy::PortableDsc
             score.lifeBonusElapsed = 0.0;
         }
 
-        const bool inSafety = (!autoplay && playbackTime < SafetyDurationForDifficulty(difficulty));
+        i32 lifeDelta = LifeDeltaForEvaluation(evaluation, difficulty);
+        // Authentic PDAFT / New Classics: life cannot decrease during Chance Time.
+        if (ncChance.active && lifeDelta < 0)
+            lifeDelta = 0;
+
+        const bool inSafety = (!autoplay && playbackTime < SafetyDurationForDifficulty(difficulty)) || ncChance.active;
         const i32 minLife = autoplay ? 1 : (inSafety ? kSafetyMinLife : 0);
         score.life = std::clamp(score.life + lifeDelta, minLife, score.maxLife);
         score.totalScore += notePts;
         accumulatedNoteScore += static_cast<double>(notePts);
-        ++evaluatedTargetCount;
-        if (evaluatedTargetCount < cumulativeRefScore.size())
-            evaluatedReferenceScore = cumulativeRefScore[evaluatedTargetCount];
-        else
-            evaluatedReferenceScore = referenceNoteScore;
 
         if (!autoplay && !modifiers.noFail && !inSafety && score.life <= 0)
         {
@@ -333,6 +816,95 @@ namespace Comfy::PortableDsc
         }
     }
 
+    void PlaySession::FinalizeEvaluatedPair(std::size_t pairIndex, double playbackTime)
+    {
+        if (pairIndex >= pairs.size()) return;
+        AdvanceEvaluatedReference(pairIndex);
+        if (score.failed || score.completed) return;
+
+        using Eval = Studio::Editor::HitEvaluation;
+        const auto& pair = pairs[pairIndex];
+        if (pair.targetCount == 0) return;
+
+        // Compute the pair's single PDAFT judgement (worst sub-target evaluation in the sync group).
+        Eval pairEval = pair.targets[0].evaluation;
+        for (std::size_t i = 1; i < pair.targetCount; ++i)
+        {
+            if (EvaluationSeverity(pair.targets[i].evaluation) > EvaluationSeverity(pairEval))
+                pairEval = pair.targets[i].evaluation;
+        }
+
+        switch (pairEval)
+        {
+        case Eval::Cool:       ++score.coolCount; break;
+        case Eval::Fine:       ++score.fineCount; break;
+        case Eval::Safe:       ++score.safeCount; break;
+        case Eval::Sad:        ++score.sadCount; break;
+        case Eval::Worst:      ++score.worstCount; break;
+        case Eval::WrongCool:
+        case Eval::AlmostCool: ++score.wrongCount; ++ncWrongJudgeCount[0]; break;
+        case Eval::WrongFine:
+        case Eval::AlmostFine: ++score.wrongCount; ++ncWrongJudgeCount[1]; break;
+        case Eval::WrongSafe:
+        case Eval::AlmostSafe: ++score.wrongCount; ++ncWrongJudgeCount[2]; break;
+        case Eval::WrongSad:
+        case Eval::AlmostSad:  ++score.wrongCount; ++ncWrongJudgeCount[3]; break;
+        default: break;
+        }
+
+        const bool comboSuccess = (pairEval == Eval::Cool || pairEval == Eval::Fine);
+        if (comboSuccess)
+        {
+            // Authentic PDAFT: increment combo FIRST, then award comboBonus ONCE per note pair
+            // (10..19 -> +50, 20..29 -> +100, 30..39 -> +150, 40..49 -> +200, 50+ -> +250).
+            ++score.comboCount;
+            score.maxCombo = std::max(score.maxCombo, score.comboCount);
+            const i64 comboBonus = std::min<i64>(250, (score.comboCount / 10) * 50);
+            score.totalScore += comboBonus;
+            accumulatedNoteScore += static_cast<double>(comboBonus);
+        }
+        else
+        {
+            score.comboCount = 0;
+        }
+
+        RecordNewClassicsPairResult(pairIndex, pairEval, playbackTime);
+
+        if (comboSuccess && std::any_of(pair.targets.begin(), pair.targets.begin() + pair.targetCount,
+            [](const auto& t) { return t.flags.IsChance; }))
+        {
+            const bool isChanceStar = std::any_of(pair.targets.begin(), pair.targets.begin() + pair.targetCount,
+                [](const auto& t) { return t.flags.IsChance && IsStar(t.game.button); });
+            if (!isChanceStar)
+            {
+                // Arcade rainbow-outlined Chance Time finisher note: always trigger SUCCESS banner + chime.
+                chanceSuccessElapsed = 0.0f;
+                if (ncChance.valid && ncChance.active && ncChance.chanceStarPair < 0)
+                    ncChance.successful = true;
+                EmitOneShot("se_ft_game_chance_success_01", playbackTime);
+            }
+            else if (!ncChance.valid || ncChance.FillRate() >= 15)
+            {
+                if (ncChance.valid)
+                    ncChance.successful = true;
+                else
+                    chanceSuccessElapsed = 0.0f;
+                EmitOneShot("se_ft_game_chance_success_01", playbackTime);
+            }
+        }
+    }
+
+    void PlaySession::RecordChainFragmentScore(std::size_t pairIndex, bool hit, bool isEnd, double /*playbackTime*/)
+    {
+        AdvanceEvaluatedReference(pairIndex);
+        if (!hit || score.failed || score.completed) return;
+        const i64 pts = isEnd ? 1010 : 10;
+        score.chainSlideScore += static_cast<i32>(pts);
+        score.slideBonusTotal += static_cast<i32>(pts);
+        score.totalScore += pts;
+        accumulatedNoteScore += static_cast<double>(pts);
+    }
+
     void PlaySession::UpdateCompletionRate(double playbackTime)
     {
         const double safetyDuration = SafetyDurationForDifficulty(difficulty);
@@ -346,26 +918,72 @@ namespace Comfy::PortableDsc
         score.clearBorderPercent = ClearBorderForDifficulty(difficulty);
         score.greatBorderPercent = GreatBorderForDifficulty(difficulty);
         score.excellentBorderPercent = ExcellentBorderForDifficulty(difficulty);
-        score.evaluatedPercent = std::clamp((evaluatedReferenceScore / referenceNoteScore) * 100.0, 0.0, 100.0);
         const double holdDiffMod = (difficulty <= 1) ? 1.0 : (difficulty == 2 ? 0.5 : 0.2);
-        const i32 currentHold = static_cast<i32>(completedHoldScore + HoldScore(playbackTime));
+        // Only add live HoldScore(playbackTime) while buttons are actively held; Cancel/MaxOut already committed it.
+        const i32 activeHold = heldTypes ? HoldScore(playbackTime) : 0;
+        const i32 currentHold = static_cast<i32>(completedHoldScore + activeHold);
         score.holdBonusTotal = currentHold;
         const double totalHold = static_cast<double>(currentHold);
         const double basePct = (accumulatedNoteScore / referenceNoteScore) * 100.0;
         const double holdPct = std::min(5.0, (totalHold * holdDiffMod / referenceNoteScore) * 100.0);
         const double lifePct = std::min(2.0, (lifeBonusPoints / referenceNoteScore) * 100.0);
-        score.completionPercent = std::max(0.0, basePct + holdPct + lifePct);
+        if (ncStyle == PlayStyleMode::Console && !pairs.empty())
+        {
+            // Authentic New Classics Console / F2nd percentage & pace formula (nc-main/src/game/score.cpp:129-184, 239-291):
+            // - COOL and FINE both earn 100% of note rate (no unfair FINE penalty when combo is unbroken).
+            // - Technical Zones (+3% each) and Chance Time Star (+5%) reserve their share of 100%,
+            //   AND score.evaluatedPercent (driving Silver/Gold/Clear pace markers) uses the EXACT same
+            //   CalcReferenceScoreConsole schedule so hitting COOL/FINE tracks 100% flush with Silver/Gold!
+            const double noteCount = static_cast<double>(std::max<std::size_t>(1, totalJudgedNotePairs > 0 ? totalJudgedNotePairs : pairs.size()));
+            double pct = (static_cast<double>(score.coolCount + score.fineCount) / noteCount) * ncTargetMaxRate;
+            if (ncChance.valid && ncChance.successful)
+                pct += 0.05;
+            for (const auto& tz : ncTechZones)
+                if (tz.completed) pct += 0.03;
+            score.completionPercent = std::max(0.0, pct * 100.0);
 
-        const double paceBasePct = (evaluatedReferenceScore > 0.0)
-            ? (accumulatedNoteScore / evaluatedReferenceScore) * 100.0
-            : 100.0;
-        const double paceTotalPct = paceBasePct + holdPct + lifePct;
-        score.onClearPace = (score.completionPercent >= score.clearBorderPercent) ||
-                            (paceTotalPct >= score.clearBorderPercent);
+            std::size_t evaluatedPairs = 0;
+            for (std::size_t p = 0; p < pairs.size() && p < pairRefEvaluated.size(); ++p)
+                if (pairRefEvaluated[p]) ++evaluatedPairs;
+            double evalPct = (static_cast<double>(evaluatedPairs) / noteCount) * ncTargetMaxRate;
+            const i32 ctEndPair = (ncChance.chanceStarPair >= 0) ? ncChance.chanceStarPair : ncChance.lastPair;
+            if (ncChance.valid && (ncChance.ended || (ctEndPair >= 0 && static_cast<std::size_t>(ctEndPair) < pairRefEvaluated.size() && pairRefEvaluated[static_cast<std::size_t>(ctEndPair)])))
+                evalPct += 0.05;
+            for (const auto& tz : ncTechZones)
+            {
+                if (tz.ended || (tz.lastPair >= 0 && static_cast<std::size_t>(tz.lastPair) < pairRefEvaluated.size() && pairRefEvaluated[static_cast<std::size_t>(tz.lastPair)]))
+                    evalPct += 0.03;
+            }
+            score.evaluatedPercent = std::clamp(evalPct * 100.0, 0.0, 100.0);
 
-        const double remainingMaxBase = std::max(0.0, referenceNoteScore - evaluatedReferenceScore);
-        const double maxPossiblePct = ((accumulatedNoteScore + remainingMaxBase) / referenceNoteScore) * 100.0 + 5.0 + 2.0;
-        score.cannotClear = (maxPossiblePct < score.clearBorderPercent);
+            const double pacePct = (score.evaluatedPercent > 0.01)
+                ? (score.completionPercent / score.evaluatedPercent) * 100.0
+                : 100.0;
+            score.onClearPace = (score.completionPercent >= score.clearBorderPercent) ||
+                                (pacePct >= score.clearBorderPercent);
+            const double remainingNotesPct = std::max(0.0, (noteCount - static_cast<double>(evaluatedPairs)) / noteCount) * ncTargetMaxRate * 100.0;
+            double remainingEventPct = 0.0;
+            if (ncChance.valid && !ncChance.ended && !ncChance.successful) remainingEventPct += 5.0;
+            for (const auto& tz : ncTechZones)
+                if (!tz.ended && !tz.failed && !tz.completed) remainingEventPct += 3.0;
+            score.cannotClear = (score.completionPercent + remainingNotesPct + remainingEventPct < score.clearBorderPercent);
+        }
+        else
+        {
+            score.evaluatedPercent = std::clamp((evaluatedReferenceScore / referenceNoteScore) * 100.0, 0.0, 100.0);
+            score.completionPercent = std::max(0.0, basePct + holdPct + lifePct);
+
+            const double paceBasePct = (evaluatedReferenceScore > 0.0)
+                ? (accumulatedNoteScore / evaluatedReferenceScore) * 100.0
+                : 100.0;
+            const double paceTotalPct = paceBasePct + holdPct + lifePct;
+            score.onClearPace = (score.completionPercent >= score.clearBorderPercent) ||
+                                (paceTotalPct >= score.clearBorderPercent);
+
+            const double remainingMaxBase = std::max(0.0, referenceNoteScore - evaluatedReferenceScore);
+            const double maxPossiblePct = ((accumulatedNoteScore + remainingMaxBase) / referenceNoteScore) * 100.0 + 5.0 + 2.0;
+            score.cannotClear = (maxPossiblePct < score.clearBorderPercent);
+        }
     }
 
     void PlaySession::RestartFromResetPoint()
@@ -446,7 +1064,7 @@ namespace Comfy::PortableDsc
 
     namespace
     {
-        void AdjustOptionItem(PauseSettings& s, PauseOptionItem item, i32 dir)
+        void AdjustOptionItem(PauseSettings& s, PauseOptionItem item, i32 dir, bool forbidTapMode)
         {
             switch (item)
             {
@@ -457,11 +1075,21 @@ namespace Comfy::PortableDsc
             case PauseOptionItem::Speaker: s.controllerSpeaker = !s.controllerSpeaker; break;
             case PauseOptionItem::ClassicControls:
             {
-                // 3-way cycle: 0 = Standard (PS4 FT), 1 = Tap Mode, 2 = Classic Pads
-                int mode = !s.tapMode ? 0 : (s.classicControls ? 2 : 1);
-                mode = (mode + (dir < 0 ? 2 : 1)) % 3;
-                s.tapMode = (mode != 0);
-                s.classicControls = (mode == 2);
+                if (forbidTapMode)
+                {
+                    // Console charts disallow Tap Mode: cycle only Standard (0) <-> Classic (2).
+                    const bool toClassic = !s.classicControls;
+                    s.tapMode = toClassic;
+                    s.classicControls = toClassic;
+                }
+                else
+                {
+                    // 3-way cycle: 0 = Standard (PS4 FT), 1 = Tap Mode, 2 = Classic Pads
+                    int mode = !s.tapMode ? 0 : (s.classicControls ? 2 : 1);
+                    mode = (mode + (dir < 0 ? 2 : 1)) % 3;
+                    s.tapMode = (mode != 0);
+                    s.classicControls = (mode == 2);
+                }
                 break;
             }
             case PauseOptionItem::TimingCommon: s.timingCommonMs = std::clamp(s.timingCommonMs + dir, -50, 50); break;
@@ -476,7 +1104,7 @@ namespace Comfy::PortableDsc
         if (playing || score.failed || score.completed || pauseScreen != PauseScreen::Options) return;
         const auto item = static_cast<PauseOptionItem>(pauseOptionCursor);
         if (item == PauseOptionItem::Back) return;
-        AdjustOptionItem(pauseSettings, item, -1);
+        AdjustOptionItem(pauseSettings, item, -1, ncStyle == PlayStyleMode::Console);
         modifiers.tapMode = pauseSettings.tapMode;
         EmitOneShot("se_ft_sys_select_01", lastPlaybackTime);
     }
@@ -486,7 +1114,7 @@ namespace Comfy::PortableDsc
         if (playing || score.failed || score.completed || pauseScreen != PauseScreen::Options) return;
         const auto item = static_cast<PauseOptionItem>(pauseOptionCursor);
         if (item == PauseOptionItem::Back) return;
-        AdjustOptionItem(pauseSettings, item, 1);
+        AdjustOptionItem(pauseSettings, item, 1, ncStyle == PlayStyleMode::Console);
         modifiers.tapMode = pauseSettings.tapMode;
         EmitOneShot("se_ft_sys_select_01", lastPlaybackTime);
     }
@@ -529,7 +1157,7 @@ namespace Comfy::PortableDsc
             }
             else
             {
-                AdjustOptionItem(pauseSettings, item, 1);
+                AdjustOptionItem(pauseSettings, item, 1, ncStyle == PlayStyleMode::Console);
                 modifiers.tapMode = pauseSettings.tapMode;
                 EmitOneShot("se_ft_sys_enter_01", lastPlaybackTime);
             }
@@ -620,7 +1248,7 @@ namespace Comfy::PortableDsc
     void PlaySession::ResultMenuUp()
     {
         if (!score.failed && !score.completed) return;
-        const i32 count = score.failed ? 2 : 3;
+        constexpr i32 count = static_cast<i32>(ResultMenuItem::Count);
         resultCursor = (resultCursor - 1 + count) % count;
         EmitOneShot("se_ft_sys_select_01", lastPlaybackTime);
     }
@@ -628,7 +1256,7 @@ namespace Comfy::PortableDsc
     void PlaySession::ResultMenuDown()
     {
         if (!score.failed && !score.completed) return;
-        const i32 count = score.failed ? 2 : 3;
+        constexpr i32 count = static_cast<i32>(ResultMenuItem::Count);
         resultCursor = (resultCursor + 1) % count;
         EmitOneShot("se_ft_sys_select_01", lastPlaybackTime);
     }
@@ -636,25 +1264,8 @@ namespace Comfy::PortableDsc
     void PlaySession::ResultMenuConfirm()
     {
         if (!score.failed && !score.completed) return;
-        if (score.failed)
-        {
-            if (resultCursor == 0)
-            {
-                EmitOneShot("se_ft_sys_enter_01", lastPlaybackTime);
-                Restart(0.0);
-            }
-            else
-            {
-                EmitOneShot("se_ft_sys_enter_01", lastPlaybackTime);
-                exitRequest = PlayExitRequest::ReturnCurrentTime;
-            }
-            return;
-        }
-        // Clear result: 0 = Next, 1 = Retry, 2 = Back
         EmitOneShot("se_ft_sys_enter_01", lastPlaybackTime);
         if (resultCursor == 0)
-            exitRequest = PlayExitRequest::ReturnPrePlayTest;
-        else if (resultCursor == 1)
             Restart(0.0);
         else
             exitRequest = PlayExitRequest::ReturnCurrentTime;
@@ -670,32 +1281,12 @@ namespace Comfy::PortableDsc
     bool PlaySession::ClickResultMenu(f32 worldX, f32 worldY)
     {
         if (!score.failed && !score.completed) return false;
-        if (score.failed)
-        {
-            if (std::abs(worldY - 1005.0f) <= 45.0f)
-            {
-                if (std::abs(worldX - 380.0f) <= 155.0f) { resultCursor = 0; ResultMenuConfirm(); return true; }
-                if (std::abs(worldX - 740.0f) <= 155.0f) { resultCursor = 1; ResultMenuConfirm(); return true; }
-            }
-            if (worldX >= 720.0f && worldX <= 1200.0f)
-            {
-                if (std::abs(worldY - 480.0f) <= 52.0f) { resultCursor = 0; ResultMenuConfirm(); return true; }
-                if (std::abs(worldY - 600.0f) <= 52.0f) { resultCursor = 1; ResultMenuConfirm(); return true; }
-            }
-            return true;
-        }
         if (std::abs(worldY - 1005.0f) <= 45.0f)
         {
-            constexpr std::array<f32, 3> btnX = { 260.0f, 570.0f, 880.0f };
-            for (i32 i = 0; i < 3; ++i)
-            {
-                if (std::abs(worldX - btnX[i]) <= 150.0f)
-                {
-                    resultCursor = i;
-                    ResultMenuConfirm();
-                    return true;
-                }
-            }
+            if (std::abs(worldX - 380.0f) <= 155.0f) resultCursor = 0;
+            else if (std::abs(worldX - 740.0f) <= 155.0f) resultCursor = 1;
+            else return true;
+            ResultMenuConfirm();
         }
         return true;
     }
@@ -794,6 +1385,11 @@ namespace Comfy::PortableDsc
             completedHoldScore += earned;
             score.totalScore += earned;
         }
+        if (activeLongSustain)
+        {
+            activeLongSustain = false;
+            EmitSound(SoundEventType::LongEnd, time);
+        }
         heldTypes = 0;
         holdHistory.push_back({ HoldEventType::Cancel, heldTypes, time, std::numeric_limits<std::size_t>::max() });
         for (auto& held : perTypeHoldBindings) held.clear();
@@ -834,16 +1430,26 @@ namespace Comfy::PortableDsc
     void PlaySession::CheckUpdateHoldStateMaxOut(double time)
     {
         if (heldTypes && !holdHistory.empty() &&
-            (holdHistory.back().type == HoldEventType::Start || holdHistory.back().type == HoldEventType::Addition) &&
-            time - holdHistory.back().time >= Studio::Editor::MaxTargetHoldDuration.TotalSeconds())
+            (holdHistory.back().type == HoldEventType::Start || holdHistory.back().type == HoldEventType::Addition))
         {
-            // Push MaxOut before computing MaxHoldScore() (which inspects holdHistory.back() == MaxOut).
-            holdHistory.push_back({ HoldEventType::MaxOut, heldTypes, time, std::numeric_limits<std::size_t>::max() });
-            const i32 earned = MaxHoldScore();
-            completedHoldScore += earned;
-            score.totalScore += earned;
-            heldTypes = 0;
-            for (auto& held : perTypeHoldBindings) held.clear();
+            const double maxTime = holdHistory.back().time + Studio::Editor::MaxTargetHoldDuration.TotalSeconds();
+            if (time >= maxTime)
+            {
+                // Authentic PDAFT: commit EXACTLY 5.0s hold ticks (3000*N) + MAX HOLD BONUS (1500*N),
+                // independent of frame delta!
+                const i32 tickEarned = HoldScore(maxTime);
+                holdHistory.push_back({ HoldEventType::MaxOut, heldTypes, maxTime, std::numeric_limits<std::size_t>::max() });
+                const i32 maxBonus = MaxHoldScore();
+                completedHoldScore += static_cast<i64>(tickEarned + maxBonus);
+                score.totalScore += static_cast<i64>(tickEarned + maxBonus);
+                if (activeLongSustain)
+                {
+                    activeLongSustain = false;
+                    EmitSound(SoundEventType::LongEnd, maxTime);
+                }
+                heldTypes = 0;
+                for (auto& held : perTypeHoldBindings) held.clear();
+            }
         }
     }
 
@@ -858,12 +1464,67 @@ namespace Comfy::PortableDsc
         down.push_back(binding);
         if (autoplay || !playing || fadeOutElapsed >= 0.0f) return;
 
+        // First check if this press pops an active Rush Note!
+        bool poppedActiveRush = false;
+        for (auto& pair : pairs)
+        {
+            if (!pair.added) continue;
+            for (u8 s = 0; s < pair.targetCount; ++s)
+            {
+                auto& tg = pair.targets[s];
+                if (!tg.game.isRush || !tg.ncRushActive) continue;
+                const bool matchRush = IsStar(tg.game.button)
+                    ? ((binding.types & (TypeFlag(ButtonType::SlideL) | TypeFlag(ButtonType::SlideR) | TypeFlag(ButtonType::Star))) != 0)
+                    : ((binding.types & TypeFlag(tg.game.button)) != 0);
+                if (matchRush)
+                {
+                    ++tg.ncRushHitCount;
+                    tg.ncScoreBonus += 30;
+                    ncRushBonus += 30;
+                    score.totalScore += 30;
+                    const f32 balScale = std::clamp(static_cast<f32>(tg.ncRushHitCount) / static_cast<f32>(std::max(1, tg.ncRushMaxHits)), 0.0f, 1.0f);
+                    PushRushEffect(tg.game.x, tg.game.y, 0.6f * (1.0f + balScale), false);
+                    EmitSound(IsStar(tg.game.button) ? SoundEventType::Star : SoundEventType::RushPop, time);
+                    poppedActiveRush = true;
+                }
+            }
+        }
+        // Track recent press timestamps per button type for W-Note (double-tap) detection
+        std::array<bool, 7> wasDoubleTap {};
+        for (u8 bIdx = 0; bIdx < 7; ++bIdx)
+        {
+            const ButtonFlags bFlag = static_cast<ButtonFlags>(1u << bIdx);
+            if (!(binding.types & bFlag)) continue;
+            int heldCount = 0;
+            for (const auto& d : down)
+                if (d.types & bFlag) ++heldCount;
+            if (heldCount >= 2 || (ncLastPressId[bIdx] != binding.id && (time - ncLastPressTime[bIdx]) <= 0.08))
+                wasDoubleTap[bIdx] = true;
+            ncLastPressTime[bIdx] = time;
+            ncLastPressId[bIdx] = binding.id;
+        }
+        const bool isStarDualTap = [&]() {
+            const ButtonFlags starMask = TypeFlag(ButtonType::SlideL) | TypeFlag(ButtonType::SlideR) | TypeFlag(ButtonType::Star);
+            if (!(binding.types & starMask)) return false;
+            int starHeld = 0;
+            for (const auto& d : down)
+                if (d.types & starMask) ++starHeld;
+            if (starHeld >= 2) return true;
+            for (int k : { 4, 5, 6 })
+                if (ncLastPressId[k] != binding.id && (time - ncLastPressTime[k]) <= 0.08) return true;
+            return false;
+        }();
+        if (poppedActiveRush)
+        {
+            // Still allow normal note judgment if another note is inside window; skip redundant default button SFX.
+        }
+
         // O(log N) lookup into the active hit window [time - Worst .. time + Sad].
         // Also ensures a slide input isn't blocked by an overlapping unhit button pair (and vice versa).
-        const bool touchForgiving = (Settings().tapMode || Settings().classicControls);
+        const bool touchForgiving = IsTouchForgivingTiming(Settings());
         const double worstWindow = WorstWindowSeconds(touchForgiving);
         const double sadWindow = SadWindowSeconds(touchForgiving);
-        const bool inputHasSlide = (binding.types & (TypeFlag(ButtonType::SlideL) | TypeFlag(ButtonType::SlideR))) != 0;
+        const bool inputHasSlide = (binding.types & (TypeFlag(ButtonType::SlideL) | TypeFlag(ButtonType::SlideR) | TypeFlag(ButtonType::Star))) != 0;
         const bool inputHasFace = (binding.types & 0x0Fu) != 0;
 
         auto firstIt = std::lower_bound(pairs.begin(), pairs.end(), time - worstWindow,
@@ -884,8 +1545,8 @@ namespace Comfy::PortableDsc
             for (std::size_t t = 0; t < pair.targetCount; ++t)
             {
                 const auto& tg = pair.targets[t];
-                if (tg.hit || tg.timedOut || tg.flags.IsChain) continue;
-                const bool targetSlide = IsSlide(tg.game.button);
+                if (tg.hit || tg.timedOut || tg.flags.IsChain || tg.game.isLongEnd) continue;
+                const bool targetSlide = IsSlideOrStar(tg.game.button);
                 if ((targetSlide && inputHasSlide) || (!targetSlide && inputHasFace))
                 {
                     hasCompatibleTarget = true;
@@ -900,10 +1561,12 @@ namespace Comfy::PortableDsc
         }
 
         bool anyHit = false;
+        bool customHitSound = false;
+        bool armedDoubleNote = false;
         if (pairIndex != pairs.size())
         {
             auto& pair = pairs[pairIndex];
-            for (u8 typeIndex = 0; typeIndex < 6; ++typeIndex)
+            for (u8 typeIndex = 0; typeIndex < 7; ++typeIndex)
             {
                 const auto inputType = static_cast<ButtonType>(typeIndex);
                 const auto inputFlag = TypeFlag(inputType);
@@ -911,18 +1574,40 @@ namespace Comfy::PortableDsc
 
                 const double remaining = pair.buttonTime - time;
                 PlayTarget* next = NextTarget(pair, inputType, binding.position);
-                if (!next) continue;
-                if (IsSlide(next->game.button) != IsSlide(inputType)) continue;
-                if (IsSlide(next->game.button) && next->game.button != inputType)
+                if (!next || next->game.isLongEnd) continue;
+                if (IsSlideOrStar(next->game.button) != IsSlideOrStar(inputType)) continue;
+                if (IsSlide(next->game.button) && !IsStar(next->game.button) && next->game.button != inputType)
                 {
                     next->wrongTypeOnTimeout = true;
                     break;
                 }
 
+                // New Classics W-Note (Double Note): in Standard/Gamepad/Classic dual-cluster mode,
+                // wait for the second simultaneous press of the same button rather than consuming on 1st press
+                // (while single-lane Tap Mode allows single-finger playability).
+                const bool singleLaneTap = (Settings().tapMode && !Settings().classicControls);
+                if ((next->flags.IsDouble || next->game.isDouble) && !singleLaneTap)
+                {
+                    const bool isTargetStar = IsStar(next->game.button);
+                    const bool matchesBtn = isTargetStar ? IsSlideOrStar(inputType) : (next->game.button == inputType);
+                    if (matchesBtn)
+                    {
+                        const bool dualSatisfied = isTargetStar ? isStarDualTap : wasDoubleTap[static_cast<std::size_t>(next->game.button)];
+                        if (!dualSatisfied)
+                        {
+                            // First half of a W-Note press: stay armed for the second button press
+                            // without playing a normal Button hit sound over the upcoming W-Note SFX!
+                            armedDoubleNote = true;
+                            continue;
+                        }
+                        next->ncDoubleTapped = true;
+                    }
+                }
+
                 anyHit = true;
 
                 // PlayTestCore.cpp:1210-1236.
-                if (!IsSlide(inputType) && pair.targetCount > 1)
+                if (!IsSlideOrStar(inputType) && pair.targetCount > 1)
                 {
                     bool alreadyHit = false;
                     for (std::size_t i = 0; i < pair.targetCount; ++i)
@@ -941,9 +1626,9 @@ namespace Comfy::PortableDsc
 
                 bool inputMatchesAny = false;
                 for (std::size_t i = 0; i < pair.targetCount; ++i)
-                    inputMatchesAny |= pair.targets[i].game.button == inputType;
+                    inputMatchesAny |= (pair.targets[i].game.button == inputType) || (IsStar(pair.targets[i].game.button) && IsSlideOrStar(inputType));
 
-                bool matching = inputMatchesAny || next->game.button == inputType;
+                bool matching = inputMatchesAny || next->game.button == inputType || (IsStar(next->game.button) && IsSlideOrStar(inputType));
                 if (inputFlag != binding.types &&
                     (PairTypes(pair) & binding.types) != binding.types)
                 {
@@ -951,54 +1636,124 @@ namespace Comfy::PortableDsc
                     matching = false;
                 }
 
-                if (matching && IsSlide(next->game.button))
+                if (matching && (next->flags.IsLong || next->game.isLong))
+                {
+                    if (!next->game.isLongEnd)
+                    {
+                        EmitSound(SoundEventType::LongStart, time);
+                        activeLongSustain = true;
+                        next->ncLongHolding = true;
+                        next->ncLongBindingId = binding.id;
+                    }
+                    customHitSound = true;
+                }
+                else if (matching && (next->flags.IsRush || next->game.isRush))
+                {
+                    next->ncRushActive = true;
+                    next->ncRushRemaining = next->game.longDurationSeconds > 0.05 ? next->game.longDurationSeconds : 1.25;
+                    next->ncRushMaxHits = std::max(5, static_cast<i32>(std::ceil(next->ncRushRemaining * 10.0)));
+                    next->ncRushHitCount = 0;
+                    next->ncRushElapsed = 0.0;
+                    next->ncScoreBonus = 0;
+                    EmitSound(IsStar(next->game.button) ? SoundEventType::Star : SoundEventType::Button, time);
+                    EmitSound(SoundEventType::RushStart, time);
+                    if (IsStar(next->game.button)) lastSlideAction = wallTime;
+                    customHitSound = true;
+                }
+                else if (matching && (next->flags.IsLink || next->game.isLink))
+                {
+                    if (next->game.isLinkStart)
+                        EmitSound(SoundEventType::LinkStart, time);
+                    EmitSound(SoundEventType::Star, time);
+                    if (next->game.isLinkEnd)
+                        EmitSound(SoundEventType::LinkEnd, time);
+                    lastSlideAction = wallTime;
+                    customHitSound = true;
+                }
+                else if (matching && (next->flags.IsDouble || next->game.isDouble))
+                {
+                    EmitSound(IsStar(next->game.button) ? SoundEventType::StarW : SoundEventType::NormalW, time);
+                    if (IsStar(next->game.button)) lastSlideAction = wallTime;
+                    customHitSound = true;
+                }
+                else if (matching && IsStar(next->game.button))
+                {
+                    if (next->flags.IsChance && (!ncChance.valid || ncChance.FillRate() >= 15))
+                        EmitSound(SoundEventType::Chance, time);
+                    else
+                        EmitSound(SoundEventType::Star, time);
+                    lastSlideAction = wallTime;
+                    customHitSound = true;
+                }
+                else if (matching && IsSlide(next->game.button))
                 {
                     EmitSound(SoundEventType::Slide, time);
                     lastSlideAction = wallTime;
+                    customHitSound = true;
                 }
 
-                // Slightly more forgiving hit windows when playing via touchscreen Tap / Classic Mode.
+                // Exact PDAFT (or New Classics Star) timing evaluation
                 const Hit judgement = EvaluateHit(
                     remaining,
-                    IsSlide(next->game.button), matching, touchForgiving);
+                    IsSlide(next->game.button), matching, touchForgiving, IsStar(next->game.button));
                 next->hit = true;
                 next->remainingOnHit = remaining;
                 next->evaluation = judgement.evaluation;
                 next->precision = judgement.precision;
+
+                // Propagate wrong/missed LongStart to its paired LongEnd
+                if (!matching && (next->flags.IsLong || next->game.isLong) && !next->game.isLongEnd)
+                {
+                    next->ncLongHolding = false;
+                    if (next->longPartnerPair >= 0 && static_cast<std::size_t>(next->longPartnerPair) < pairs.size())
+                        pairs[static_cast<std::size_t>(next->longPartnerPair)].targets[static_cast<std::size_t>(next->longPartnerSub)].ncForceWorst = true;
+                }
+
+                // Award New Classics per-note bonuses (Double Tap +200, Link +200/+100)
+                if (matching && (judgement.evaluation == Studio::Editor::HitEvaluation::Cool ||
+                    judgement.evaluation == Studio::Editor::HitEvaluation::Fine ||
+                    judgement.evaluation == Studio::Editor::HitEvaluation::Safe ||
+                    judgement.evaluation == Studio::Editor::HitEvaluation::Sad))
+                {
+                    if ((next->flags.IsDouble || next->game.isDouble) && (next->ncDoubleTapped || singleLaneTap))
+                    {
+                        next->ncScoreBonus += 200;
+                        ncDoubleTapBonus += 200;
+                        score.totalScore += 200;
+                    }
+                    if (next->flags.IsLink || next->game.isLink)
+                    {
+                        const i32 lBonus = (judgement.evaluation == Studio::Editor::HitEvaluation::Cool) ? 200
+                            : (judgement.evaluation == Studio::Editor::HitEvaluation::Fine ? 100 : 0);
+                        next->ncScoreBonus += lBonus;
+                        ncLinkBonus += lBonus;
+                        score.totalScore += lBonus;
+                    }
+                }
 
                 if (!inputMatchesAny)
                 {
                     for (std::size_t i = 0; i < pair.targetCount; ++i)
                     {
                         auto& target = pair.targets[i];
+                        if (target.hit && &target != next) continue;
                         target.hit = true;
                         target.remainingOnHit = remaining;
                         target.evaluation = judgement.evaluation;
                         target.precision = judgement.precision;
-                        RecordEvaluation(target.evaluation, time);
+                        RecordTargetBaseScoreAndLife(target.evaluation, time);
                     }
                 }
                 else
                 {
-                    RecordEvaluation(next->evaluation, time);
+                    RecordTargetBaseScoreAndLife(next->evaluation, time);
                 }
 
-                if (inputMatchesAny && judgement.successful)
+                if (AllHit(pair))
                 {
-                    if (AllHit(pair))
-                    {
-                        ++score.comboCount;
-                        score.maxCombo = std::max(score.maxCombo, score.comboCount);
-                        if (std::any_of(pair.targets.begin(),
-                            pair.targets.begin() + pair.targetCount,
-                            [](const auto& t) { return t.flags.IsChance; }))
-                        {
-                            chanceSuccessElapsed = 0.0f;
-                            EmitOneShot("se_ft_game_chance_success_01", time);
-                        }
-                    }
+                    FinalizeEvaluatedPair(pairIndex, time);
                 }
-                else
+                else if (!inputMatchesAny || !judgement.successful)
                 {
                     score.comboCount = 0;
                 }
@@ -1031,7 +1786,7 @@ namespace Comfy::PortableDsc
             }
 
             const bool allBindingTypesAreHeldDown = ((heldTypes & binding.types) == binding.types);
-            if (anyHit || !allBindingTypesAreHeldDown)
+            if (!customHitSound && !poppedActiveRush && !armedDoubleNote && (anyHit || !allBindingTypesAreHeldDown))
                 EmitSound(SoundEventType::Button, time);
         }
     }
@@ -1040,7 +1795,56 @@ namespace Comfy::PortableDsc
     {
         down.erase(std::remove_if(down.begin(), down.end(),
             [bindingID](const auto& b) { return b.id == bindingID; }), down.end());
-        if (!heldTypes || !playing || autoplay) return;
+        if (!playing || autoplay) return;
+
+        // Check New Classics Long Note release!
+        const bool touchForgiving = IsTouchForgivingTiming(Settings());
+        const double sadWindow = SadWindowSeconds(touchForgiving);
+        const double worstWindow = WorstWindowSeconds(touchForgiving);
+        for (std::size_t p = 0; p < pairs.size(); ++p)
+        {
+            auto& pair = pairs[p];
+            if (!pair.added) continue;
+            for (u8 s = 0; s < pair.targetCount; ++s)
+            {
+                auto& tg = pair.targets[s];
+                if (!tg.game.isLong || tg.game.isLongEnd || !tg.ncLongHolding) continue;
+                if (tg.ncLongBindingId != bindingID) continue;
+
+                tg.ncLongHolding = false;
+                activeLongSustain = false;
+                if (tg.longPartnerPair >= 0 && static_cast<std::size_t>(tg.longPartnerPair) < pairs.size())
+                {
+                    auto& endPair = pairs[static_cast<std::size_t>(tg.longPartnerPair)];
+                    auto& endTg = endPair.targets[static_cast<std::size_t>(tg.longPartnerSub)];
+                    if (!endTg.hit && !endTg.timedOut)
+                    {
+                        const double rem = endPair.buttonTime - time;
+                        if (rem >= -worstWindow && rem <= sadWindow)
+                        {
+                            const Hit j = EvaluateHit(rem, false, true, touchForgiving, IsStar(endTg.game.button));
+                            endTg.hit = true;
+                            endTg.remainingOnHit = rem;
+                            endTg.evaluation = j.evaluation;
+                            endTg.precision = j.precision;
+                            endTg.ncScoreBonus = tg.ncScoreBonus;
+                            EmitSound(SoundEventType::LongEnd, time);
+                            RecordTargetBaseScoreAndLife(endTg.evaluation, time);
+                            if (AllHit(endPair))
+                                FinalizeEvaluatedPair(static_cast<std::size_t>(tg.longPartnerPair), time);
+                        }
+                        else
+                        {
+                            // Released too early -> fail the end note
+                            endTg.ncForceWorst = true;
+                            EmitSound(SoundEventType::LongFail, time);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!heldTypes) return;
         for (auto& held : perTypeHoldBindings)
         {
             if (held.empty()) continue;
@@ -1069,7 +1873,58 @@ namespace Comfy::PortableDsc
                     auto& target = pair.targets[i];
                     if (target.hit || target.flags.IsChain) continue;
 
-                    EmitSound(IsSlide(target.game.button) ? SoundEventType::Slide : SoundEventType::Button, playbackTime);
+                    if (target.flags.IsLong || target.game.isLong)
+                    {
+                        if (target.game.isLongEnd)
+                        {
+                            if (target.longPartnerPair >= 0 && static_cast<std::size_t>(target.longPartnerPair) < pairs.size())
+                                pairs[static_cast<std::size_t>(target.longPartnerPair)].targets[static_cast<std::size_t>(target.longPartnerSub)].ncLongHolding = false;
+                            activeLongSustain = false;
+                            EmitSound(SoundEventType::LongEnd, playbackTime);
+                        }
+                        else
+                        {
+                            target.ncLongHolding = true;
+                            activeLongSustain = true;
+                            EmitSound(SoundEventType::LongStart, playbackTime);
+                        }
+                    }
+                    else if (target.flags.IsRush || target.game.isRush)
+                    {
+                        target.ncRushActive = true;
+                        target.ncRushRemaining = target.game.longDurationSeconds > 0.05 ? target.game.longDurationSeconds : 1.25;
+                        target.ncRushMaxHits = std::max(5, static_cast<i32>(std::ceil(target.ncRushRemaining * 10.0)));
+                        target.ncRushHitCount = 0;
+                        target.ncRushElapsed = 0.0;
+                        target.ncScoreBonus = 0;
+                        EmitSound(IsStar(target.game.button) ? SoundEventType::Star : SoundEventType::Button, playbackTime);
+                        EmitSound(SoundEventType::RushStart, playbackTime);
+                    }
+                    else if (target.flags.IsLink || target.game.isLink)
+                    {
+                        if (target.game.isLinkStart) EmitSound(SoundEventType::LinkStart, playbackTime);
+                        EmitSound(SoundEventType::Star, playbackTime);
+                        if (target.game.isLinkEnd) EmitSound(SoundEventType::LinkEnd, playbackTime);
+                        ncLinkBonus += 200;
+                        score.totalScore += 200;
+                    }
+                    else if (target.flags.IsDouble || target.game.isDouble)
+                    {
+                        EmitSound(IsStar(target.game.button) ? SoundEventType::StarW : SoundEventType::NormalW, playbackTime);
+                        ncDoubleTapBonus += 200;
+                        score.totalScore += 200;
+                    }
+                    else if (IsStar(target.game.button))
+                    {
+                        if (target.flags.IsChance && (!ncChance.valid || ncChance.FillRate() >= 15))
+                            EmitSound(SoundEventType::Chance, playbackTime);
+                        else
+                            EmitSound(SoundEventType::Star, playbackTime);
+                    }
+                    else if (IsSlide(target.game.button))
+                        EmitSound(SoundEventType::Slide, playbackTime);
+                    else
+                        EmitSound(SoundEventType::Button, playbackTime);
                     if (target.game.button == ButtonType::Triangle) { touchPadTapElapsed[0] = 0.0f; touchPadGlow[0] = 1.0f; }
                     else if (target.game.button == ButtonType::Square) { touchPadTapElapsed[1] = 0.0f; touchPadGlow[1] = 1.0f; }
                     else if (target.game.button == ButtonType::Cross) { touchPadTapElapsed[2] = 0.0f; touchPadGlow[2] = 1.0f; }
@@ -1078,19 +1933,11 @@ namespace Comfy::PortableDsc
                     target.hit = true;
                     target.evaluation = Studio::Editor::HitEvaluation::Cool;
                     target.precision = Studio::Editor::HitPrecision::Just;
-                    RecordEvaluation(target.evaluation, playbackTime);
+                    RecordTargetBaseScoreAndLife(target.evaluation, playbackTime);
 
                     if (AllHit(pair))
                     {
-                        ++score.comboCount;
-                        score.maxCombo = std::max(score.maxCombo, score.comboCount);
-                        if (std::any_of(pair.targets.begin(),
-                            pair.targets.begin() + pair.targetCount,
-                            [](const auto& t) { return t.flags.IsChance; }))
-                        {
-                            chanceSuccessElapsed = 0.0f;
-                            EmitOneShot("se_ft_game_chance_success_01", playbackTime);
-                        }
+                        FinalizeEvaluatedPair(p, playbackTime);
                         ProcessHoldForPair(p, playbackTime);
                     }
                 }
@@ -1149,7 +1996,7 @@ namespace Comfy::PortableDsc
                 auto& target = pair.targets[i];
                 if (target.flags.IsChain)
                 {
-                    if (target.game.button != direction) continue;
+                    if (target.game.button != direction && !IsStar(target.game.button)) continue;
                     const double progress = (playbackTime - pair.targetTime) / (pair.buttonTime - pair.targetTime);
                     const double progressThreshold = Studio::Editor::HitThreshold::ChainSlidePreHitProgress / strength;
                     if (progress >= progressThreshold)
@@ -1255,12 +2102,18 @@ namespace Comfy::PortableDsc
                 (playbackTime - effectiveTargetTime) / effectiveFlying);
             const f32 progress = std::clamp(progressUnbound, 0.0f, 1.0f);
 
+            bool keepPairAlive = false;
+            for (std::size_t i = 0; i < pair.targetCount; ++i)
+            {
+                if (pair.targets[i].ncRushActive || pair.targets[i].ncLongHolding)
+                    keepPairAlive = true;
+            }
             constexpr double maxPostHitAnimationDuration = 2.0;
-            if (remaining < -maxPostHitAnimationDuration)
+            if (!keepPairAlive && remaining < -maxPostHitAnimationDuration)
                 pair.invalid = true;
 
             const f32 hitMissProgress = std::clamp(
-                ConvertRange(0.0f, static_cast<f32>(-Studio::Editor::HitThreshold::Worst.TotalSeconds()),
+                ConvertRange(0.0f, static_cast<f32>(-WorstWindowSeconds(IsTouchForgivingTiming(Settings()))),
                              1.0f, 0.0f, static_cast<f32>(remaining)), 0.0f, 1.0f);
 
             for (std::size_t i = 0; i < pair.targetCount; ++i)
@@ -1291,13 +2144,14 @@ namespace Comfy::PortableDsc
                         target.hit = true;
                         target.remainingOnHit = 0.0;
                         target.evaluation = Studio::Editor::HitEvaluation::Cool;
-                        RecordEvaluation(target.evaluation, playbackTime);
 
                         if (target.flags.IsChainStart)
                         {
                             EmitSound(SoundEventType::ChainStart, playbackTime, slot);
-                            ++score.comboCount;
                             score.chainSlideScore = 0;
+                            RecordTargetBaseScoreAndLife(target.evaluation, playbackTime);
+                            if (AllHit(pair))
+                                FinalizeEvaluatedPair(p, playbackTime);
                             for (std::size_t q = p; q < pairs.size(); ++q)
                             {
                                 bool end = false;
@@ -1320,19 +2174,14 @@ namespace Comfy::PortableDsc
                             {
                                 EmitSound(SoundEventType::ChainFadeOut, playbackTime, slot);
                                 EmitSound(SoundEventType::ChainSuccess, playbackTime, slot);
-                                score.chainSlideScore += 1000;
-                                score.slideBonusTotal += 1000;
-                                score.totalScore += 1000;
                             }
-                            score.chainSlideScore += 10;
-                            score.slideBonusTotal += 10;
-                            score.totalScore += 10;
+                            RecordChainFragmentScore(p, true, target.flags.IsChainEnd, playbackTime);
                             lastSlideAction = wallTime;
                         }
                     }
 
                     if (!target.hit && !target.chainHit &&
-                        remaining < -Studio::Editor::HitThreshold::Worst.TotalSeconds())
+                        remaining < -WorstWindowSeconds(IsTouchForgivingTiming(Settings())))
                     {
                         if (!target.anyChainFragmentFailed)
                         {
@@ -1366,11 +2215,23 @@ namespace Comfy::PortableDsc
                         target.evaluation = target.wrongTypeOnTimeout ?
                             Studio::Editor::HitEvaluation::WrongCool : Studio::Editor::HitEvaluation::Worst;
                         target.precision = Studio::Editor::HitPrecision::Late;
-                        RecordEvaluation(target.evaluation, playbackTime);
-                        score.comboCount = 0;
+                        // Authentic PDAFT: missing Chain Start = WORST (breaks combo & drains life).
+                        // Dropping a middle/end fragment after hitting Start only forfeits remaining slide points!
+                        if (target.flags.IsChainStart)
+                        {
+                            RecordTargetBaseScoreAndLife(target.evaluation, playbackTime);
+                            if (AllHit(pair))
+                                FinalizeEvaluatedPair(p, playbackTime);
+                            else
+                                score.comboCount = 0;
+                        }
+                        else
+                        {
+                            RecordChainFragmentScore(p, false, target.flags.IsChainEnd, playbackTime);
+                        }
                     }
                 }
-                else if (!target.hit && remaining < -WorstWindowSeconds(Settings().tapMode || Settings().classicControls))
+                else if (!target.hit && (target.ncForceWorst || remaining < -WorstWindowSeconds(IsTouchForgivingTiming(Settings()))))
                 {
                     target.hit = true;
                     target.remainingOnHit = remaining;
@@ -1378,15 +2239,38 @@ namespace Comfy::PortableDsc
                     target.evaluation = target.wrongTypeOnTimeout ?
                         Studio::Editor::HitEvaluation::WrongCool : Studio::Editor::HitEvaluation::Worst;
                     target.precision = Studio::Editor::HitPrecision::Late;
-                    RecordEvaluation(target.evaluation, playbackTime);
+                    RecordTargetBaseScoreAndLife(target.evaluation, playbackTime);
+                    if (target.game.isLong && !target.game.isLongEnd && target.longPartnerPair >= 0 &&
+                        static_cast<std::size_t>(target.longPartnerPair) < pairs.size())
+                    {
+                        pairs[static_cast<std::size_t>(target.longPartnerPair)].targets[static_cast<std::size_t>(target.longPartnerSub)].ncForceWorst = true;
+                    }
+                    if (target.game.isLong && target.game.isLongEnd && target.longPartnerPair >= 0 &&
+                        static_cast<std::size_t>(target.longPartnerPair) < pairs.size())
+                    {
+                        auto& stTg = pairs[static_cast<std::size_t>(target.longPartnerPair)].targets[static_cast<std::size_t>(target.longPartnerSub)];
+                        if (stTg.ncLongHolding)
+                        {
+                            stTg.ncLongHolding = false;
+                            activeLongSustain = false;
+                            EmitSound(SoundEventType::LongFadeOut, playbackTime);
+                        }
+                    }
+                    if (target.game.isLink && target.game.isLinkEnd)
+                        EmitSound(SoundEventType::LinkEnd, playbackTime);
 
                     if (target.wrongTypeOnTimeout && IsSlide(target.game.button))
                         EmitSound(SoundEventType::Slide, playbackTime);
 
                     if (AllHit(pair))
+                    {
+                        FinalizeEvaluatedPair(p, playbackTime);
                         ProcessHoldForPair(p, playbackTime);
-
-                    score.comboCount = 0;
+                    }
+                    else
+                    {
+                        score.comboCount = 0;
+                    }
                 }
 
                 GameTarget properties = target.game;
@@ -1406,7 +2290,19 @@ namespace Comfy::PortableDsc
                 }();
                 const bool visibleWindow = (playbackTime >= effectiveTargetTime);
 
-                if (!target.hit && visibleWindow)
+                // Hide Long Note End target ring while its Start is still unhit at the same position
+                // so two clock hands don't overlap; once Start is hit, End's target shows the release timing.
+                bool hideLongEndTarget = false;
+                if (target.game.isLong && target.game.isLongEnd && target.longPartnerPair >= 0 &&
+                    static_cast<std::size_t>(target.longPartnerPair) < pairs.size())
+                {
+                    const auto& startPair = pairs[static_cast<std::size_t>(target.longPartnerPair)];
+                    const auto& startTg = startPair.targets[static_cast<std::size_t>(target.longPartnerSub)];
+                    if (!startTg.hit && std::abs(startTg.game.x - properties.x) < 2.0f && std::abs(startTg.game.y - properties.y) < 2.0f)
+                        hideLongEndTarget = true;
+                }
+
+                if (!target.hit && visibleWindow && !hideLongEndTarget)
                 {
                     RenderTargetItem item {};
                     item.target.type = target.game.button;
@@ -1416,6 +2312,14 @@ namespace Comfy::PortableDsc
                     item.target.chainStart = target.flags.IsChainStart;
                     item.target.chainHit = target.chainHit;
                     item.target.chance = target.flags.IsChance;
+                    item.target.isDouble = target.flags.IsDouble || target.game.isDouble;
+                    item.target.isLong = target.flags.IsLong || target.game.isLong;
+                    item.target.isLongEnd = target.flags.IsLongEnd || target.game.isLongEnd;
+                    item.target.isLink = target.flags.IsLink || target.game.isLink;
+                    item.target.isLinkStart = target.flags.IsLinkStart || target.game.isLinkStart;
+                    item.target.isLinkEnd = target.flags.IsLinkEnd || target.game.isLinkEnd;
+                    item.target.isRush = target.flags.IsRush || target.game.isRush;
+                    item.target.chanceGold = target.ncChanceStarGold;
                     item.target.x = properties.x;
                     item.target.y = properties.y;
                     item.target.progress = progressUnbound;
@@ -1450,13 +2354,108 @@ namespace Comfy::PortableDsc
                     frame.targetHits.push_back(hitData);
                 }
 
-                if (!target.hit && visibleWindow)
+                // Emit New Classics Link Star connector lines & traveling star icon
+                if (target.game.isLink && visibleWindow && target.linkNextPair >= 0 &&
+                    static_cast<std::size_t>(target.linkNextPair) < pairs.size())
+                {
+                    const auto& nextPair = pairs[static_cast<std::size_t>(target.linkNextPair)];
+                    const auto& nextTg = nextPair.targets[static_cast<std::size_t>(target.linkNextSub)];
+                    if (nextPair.added && (!nextTg.hit || playbackTime <= nextPair.buttonTime + 0.35))
+                    {
+                        f32 x0 = properties.x, y0 = properties.y;
+                        const f32 x1 = nextTg.game.x, y1 = nextTg.game.y;
+                        const bool between = (playbackTime >= pair.buttonTime && playbackTime <= nextPair.buttonTime);
+                        if (between && nextPair.buttonTime > pair.buttonTime + 1e-4)
+                        {
+                            const f32 t = static_cast<f32>(std::clamp((playbackTime - pair.buttonTime) / (nextPair.buttonTime - pair.buttonTime), 0.0, 1.0));
+                            x0 = properties.x + (x1 - properties.x) * t;
+                            y0 = properties.y + (y1 - properties.y) * t;
+                            // Moving link star button travelling from node to node
+                            RenderButton linkBtn {};
+                            linkBtn.type = ButtonType::Star;
+                            linkBtn.isLink = true;
+                            linkBtn.isLinkStart = true;
+                            linkBtn.shadow = false;
+                            linkBtn.x = x0;
+                            linkBtn.y = y0;
+                            linkBtn.progress = 1.0f;
+                            linkBtn.scale = 1.0f;
+                            frame.buttons.push_back(linkBtn);
+                        }
+                        RenderLinkLine line {};
+                        line.x0 = x0; line.y0 = y0;
+                        line.x1 = x1; line.y1 = y1;
+                        line.alpha = nextTg.hit ? std::clamp(static_cast<f32>(1.0 - (playbackTime - nextPair.buttonTime) / 0.35), 0.0f, 1.0f) : 1.0f;
+                        line.glow = target.hit && !target.timedOut;
+                        frame.linkLines.push_back(line);
+                    }
+                }
+
+                // Emit New Classics Long Note curved Kiseki ribbon along the note's exact flight trajectory
+                if (target.game.isLong && !target.game.isLongEnd && (visibleWindow || target.ncLongHolding) &&
+                    target.longPartnerPair >= 0 && static_cast<std::size_t>(target.longPartnerPair) < pairs.size())
+                {
+                    const auto& endPair = pairs[static_cast<std::size_t>(target.longPartnerPair)];
+                    const auto& endTg = endPair.targets[static_cast<std::size_t>(target.longPartnerSub)];
+                    if (!endTg.hit && (target.ncLongHolding || !target.hit))
+                    {
+                        const double endFly = std::max(0.05, (endPair.buttonTime - endPair.targetTime) / flyingDiv);
+                        const f32 endProg = static_cast<f32>((playbackTime - (endPair.buttonTime - endFly)) / endFly);
+                        const f32 headProg = target.ncLongHolding ? 1.0f : std::clamp(progressUnbound, 0.0f, 1.0f);
+                        const f32 tailProg = std::clamp(endProg, 0.0f, headProg);
+                        if (headProg > tailProg + 0.001f)
+                        {
+                            RenderLongRibbon rib {};
+                            rib.type = target.game.button;
+                            rib.properties = properties;
+                            rib.progressHead = headProg;
+                            rib.progressTail = tailProg;
+                            rib.uvScroll = static_cast<f32>(playbackTime);
+                            rib.opacity = target.ncLongHolding ? 1.0f : (hitMissProgress * modOpacity);
+                            rib.holding = target.ncLongHolding;
+                            frame.longRibbons.push_back(rib);
+                        }
+                    }
+                }
+
+                // Emit active Rush Note balloon overlay
+                if (target.game.isRush && target.ncRushActive)
+                {
+                    RenderRushNote rn {};
+                    rn.type = target.game.button;
+                    rn.x = properties.x;
+                    rn.y = properties.y;
+                    rn.hits = target.ncRushHitCount;
+                    rn.maxHits = std::max(1, target.ncRushMaxHits);
+                    rn.scale = std::clamp(static_cast<f32>(rn.hits) / static_cast<f32>(rn.maxHits), 0.0f, 1.0f);
+                    const double totalDur = target.game.longDurationSeconds > 0.05 ? target.game.longDurationSeconds : 1.25;
+                    rn.progress = std::clamp(static_cast<f32>(1.0 - target.ncRushRemaining / totalDur), 0.0f, 1.0f);
+                    rn.elapsed = target.ncRushElapsed;
+                    rn.handProgress = (effectiveFlying > 0.01 && target.ncRushRemaining <= effectiveFlying)
+                        ? std::clamp(static_cast<f32>((effectiveFlying - target.ncRushRemaining) / effectiveFlying), 0.0f, 1.0f)
+                        : -1.0f;
+                    rn.scoreBonus = target.ncScoreBonus;
+                    rn.active = true;
+                    rn.popped = (rn.hits >= rn.maxHits);
+                    frame.rushNotes.push_back(rn);
+                }
+
+                if (!target.hit && visibleWindow && !(target.game.isLink && !target.game.isLinkStart))
                 {
                     RenderButton button {};
                     button.type = target.game.button;
                     button.sync = target.flags.IsSync;
                     button.chain = target.flags.IsChain;
                     button.chainStart = target.flags.IsChainStart;
+                    button.chance = target.flags.IsChance;
+                    button.isDouble = target.flags.IsDouble || target.game.isDouble;
+                    button.isLong = target.flags.IsLong || target.game.isLong;
+                    button.isLongEnd = target.flags.IsLongEnd || target.game.isLongEnd;
+                    button.isLink = target.flags.IsLink || target.game.isLink;
+                    button.isLinkStart = target.flags.IsLinkStart || target.game.isLinkStart;
+                    button.isLinkEnd = target.flags.IsLinkEnd || target.game.isLinkEnd;
+                    button.isRush = target.flags.IsRush || target.game.isRush;
+                    button.chanceGold = target.ncChanceStarGold;
                     button.shadow = true;
                     ButtonPathPoint(progressUnbound, properties, button.x, button.y);
                     button.progress = progress;
@@ -1464,11 +2463,16 @@ namespace Comfy::PortableDsc
                     frame.buttons.push_back(button);
                 }
 
-                if (!target.flags.IsSync && !target.hit && visibleWindow)
+                if (!target.flags.IsSync && !target.hit && visibleWindow &&
+                    !target.game.isLong && !(target.game.isLink && !target.game.isLinkStart))
                 {
                     RenderTrail trail {};
                     trail.type = target.game.button;
-                    trail.chance = false;
+                    // Rainbow trails only during an active Console/Mixed Chance Time or on explicit Chance finisher notes;
+                    // never trigger randomly on Arcade charts without Chance Time.
+                    const bool inConsoleChance = (ncStyle != PlayStyleMode::Arcade) &&
+                        (ncChance.active || (ncChance.valid && ncChance.InRange(static_cast<i32>(p))));
+                    trail.chance = target.flags.IsChance || inConsoleChance;
                     trail.properties = properties;
                     // TargetRenderHelperEx.cpp:88-102.
                     constexpr f32 trailFactor = 2.55f;
@@ -1586,7 +2590,7 @@ namespace Comfy::PortableDsc
 
     void PlaySession::Update(double playbackTime, double deltaSeconds)
     {
-        frame = RenderFrame {};
+        frame.ResetForFrame();
         deltaSeconds = std::max(0.0, deltaSeconds);
         wallTime += deltaSeconds;
         std::array<bool, 4> curPadHeld {};
@@ -1648,7 +2652,7 @@ namespace Comfy::PortableDsc
         }
         if (chanceSuccessElapsed >= 0.0f) {
             chanceSuccessElapsed += static_cast<f32>(deltaSeconds);
-            if (chanceSuccessElapsed > 1.35f) chanceSuccessElapsed = -1.0f;
+            if (chanceSuccessElapsed > 3.0f) chanceSuccessElapsed = -1.0f;
         }
         for (auto& elapsed : sliderSoundElapsed) elapsed += deltaSeconds;
         // Commands stay queued until the host consumes them with
@@ -1699,6 +2703,7 @@ namespace Comfy::PortableDsc
 
         CheckUpdateHoldStateMaxOut(playbackTime);
         AllocateOnScreenPairs(playbackTime);
+        UpdateNewClassicsRuntime(playbackTime, deltaSeconds);
         UpdateCompletionRate(playbackTime);
 
         // Strictly orient song completion on the real song audio end when audio is loaded.
@@ -1723,6 +2728,26 @@ namespace Comfy::PortableDsc
 
         BuildFrame(playbackTime);
         frame.chanceSuccessElapsed = chanceSuccessElapsed;
+        // Populate New Classics Tech Zone & Chance Time HUD state
+        if (ncActiveTechZone < ncTechZones.size())
+        {
+            const auto& tz = ncTechZones[ncActiveTechZone];
+            frame.techZone.active = tz.started && !tz.ended;
+            frame.techZone.failed = tz.failed;
+            frame.techZone.completed = tz.completed;
+            frame.techZone.remaining = tz.Remaining();
+            frame.techZone.total = tz.Total();
+        }
+        frame.techZone.bannerElapsed = ncTzBannerElapsed;
+        frame.techZone.bannerKind = ncTzBannerKind;
+        frame.chanceTime.active = ncChance.active;
+        frame.chanceTime.successful = ncChance.successful;
+        frame.chanceTime.fillRate = ncChance.active ? ncChance.FillRate() : ncChanceDisplayFill;
+        frame.chanceTime.activeElapsed = ncChance.activeElapsed;
+        frame.chanceTime.slideProgress = ncChanceSlide;
+        frame.chanceTime.bannerElapsed = ncCtBannerElapsed;
+        frame.chanceTime.bannerKind = ncCtBannerKind;
+        frame.rushEffects = ncRushEffects;
 
         // DrawPauseToggleFade (PlayTestCore.cpp:836-868).
         if (pauseInElapsed >= 0.0f)

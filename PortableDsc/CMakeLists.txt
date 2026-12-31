@@ -12,6 +12,10 @@ set_target_properties(comfy_zlib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(comfy_zlib PUBLIC ../engine/Dependencies/zlib/include)
 
 add_library(comfy_dsc STATIC
+    src/Diva3DPvPlayer.cpp
+    src/Diva3DRenderer.cpp
+    ../engine/ComfyLib/src/Graphics/Auth3D/ObjSet.cpp
+    ../engine/ComfyLib/src/Graphics/Auth3D/ObjSetFile.cpp
     src/Dsc.cpp
     src/Gameplay.cpp
     src/ChartImport.cpp
@@ -29,6 +33,7 @@ add_library(comfy_dsc STATIC
     src/PortableChrome.cpp
     src/PortableFArc.cpp
     src/ModSongPack.cpp
+    src/UsmDemux.cpp
     src/MenuMusic.cpp
     ../engine/ComfyLib/src/Graphics/Auth2D/Aet/AetSet.cpp
     ../engine/ComfyLib/src/Graphics/Auth2D/Aet/AetSetFile.cpp
@@ -66,6 +71,10 @@ target_include_directories(comfy_dsc PUBLIC
     ../engine/Dependencies/dr_libs)
 target_link_libraries(comfy_dsc PUBLIC comfy_zlib)
 target_compile_features(comfy_dsc PUBLIC cxx_std_17)
+if(NOT MSVC)
+    target_compile_options(comfy_zlib PRIVATE $<$<CONFIG:Release>:-O3 -DNDEBUG -ffunction-sections -fdata-sections>)
+    target_compile_options(comfy_dsc PRIVATE $<$<CONFIG:Release>:-O3 -DNDEBUG -ffunction-sections -fdata-sections>)
+endif()
 
 option(COMFY_DSC_BUILD_INSPECTOR "Build a native command-line chart importer" OFF)
 if((NOT ANDROID AND NOT IOS) OR COMFY_DSC_BUILD_INSPECTOR)

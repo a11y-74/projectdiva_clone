@@ -1,4 +1,5 @@
 #include "WinMediaPlayer.h"
+#include "UsmDemux.h"
 #include "Misc/UTF8.h"
 
 #ifdef _WIN32
@@ -659,6 +660,9 @@ namespace Comfy::PortableDsc
 
 		std::mutex mutex;
 		std::condition_variable cv;
+		std::string sourcePath;
+		bool openDone = false;
+		bool openOk = false;
 		bool running = false;
 		bool hasPendingSeek = false;
 		LONGLONG pendingSeekHns = 0;
@@ -752,62 +756,25 @@ namespace Comfy::PortableDsc
 	{
 		Close();
 		impl = std::make_unique<Impl>();
-
-		const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-		impl->comInitialized = SUCCEEDED(hrCom);
-		if (FAILED(MFStartup(MF_VERSION)))
-		{
-			Close();
-			return false;
-		}
-		impl->mfStarted = true;
-
-		const std::wstring widePath = ToWideBestEffort(path);
-		auto tryCreateReader = [&](const GUID& subtype, bool enableVideoProc) -> bool
-		{
-			if (impl->reader)
-			{
-				impl->reader->Release();
-				impl->reader = nullptr;
-			}
-			IMFAttributes* attrs = nullptr;
-			if (enableVideoProc && SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs)
-				attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-
-			const HRESULT hrOpen = MFCreateSourceReaderFromURL(widePath.c_str(), attrs, &impl->reader);
-			if (attrs) attrs->Release();
-			if (FAILED(hrOpen) || !impl->reader)
-				return false;
-
-			impl->reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-			impl->reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
-
-			IMFMediaType* outType = nullptr;
-			if (FAILED(MFCreateMediaType(&outType)) || !outType)
-				return false;
-			outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-			outType->SetGUID(MF_MT_SUBTYPE, subtype);
-			const HRESULT hrSet = impl->reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType);
-			outType->Release();
-			if (FAILED(hrSet))
-				return false;
-
-			return impl->RefreshMediaTypeLocked();
-		};
-
-		// Prefer native NV12 CPU decode + fast integer conversion to BGRA (4x-5x faster
-		// than MF VideoProcessor on 1080p60), with RGB32 VideoProcessor fallback.
-		if (!tryCreateReader(MFVideoFormat_NV12, false) && !tryCreateReader(MFVideoFormat_RGB32, true))
-		{
-			Close();
-			return false;
-		}
-
+		impl->sourcePath = path;
 		impl->latestFrame.clear();
 		impl->running = true;
+		impl->openDone = false;
+		impl->openOk = false;
 		impl->targetHns = 0;
 		impl->decodedHns = -100000000LL;
+		// Create, read, seek, and destroy IMFSourceReader strictly on the dedicated MTA worker thread
+		// so STA GUI-thread COM state (e.g. DirectInput / GetOpenFileNameW) never breaks WMV/VP9/H.264 MFTs.
 		impl->thread = std::thread([this] { DecodeThreadMain(); });
+		{
+			std::unique_lock<std::mutex> lock(impl->mutex);
+			impl->cv.wait(lock, [&] { return impl->openDone || !impl->running; });
+		}
+		if (!impl->openOk)
+		{
+			Close();
+			return false;
+		}
 		return true;
 	}
 
@@ -831,27 +798,14 @@ namespace Comfy::PortableDsc
 		impl->cv.notify_all();
 		if (impl->thread.joinable())
 			impl->thread.join();
-		if (impl->reader)
-		{
-			impl->reader->Release();
-			impl->reader = nullptr;
-		}
-		if (impl->mfStarted)
-		{
-			MFShutdown();
-			impl->mfStarted = false;
-		}
-		if (impl->comInitialized)
-		{
-			CoUninitialize();
-			impl->comInitialized = false;
-		}
 		impl.reset();
 	}
 
 	bool MfVideoDecoder::IsOpen() const
 	{
-		return impl && impl->reader != nullptr;
+		if (!impl) return false;
+		std::lock_guard<std::mutex> lock(impl->mutex);
+		return impl->openOk && impl->reader != nullptr;
 	}
 
 	void MfVideoDecoder::SetTargetTime(double movieSeconds)
@@ -966,8 +920,194 @@ namespace Comfy::PortableDsc
 
 	void MfVideoDecoder::DecodeThreadMain()
 	{
+		auto logDiag = [](const char* msg) {
+			std::fprintf(stderr, "%s\n", msg);
+			std::FILE* logFile = nullptr;
+			wchar_t tmpBuf[MAX_PATH] = {};
+			const DWORD n = GetTempPathW(MAX_PATH, tmpBuf);
+			if (n > 0 && n < MAX_PATH)
+			{
+				std::wstring dir = std::wstring(tmpBuf, n) + L"ProjectDivaFT_usm";
+				CreateDirectoryW(dir.c_str(), nullptr);
+				std::wstring logPath = dir + L"\\video_diag.log";
+				logFile = _wfopen(logPath.c_str(), L"ab");
+			}
+			if (!logFile)
+			{
+				wchar_t exeBuf[MAX_PATH] = {};
+				const DWORD m = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+				if (m > 0 && m < MAX_PATH)
+				{
+					std::wstring exeDir(exeBuf, m);
+					const auto slash = exeDir.find_last_of(L"\\/");
+					if (slash != std::wstring::npos)
+					{
+						std::wstring dir = exeDir.substr(0, slash) + L"\\.usm_cache";
+						CreateDirectoryW(dir.c_str(), nullptr);
+						logFile = _wfopen((dir + L"\\video_diag.log").c_str(), L"ab");
+					}
+				}
+			}
+			if (logFile)
+			{
+				std::fprintf(logFile, "%s\n", msg);
+				std::fclose(logFile);
+			}
+		};
+
 		const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		bool mfStartedLocal = false;
+		auto cleanupThreadComMf = [&]() {
+			if (impl->reader)
+			{
+				impl->reader->Release();
+				impl->reader = nullptr;
+			}
+			if (mfStartedLocal)
+			{
+				MFShutdown();
+				mfStartedLocal = false;
+			}
+			if (SUCCEEDED(hrCom))
+				CoUninitialize();
+		};
+
+		const std::string path = impl->sourcePath;
+		HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+		if (FAILED(hrMf))
+			hrMf = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+		if (FAILED(hrMf))
+		{
+			char buf[256];
+			std::snprintf(buf, sizeof(buf), "[MFVideo] MFStartup failed hr=0x%08lx for '%s'", static_cast<unsigned long>(hrMf), path.c_str());
+			logDiag(buf);
+			{
+				std::lock_guard<std::mutex> lock(impl->mutex);
+				impl->openOk = false;
+				impl->openDone = true;
+				impl->running = false;
+			}
+			impl->cv.notify_all();
+			cleanupThreadComMf();
+			return;
+		}
+		mfStartedLocal = true;
+
+		const bool isUsm = IsUsmVideoPath(path);
+		HRESULT lastHrOpen = S_OK, lastHrSet = S_OK;
+		auto openMediaFile = [&](const std::string& mediaPath) -> bool
+		{
+			const std::wstring widePath = ToWideBestEffort(mediaPath);
+			auto tryCreateReader = [&](const GUID& subtype, bool enableVideoProc, bool useByteStream) -> bool
+			{
+				if (impl->reader)
+				{
+					impl->reader->Release();
+					impl->reader = nullptr;
+				}
+				IMFAttributes* attrs = nullptr;
+				if (enableVideoProc && SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs)
+					attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+
+				HRESULT hrOpen = E_FAIL;
+				if (!useByteStream)
+				{
+					hrOpen = MFCreateSourceReaderFromURL(widePath.c_str(), attrs, &impl->reader);
+				}
+				else
+				{
+					IMFByteStream* bs = nullptr;
+					hrOpen = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, widePath.c_str(), &bs);
+					if (SUCCEEDED(hrOpen) && bs)
+					{
+						IMFAttributes* bsAttrs = nullptr;
+						if (SUCCEEDED(bs->QueryInterface(IID_PPV_ARGS(&bsAttrs))) && bsAttrs)
+						{
+							bsAttrs->SetString(MF_BYTESTREAM_ORIGIN_NAME, widePath.c_str());
+							bsAttrs->Release();
+						}
+						hrOpen = MFCreateSourceReaderFromByteStream(bs, attrs, &impl->reader);
+						bs->Release();
+					}
+				}
+				if (attrs) attrs->Release();
+				lastHrOpen = hrOpen;
+				if (FAILED(hrOpen) || !impl->reader)
+					return false;
+
+				impl->reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+				impl->reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+				IMFMediaType* outType = nullptr;
+				if (FAILED(MFCreateMediaType(&outType)) || !outType)
+					return false;
+				outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+				outType->SetGUID(MF_MT_SUBTYPE, subtype);
+				const HRESULT hrSet = impl->reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType);
+				outType->Release();
+				lastHrSet = hrSet;
+				if (FAILED(hrSet))
+					return false;
+
+				return impl->RefreshMediaTypeLocked();
+			};
+
+			// Prefer native NV12 CPU decode, then VideoProcessor NV12 (for 10-bit/I420 VP9), then RGB32 fallback;
+			// retry via IMFByteStream if URL parsing fails (e.g. paths containing '#', '%', '?', or non-ASCII chars).
+			return tryCreateReader(MFVideoFormat_NV12, false, false) ||
+				tryCreateReader(MFVideoFormat_NV12, true, false) ||
+				tryCreateReader(MFVideoFormat_RGB32, true, false) ||
+				tryCreateReader(MFVideoFormat_RGB32, false, false) ||
+				tryCreateReader(MFVideoFormat_NV12, false, true) ||
+				tryCreateReader(MFVideoFormat_NV12, true, true) ||
+				tryCreateReader(MFVideoFormat_RGB32, true, true);
+		};
+
+		std::string openPath = path;
+		bool opened = false;
+		for (int attempt = 0; attempt < (isUsm ? 2 : 1); ++attempt)
+		{
+			if (isUsm)
+			{
+				std::string prepared, usmErr;
+				if (!PrepareUsmVideoFile(path, "", prepared, usmErr))
+				{
+					char buf[512];
+					std::snprintf(buf, sizeof(buf), "[USM] Failed to prepare '%s': %s", path.c_str(), usmErr.c_str());
+					logDiag(buf);
+					break;
+				}
+				openPath = std::move(prepared);
+			}
+			if (openMediaFile(openPath))
+			{
+				opened = true;
+				break;
+			}
+			if (isUsm && attempt == 0 && !openPath.empty())
+				DeleteFileW(ToWideBestEffort(openPath).c_str());
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(impl->mutex);
+			impl->openOk = opened;
+			impl->openDone = true;
+			if (!opened) impl->running = false;
+		}
+		impl->cv.notify_all();
+		if (!opened)
+		{
+			char buf[512];
+			std::snprintf(buf, sizeof(buf), "[MFVideo] Failed to open '%s' (openPath='%s', hrOpen=0x%08lx, hrSet=0x%08lx)",
+				path.c_str(), openPath.c_str(), static_cast<unsigned long>(lastHrOpen), static_cast<unsigned long>(lastHrSet));
+			logDiag(buf);
+			cleanupThreadComMf();
+			return;
+		}
+
 		std::vector<u8> scratch;
+		bool loggedCopyFail = false;
+		bool loggedReadFail = false;
 		IMFSample* catchupSample = nullptr;
 		LONGLONG catchupTimestamp = -100000000LL;
 		bool catchupIsNv12 = false;
@@ -1043,8 +1183,16 @@ namespace Comfy::PortableDsc
 						if (SUCCEEDED(mediaBuf->Lock(&data, &maxLen, &curLen)) && data)
 						{
 							const u32 absStride = static_cast<u32>(defStride > 0 ? defStride : static_cast<LONG>(dispW));
-							const std::size_t uvOffset = static_cast<std::size_t>(codedH) * absStride;
-							const std::size_t needed = uvOffset + static_cast<std::size_t>((cropY >> 1) + uvH) * absStride;
+							u32 planeH = codedH;
+							std::size_t uvOffset = static_cast<std::size_t>(planeH) * absStride;
+							std::size_t needed = uvOffset + static_cast<std::size_t>((cropY >> 1) + uvH) * absStride;
+							// Tightly-packed 1080p NV12 buffers may have curLen == stride * dispH * 3/2 even when codedH == 1088.
+							if (static_cast<std::size_t>(curLen) < needed && dispH > 0 && dispH < planeH)
+							{
+								planeH = dispH;
+								uvOffset = static_cast<std::size_t>(planeH) * absStride;
+								needed = uvOffset + static_cast<std::size_t>((cropY >> 1) + uvH) * absStride;
+							}
 							if (absStride >= cropX + dispW && absStride >= (cropX & ~1u) + uvRowBytes && static_cast<std::size_t>(curLen) >= needed)
 								copied = copyTightNv12(data, absStride, data + uvOffset, absStride, dispW, dispH, cropX, cropY);
 							mediaBuf->Unlock();
@@ -1164,7 +1312,12 @@ namespace Comfy::PortableDsc
 				PROPVARIANT var {};
 				var.vt = VT_I8;
 				var.hVal.QuadPart = seekPos;
-				impl->reader->SetCurrentPosition(GUID_NULL, var);
+				const HRESULT hrSeek = impl->reader->SetCurrentPosition(GUID_NULL, var);
+				if (FAILED(hrSeek))
+				{
+					std::lock_guard<std::mutex> lock(impl->mutex);
+					impl->seeking = false;
+				}
 			}
 
 			DWORD streamIndex = 0, flags = 0;
@@ -1193,6 +1346,14 @@ namespace Comfy::PortableDsc
 
 			if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
 			{
+				if (FAILED(hr) && !loggedReadFail)
+				{
+					loggedReadFail = true;
+					char buf[512];
+					std::snprintf(buf, sizeof(buf), "[MFVideo] ReadSample failed hr=0x%08lx flags=0x%08lx for '%s'",
+						static_cast<unsigned long>(hr), static_cast<unsigned long>(flags), path.c_str());
+					logDiag(buf);
+				}
 				if (sample) sample->Release();
 				if (catchupSample)
 				{
@@ -1201,12 +1362,32 @@ namespace Comfy::PortableDsc
 					catchupSample->Release();
 					catchupSample = nullptr;
 				}
+				// If an initial forward seek before the first decoded frame immediately hit EOF/error
+				// (common on WebM/TS streams when movieOffset > 0.5s), fall back to decoding from 0.
+				bool retryFromStart = false;
 				{
 					std::lock_guard<std::mutex> lock(impl->mutex);
-					impl->atEof = true;
-					impl->seeking = false;
-					impl->eofHns = std::max(impl->decodedHns, impl->seekTargetHns);
-					impl->cv.notify_all();
+					if (doSeek && seekPos > 0 && !impl->hasDecodedFrame)
+					{
+						retryFromStart = true;
+						impl->seeking = false;
+						impl->atEof = false;
+					}
+					else
+					{
+						impl->atEof = true;
+						impl->seeking = false;
+						impl->eofHns = std::max(impl->decodedHns, impl->seekTargetHns);
+						impl->cv.notify_all();
+					}
+				}
+				if (retryFromStart)
+				{
+					PROPVARIANT var0 {};
+					var0.vt = VT_I8;
+					var0.hVal.QuadPart = 0;
+					impl->reader->SetCurrentPosition(GUID_NULL, var0);
+					continue;
 				}
 				std::this_thread::sleep_for(std::chrono::milliseconds(8));
 				continue;
@@ -1257,13 +1438,20 @@ namespace Comfy::PortableDsc
 			sample->Release();
 			if (copied)
 				publishScratch(timestamp, curIsNv12, curBt709, curFullRange);
+			else if (!loggedCopyFail)
+			{
+				loggedCopyFail = true;
+				char buf[512];
+				std::snprintf(buf, sizeof(buf), "[MFVideo] CopySample failed for '%s' (nv12=%d %ux%u codedH=%u stride=%ld)",
+					path.c_str(), curIsNv12 ? 1 : 0, curDispW, curDispH, curCodedH, curStride);
+				logDiag(buf);
+			}
 		}
 
 		if (catchupSample)
 			catchupSample->Release();
 
-		if (SUCCEEDED(hrCom))
-			CoUninitialize();
+		cleanupThreadComMf();
 	}
 }
 

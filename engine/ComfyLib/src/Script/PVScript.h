@@ -237,8 +237,27 @@ namespace Comfy
 		{ PVCommandType::PSE, 2, "PSE", },
 	};
 
-	constexpr u32 GetPVCommandParamCount(PVCommandType type)
+	enum class PVScriptVersion : u32
 	{
+		F = 0x12020220,
+		FT = 0x14050921,
+		NC = 0x25061313,
+		F2 = 0x43535650,
+		Current = 0x14050921,
+	};
+
+	constexpr u32 GetPVCommandParamCount(PVCommandType type, PVScriptVersion version = PVScriptVersion::FT)
+	{
+		if (type == PVCommandType::Target)
+		{
+			if (version == PVScriptVersion::F || version == PVScriptVersion::NC) return 11;
+			if (version == PVScriptVersion::F2) return 12;
+		}
+		if (version == PVScriptVersion::F2)
+		{
+			if (type == PVCommandType::ChangeField) return 2;
+			if (static_cast<u32>(type) == 91) return 11; // TARGET_EFFECT in F2nd
+		}
 		return (type >= PVCommandType::Count) ? 0 : PVCommandInfoTable[static_cast<u32>(type)].ParamCount;
 	}
 
@@ -358,6 +377,29 @@ namespace Comfy
 			SlideBothChance = 22,
 			SlideLChance = 23,
 			SlideRChance = 24,
+
+			TriangleRush = 25,
+			CircleRush = 26,
+			CrossRush = 27,
+			SquareRush = 28,
+
+			TriangleW = 29,
+			CircleW = 30,
+			CrossW = 31,
+			SquareW = 32,
+
+			TriangleLong = 33,
+			CircleLong = 34,
+			CrossLong = 35,
+			SquareLong = 36,
+
+			Star = 37,
+			StarLong = 38,
+			StarW = 39,
+			ChanceStar = 40,
+			LinkStar = 41,
+			LinkStarEnd = 42,
+			StarRush = 43,
 		};
 
 		struct Target : LayoutBase<Target, PVCommandType::Target>
@@ -457,11 +499,6 @@ namespace Comfy
 			MovieDisp(bool visible) : Visible(visible) {}
 		};
 	}
-
-	enum class PVScriptVersion : u32
-	{
-		Current = 0x14050921,
-	};
 
 	class PVScript : public IO::IBufferParsable, public IO::IStreamWritable
 	{

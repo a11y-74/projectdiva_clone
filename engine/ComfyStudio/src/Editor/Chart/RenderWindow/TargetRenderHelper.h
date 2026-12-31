@@ -123,8 +123,13 @@ namespace Comfy::Studio::Editor
 			bool HoldText;
 			bool Chain;
 			bool ChainStart;
-			bool ChainHit;
-			bool Chance;
+			bool ChainHit = false;
+			bool Chance = false;
+			bool Double = false;
+			bool Long = false;
+			bool Link = false;
+			bool Rush = false;
+			bool ChanceGold = false;
 			vec2 Position;
 			f32 Progress;
 			f32 Scale;
@@ -140,8 +145,14 @@ namespace Comfy::Studio::Editor
 			ButtonType Type;
 			ButtonShadowType Shadow;
 			bool Sync;
-			bool Chain;
-			bool ChainStart;
+			bool Chain = false;
+			bool ChainStart = false;
+			bool Chance = false;
+			bool Double = false;
+			bool Long = false;
+			bool Link = false;
+			bool Rush = false;
+			bool ChanceGold = false;
 			vec2 Position;
 			f32 Progress;
 			f32 Scale;
@@ -179,8 +190,9 @@ namespace Comfy::Studio::Editor
 	private:
 		const Graphics::BitmapFont* TryGetFont36() const;
 
-	private:
+	public:
 		struct Impl;
+	private:
 		std::unique_ptr<Impl> impl;
 	};
 }

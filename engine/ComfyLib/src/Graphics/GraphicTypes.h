@@ -235,6 +235,10 @@ namespace Comfy::Graphics
 		L8 = 12,
 		// NOTE: DXGI_FORMAT_A8P8 / GL_LUMINANCE8_ALPHA8
 		L8A8 = 13,
+		// NOTE: DXGI_FORMAT_BC6H_UF16 / GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT
+		BC6H = 14,
+		// NOTE: DXGI_FORMAT_BC7_UNORM / GL_COMPRESSED_RGBA_BPTC_UNORM
+		BC7 = 15,
 
 		Count
 	};
@@ -425,6 +429,8 @@ namespace Comfy::Graphics
 		"RGTC2",
 		"L8,",
 		"L8A8",
+		"BC6H",
+		"BC7",
 	};
 
 	constexpr std::array<const char*, EnumCount<ScreenMode>()> ScreenModeNames =

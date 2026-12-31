@@ -11,7 +11,11 @@ import java.io.File
 /** Separate "Game files" location in Android's Files / DocumentsUI picker. */
 class GameFilesProvider : DocumentsProvider() {
     private val root: File
-        get() = requireNotNull(context?.getExternalFilesDir(null)).canonicalFile.also { it.mkdirs() }
+        get() {
+            val ctx = requireNotNull(context)
+            val chosen = LauncherPrefs.getStorageRoot(ctx)?.takeIf { it.isDirectory && it.canRead() }
+            return (chosen ?: requireNotNull(ctx.getExternalFilesDir(null))).canonicalFile.also { it.mkdirs() }
+        }
 
     private fun file(id: String): File {
         val base = root

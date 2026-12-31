@@ -77,19 +77,22 @@ namespace Comfy::IO
 			const auto paddedSize = Min(FArcEncryption::GetPaddedSize(entry.CompressedSize, alignment) + 16, remaining);
 			if (paddedSize <= dataOffset) return;
 
-			std::unique_ptr<u8[]> encryptedData = nullptr;
-			std::unique_ptr<u8[]> compressedData = std::make_unique<u8[]>(paddedSize);
+			thread_local std::vector<u8> tlEncrypted;
+			thread_local std::vector<u8> tlCompressed;
+			if (tlCompressed.size() < paddedSize)
+				tlCompressed.resize(paddedSize);
 
 			if (flags & FArcFlags_Encrypted)
 			{
-				encryptedData = std::make_unique<u8[]>(paddedSize);
-				stream.ReadBuffer(encryptedData.get(), paddedSize);
+				if (tlEncrypted.size() < paddedSize)
+					tlEncrypted.resize(paddedSize);
+				stream.ReadBuffer(tlEncrypted.data(), paddedSize);
 
-				DecryptFileContent(encryptedData.get(), compressedData.get(), paddedSize);
+				DecryptFileContent(tlEncrypted.data(), tlCompressed.data(), paddedSize);
 			}
 			else
 			{
-				stream.ReadBuffer(compressedData.get(), paddedSize);
+				stream.ReadBuffer(tlCompressed.data(), paddedSize);
 			}
 
 			z_stream zStream;
@@ -97,7 +100,7 @@ namespace Comfy::IO
 			zStream.zfree = Z_NULL;
 			zStream.opaque = Z_NULL;
 			zStream.avail_in = static_cast<uInt>(paddedSize - dataOffset);
-			zStream.next_in = reinterpret_cast<Bytef*>(compressedData.get() + dataOffset);
+			zStream.next_in = reinterpret_cast<Bytef*>(tlCompressed.data() + dataOffset);
 			zStream.avail_out = static_cast<uInt>(entry.OriginalSize);
 			zStream.next_out = reinterpret_cast<Bytef*>(outFileContent);
 
@@ -202,12 +205,33 @@ namespace Comfy::IO
 
 			encryptionFormat = (flags & FArcFlags_Encrypted) ? (encryptedEntries ? FArcEncryptionFormat::Modern : FArcEncryptionFormat::Classic) : FArcEncryptionFormat::None;
 
+			// Modern archives can pad both the table prefix and each record independently.
+			auto parseTable = [&](const u8* table, size_t length) {
+				if (length < 16) return false;
+				auto word = [](const u8* p) {
+					return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+				};
+				const size_t prefix = word(table), count = word(table + 8), fields = word(table + 12);
+				alignment = word(table + 4);
+				if (prefix < 16 || prefix > length || fields < 16 || count > (length-prefix)/fields ||
+					!alignment || alignment > 65536) return false;
+				const u8* pos = table + prefix;
+				const u8* end = table + length;
+				entries.reserve(entries.size() + count);
+				for (size_t i = 0; i < count; ++i) {
+					if (!ParseAdvanceSingleEntry(pos, end) || fields - 16 > size_t(end - pos)) return false;
+					pos += fields - 16;
+				}
+				return true;
+			};
+			if (parsedHeaderSize < 24) return false;
 			if (encryptedEntries)
 			{
 				stream.Seek(stream.GetPosition() - FileAddr(sizeof(parsedNextData)));
 				stream.ReadBuffer(aesIV.data(), aesIV.size());
 
-				const auto paddedHeaderSize = FArcEncryption::GetPaddedSize(parsedHeaderSize);
+				const auto paddedHeaderSize = size_t(parsedHeaderSize - 24);
+				if (!paddedHeaderSize || paddedHeaderSize % 16) return false;
 
 				// NOTE: Allocate encrypted and decrypted data as a continuous block
 				auto headerData = std::make_unique<u8[]>(paddedHeaderSize * 2);
@@ -217,24 +241,17 @@ namespace Comfy::IO
 
 				stream.ReadBuffer(encryptedHeaderData, paddedHeaderSize);
 
-				DecryptFileContent(encryptedHeaderData, decryptedHeaderData, paddedHeaderSize);
-
-				u8* currentHeaderPosition = decryptedHeaderData;
-				const u8* headerEnd = decryptedHeaderData + parsedHeaderSize;
-
-				// NOTE: Example data: 00 00 00 10 | 00 00 00 01 | 00 00 00 01 | 00 00 00 10
-				alignment = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
-				currentHeaderPosition += sizeof(u32);
-				currentHeaderPosition += sizeof(u32);
-
-				const u32 entryCount = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
-				currentHeaderPosition += sizeof(u32);
-				currentHeaderPosition += sizeof(u32);
-
-				return ParseAllEntriesByCount(currentHeaderPosition, entryCount, headerEnd);
+				return DecryptFileContent(encryptedHeaderData, decryptedHeaderData, paddedHeaderSize) &&
+					parseTable(decryptedHeaderData, paddedHeaderSize);
 			}
 			else
 			{
+				if (isModern) {
+					stream.Seek(stream.GetPosition() - FileAddr(sizeof(parsedNextData)));
+					std::vector<u8> table(parsedHeaderSize - 8);
+					stream.ReadBuffer(table.data(), table.size());
+					return parseTable(table.data(), table.size());
+				}
 				stream.Seek(stream.GetPosition() - FileAddr(sizeof(u32)));
 
 				const auto headerSize = (parsedHeaderSize - 12);
@@ -245,21 +262,6 @@ namespace Comfy::IO
 				u8* currentHeaderPosition = headerData.get();
 				const u8* headerEnd = currentHeaderPosition + headerSize;
 
-				if (isModern)
-				{
-					// NOTE: Example data: 00 00 00 01 | 00 00 00 01 | 00 00 00 10
-					const u32 reserved = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
-					currentHeaderPosition += sizeof(u32);
-
-					const u32 entryCount = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
-					currentHeaderPosition += sizeof(u32);
-
-					alignment = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
-					currentHeaderPosition += sizeof(u32);
-
-					return ParseAllEntriesByCount(currentHeaderPosition, entryCount, headerEnd);
-				}
-				else
 				{
 					const u32 reserved0 = Util::ByteSwapU32(*reinterpret_cast<u32*>(currentHeaderPosition));
 					currentHeaderPosition += sizeof(u32);
@@ -295,11 +297,12 @@ namespace Comfy::IO
 		if (static_cast<size_t>(headerEnd - headerDataPointer) < fields * sizeof(u32))
 			return false;
 
-		newEntry.Offset = static_cast<FileAddr>(Util::ByteSwapU32(*reinterpret_cast<const u32*>(headerDataPointer)));
+		auto readWord = [](const u8* p) { u32 v; std::memcpy(&v, p, sizeof(v)); return Util::ByteSwapU32(v); };
+		newEntry.Offset = static_cast<FileAddr>(readWord(headerDataPointer));
 
 		headerDataPointer += sizeof(u32);
 
-		newEntry.CompressedSize = Util::ByteSwapU32(*reinterpret_cast<const u32*>(headerDataPointer));
+		newEntry.CompressedSize = readWord(headerDataPointer);
 
 		headerDataPointer += sizeof(u32);
 
@@ -309,7 +312,7 @@ namespace Comfy::IO
 		}
 		else
 		{
-			newEntry.OriginalSize = Util::ByteSwapU32(*reinterpret_cast<const u32*>(headerDataPointer));
+			newEntry.OriginalSize = readWord(headerDataPointer);
 
 			headerDataPointer += sizeof(u32);
 		}
@@ -320,7 +323,7 @@ namespace Comfy::IO
 
 		if (isModern)
 		{
-			const u32 parsedReserved = Util::ByteSwapU32(*reinterpret_cast<const u32*>(headerDataPointer));
+			const u32 parsedReserved = readWord(headerDataPointer);
 			headerDataPointer += sizeof(u32);
 		}
 

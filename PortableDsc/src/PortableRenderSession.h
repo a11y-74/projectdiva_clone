@@ -1,8 +1,10 @@
 #pragma once
 #include "PlaySession.h"
+#include "OptionMenu.h"
 #include "GameTheme.h"
 #include "Editor/Chart/RenderWindow/TargetRenderHelperEx.h"
 #include <functional>
+#include <cmath>
 
 namespace Comfy::PortableDsc
 {
@@ -46,9 +48,26 @@ namespace Comfy::PortableDsc
 		bool PauseDoubleTapArmed = false;
 		UiLanguage Language = UiLanguage::English;
 		std::string_view CurrentLyric;
+		f32 ChanceTimeSlide = 0.0f;
 	};
 
-	enum class FrontendMode : u8 { Title, MainMenu, SongSelect, Options, Loading, Customization };
+	enum class FrontendMode : u8 { Title, MainMenu, SongSelect, Options, Loading, Customization, ModuleSelect };
+
+	struct ModuleUiEntry
+	{
+		i32 id = 0;
+		i32 cosId = 1;
+		std::string chara;
+		std::string name;
+	};
+
+	struct ModuleUiSlot
+	{
+		std::string chara;
+		i32 cosId = -1;
+		i32 moduleId = -1;
+		std::string name;
+	};
 
 	struct SongSelectorEntry
 	{
@@ -78,14 +97,98 @@ namespace Comfy::PortableDsc
 		i32 titleCursor = 0;
 		i32 mainMenuCursor = 0;
 		i32 songCursor = 0;
-		i32 optionCursor = 0;
+		i32 optionCursor = OptionMenu::Sound;
+        bool rendererOptions = false;
+        bool enable3d = true;
+        i32 quality3d = 1; // Crisp Balanced default (900p 3D PV)
+        i32 textureQuality = 1; // 0=Low(512), 1=Medium(1024), 2=High(2048), 3=Max(4096)
+        int videoScaling = 1;
+		i32 renderHeight = -1;
+		i32 windowHeight = 720;
+		std::string optionSlot10Label;
+		std::string optionSlot10Value;
+		i32 FirstModRow() const { return 0; }
+		i32 OptionIndex(i32 row) const { return OptionMenu::For(optionCursor).ids[row]; }
+        std::vector<std::string> mountLabels;
+		// Direct drag-and-drop Mod Priority UI state (active when optionCursor == OptionMenu::ModsList)
+		i32 modDragIndex = -1;
+		i32 modDragTarget = -1;
+		f32 modDragCursorY = 0.0f;
+		f32 modDragGrabOffsetY = 0.0f;
+		i32 modScrollOffset = 0;
+		i32 modSelectedIndex = 0;
+		struct ModListLayout
+		{
+			static constexpr f32 kLeftX = 110.0f;
+			static constexpr f32 kWidth = 960.0f;
+			static constexpr f32 kTopY = 176.0f;
+			static constexpr f32 kCardH = 74.0f;
+			static constexpr f32 kStride = 86.0f;
+			static constexpr i32 kVisibleRows = 9;
+			static f32 RowCenterY(i32 visibleRow) { return kTopY + static_cast<f32>(visibleRow) * kStride + kCardH * 0.5f; }
+			static i32 ClampScroll(i32 scroll, i32 totalCount)
+			{
+				const i32 maxScroll = std::max<i32>(0, totalCount - kVisibleRows);
+				return std::clamp(scroll, 0, maxScroll);
+			}
+			static i32 TargetIndexForY(f32 worldY, i32 scrollOffset, i32 totalCount)
+			{
+				if (totalCount <= 0) return -1;
+				const i32 rel = static_cast<i32>(std::floor((worldY - kTopY) / kStride));
+				return std::clamp(scrollOffset + rel, 0, totalCount - 1);
+			}
+		};
 		i32 customCursor = 0;
+        float moduleOffset = 0;
+        float customReveal = 1;
+        float customFocus[14] = {};
+        float fxFocus[3] = {};
+        int customPage = 0;
+        bool canImportSound = false;
+        int soundCategory = 0;
+        int soundCursor = 0;
+        std::vector<std::string> soundChoices;
+        int SoundPageStart() const { return (soundCursor / 7) * 7; }
 		i32 sortMode = 0; // 0 = Name, 1 = Difficulty, 2 = Chart
 		i32 selectedDifficulty = 3;
 		bool autoplay = false;
 		bool showDebugOverlay = false;
 		GameModifiers modifiers {};
 		PauseSettings settings {};
+		struct OptionEntry { std::string title, val; };
+        OptionEntry OptionAt(int row) const {
+            using Studio::Editor::GameTheme;
+            constexpr const char* names[] = {"Arcade ver. A", "Arcade ver. B", "Future Tone"};
+            constexpr const char* textures[] = {"Low (512)", "Medium (1024)", "High (2048)", "Max (4096)"};
+            switch (OptionIndex(row)) {
+            case OptionMenu::Sound: return {"Sound Config", ""};
+            case OptionMenu::Display: return {"Display Config", ""};
+            case OptionMenu::Graphics: return {"Graphic Settings", ""};
+            case OptionMenu::Visual: return {"Visual Settings", settings.megaMix ? "Mega Mix" : "Future Tone"};
+            case OptionMenu::Mods: return {"Mod Priority", mountLabels.empty() ? "None" : (std::to_string(mountLabels.size()) + " mods")};
+            case OptionMenu::ModsList: return {"Mod Priority", ""};
+            case OptionMenu::SoundTheme: return {"Sound Theme", names[settings.soundTheme]};
+            case OptionMenu::Fullscreen: return {"Fullscreen",settings.fullscreen?"On":"Off"};
+            case OptionMenu::AntiAliasing: {
+                static constexpr const char* modes[]={"Auto","Off","FXAA","MLAA"};
+                return {"3D anti-aliasing",modes[settings.antiAliasing]};
+            }
+            case OptionMenu::FrameRate: return {"FPS limit", settings.fpsLimit ? std::to_string(settings.fpsLimit) : "Auto"};
+            case 0: return {"Texture quality", textures[textureQuality]};
+            case 1: return {"Control mode", !settings.tapMode ? "Standard" : settings.classicControls ? "Classic" : "Tap mode"};
+            case 2: return {"Menu theme", theme == GameTheme::PS4FutureTone ? "Future Tone" : theme == GameTheme::PS4FutureSound ? "Future Sound" : "Colorful Tone"};
+            case 3: return {"BGM volume", std::to_string(settings.bgmVolume) + "%"};
+            case 4: return {"Button SFX", std::to_string(settings.buttonVolume) + "%"};
+            case 5: return {"System SFX", std::to_string(settings.seVolume) + "%"};
+            case 6: return {"Timing offset", std::to_string(settings.timingCommonMs) + " ms"};
+            case 7: return {"3D renderer", enable3d ? "On" : "Off"};
+            case 8: return {"3D quality", quality3d == 0 ? "Fast" : quality3d == 1 ? "Balanced" : "High"};
+            case 9: return {"3D resolution", renderHeight < 0 ? "Auto" : renderHeight ? std::to_string(renderHeight) + "p" : "Native"};
+            case 10: return optionSlot10Label.empty() ? OptionEntry{"Window size", windowHeight ? std::to_string(windowHeight*16/9) + " x " + std::to_string(windowHeight) : "Maximized"} : OptionEntry{optionSlot10Label, optionSlot10Value};
+            case 11: return {"Video scaling", videoScaling == 0 ? "Fit (16:9)" : videoScaling == 1 ? "Fill" : "Stretch"};
+            default: return {};
+            }
+        }
 		std::string hitSoundLabel;
 		std::string slideSoundLabel;
 		std::string chainSlideSoundLabel;
@@ -112,7 +215,23 @@ namespace Comfy::PortableDsc
 		bool showMobileNav = false;
 		bool modifiersOpen = false;
 		f32 modifiersOpenAnim = 0.0f; // 0 = closed, 1 = opened (smoothly animated)
+		std::array<bool, 3> availablePlayStyles { true, false, false }; // Arcade, Console, Mixed
+		bool playStyleToggleable = false;
+		double playStyleElapsed = 1.0;
+		bool gamepadActive = false;
 		std::vector<SongSelectorEntry> songs;
+		// Module Selection state (backed by gm_module_tbl.farc + spr_sel_mdNNNcmn.farc)
+		std::vector<ModuleUiEntry> moduleCatalog;
+		std::vector<i32> filteredModuleIndices;
+		i32 moduleCharaFilter = 0;   // 0=ALL, 1=MIK, 2=RIN, 3=LEN, 4=LUK, 5=KAI, 6=MEI, 7=EXTRA
+		i32 modulePerformerSlot = 0; // 0=Vocal 1, 1=Vocal 2, 2=Vocal 3
+		i32 moduleCursor = 0;        // 0=Recommended (PV Default), 1..N=filteredModuleIndices[cursor-1]
+		i32 modulePerformerCount = 1;
+		std::string moduleSongTitle;
+		std::array<ModuleUiSlot, 6> selectedModules {};
+		std::array<ModuleUiSlot, 6> recommendedModules {};
+		std::array<bool, 6> moduleCustomFlags {};
+		std::vector<std::string> moduleRomRoots;
 	};
 
 	bool ReloadTargetRenderHelperAssets(
@@ -129,9 +248,78 @@ namespace Comfy::PortableDsc
 		Render::Renderer2D& renderer,
 		const Studio::Editor::TargetRenderHelper& renderHelper,
 		f32 elapsedSeconds);
+	struct AdaptiveViewport;
+	void DrawNewClassicsChanceFrame(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		const RenderFrame& frame,
+		const AdaptiveViewport* vp = nullptr);
+	void DrawNewClassicsUnderlay(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		const RenderFrame& frame,
+		f32 chartScale,
+		f32 inset);
+	void DrawNewClassicsOverlay(
+		Render::Renderer2D& renderer,
+		const Studio::Editor::TargetRenderHelper& renderHelper,
+		const RenderFrame& frame,
+		f32 chartScale,
+		f32 inset,
+		const AdaptiveViewport* vp = nullptr,
+		bool isMixUi = false);
 	double GetFrontendExitDuration(const Studio::Editor::TargetRenderHelper& helper, const RenderFrontendData& data);
-	enum class FrontendHitKind { None, Menu, Song, Difficulty, Option, Sort, Start, AlternateSong, Category, Back, Favorite, CustomOption, ModifiersToggle, ModifierAutoplay, ModifierNoFail };
+	enum class FrontendHitKind { None, Menu, Song, Difficulty, Option, OptionPage, Sort, Start, AlternateSong, Category, Back, Favorite, CustomOption, ModifiersToggle, ModifierAutoplay, ModifierNoFail, ModuleCard, ModuleCharaTab, ModuleSlotTab, ModuleRow, ModuleScroll, ModuleConfirm, PlayStyle, ModItem, ModScroll };
 	struct FrontendHit { FrontendHitKind kind = FrontendHitKind::None; i32 index = -1; i32 direction = 1; };
+    // Per-runtime touch state. Keyboard and controller navigation bypass this gate.
+    struct MenuTouchState {
+        int group=-1;
+        float position=0;
+
+        void Update(RenderFrontendData& f, double dt) {
+            const float follow=float(1-std::exp(-22*dt));
+            const int focus=f.soundCategory?f.soundCursor%7:f.customCursor;
+            for(int n=0;n<14;n++)
+                f.customFocus[n]+=((f.mode==FrontendMode::Customization && focus==n?1.f:0.f)-f.customFocus[n])*follow;
+            for(int n=0;n<3;n++)
+                f.fxFocus[n]+=((f.soundCategory==n+1?1.f:0.f)-f.fxFocus[n])*follow;
+            if(f.mode!=FrontendMode::ModuleSelect) { group=-1; f.moduleOffset=0; return; }
+            const int next=f.moduleCharaFilter+8*f.modulePerformerSlot;
+            if(group!=next || std::abs(position-f.moduleCursor)>6) position=float(f.moduleCursor);
+            group=next;
+            position+=(f.moduleCursor-position)*follow;
+            f.moduleOffset=f.moduleCursor-position;
+        }
+
+        // Only large menu rows have a separate focus step. Arrows and actions
+        // operate immediately, even when another row was previously focused.
+        static bool Activate(RenderFrontendData& f, FrontendHit hit) {
+            using K=FrontendHitKind;
+            int* cursor = nullptr;
+            int index = hit.index;
+            if (hit.kind == K::Menu) cursor = &f.mainMenuCursor;
+            else if (hit.kind == K::Option && (OptionMenu::Group(index) || hit.direction == 0))
+                cursor = &f.optionCursor;
+            else if (hit.kind == K::CustomOption) {
+                if (f.customPage == 0 && (index == 0 || index == 1))
+                    cursor = &f.customCursor;
+                else if (f.customPage == 1 && index >= 1000) {
+                    index -= 1000;
+                    if (index >= int(f.soundChoices.size())) return false;
+                    cursor = &f.soundCursor;
+                } else if (f.customPage == 1 && !f.soundCategory && index >= 30 && index <= 32) {
+                    index -= 30;
+                    cursor = &f.customCursor;
+                } else if (f.customPage == 2 && index >= 0 && index < 14 && hit.direction == 0)
+                    cursor = &f.customCursor;
+            }
+            if (!cursor || *cursor == index) return true;
+            *cursor = index;
+            f.selectionElapsed=0;
+            return false;
+        }
+    };
+
 	FrontendHit HitTestFrontendUI(const Studio::Editor::TargetRenderHelper& helper,
 		const RenderFrontendData& data, vec2 point);
 
@@ -177,8 +365,8 @@ namespace Comfy::PortableDsc
 	inline bool HitTestTopCenterPauseButton(const AdaptiveViewport& vp, vec2 worldPt)
 	{
 		const f32 cx = (vp.left + vp.right) * 0.5f;
-		return worldPt.x >= (cx - 204.0f) && worldPt.x <= (cx + 204.0f) &&
-			worldPt.y >= vp.top && worldPt.y <= (vp.top + 130.0f);
+		return worldPt.x >= (cx - 102.0f) && worldPt.x <= (cx + 102.0f) &&
+			worldPt.y >= vp.top && worldPt.y <= (vp.top + 65.0f);
 	}
 
 	inline i32 AlphabetGroupForTitle(std::string_view title)

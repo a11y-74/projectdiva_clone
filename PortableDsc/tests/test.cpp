@@ -8,8 +8,14 @@
 #include "PortableSfxEngine.h"
 #include "ModSongPack.h"
 #include "FrontendAet.h"
+#include "TextureDecode.h"
+#include "UsmDemux.h"
+#include "NewClassicsDb.h"
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 // This harness must also work in optimized builds where assert() is compiled
@@ -30,6 +36,47 @@ int main(int argc, char** argv)
     using namespace Comfy;
     using namespace Comfy::PortableDsc;
     using E = Studio::Editor::HitEvaluation;
+    if (argc >= 7 && std::strcmp(argv[1], "--nc-shot") == 0)
+    {
+        std::string err;
+        Chart ch;
+        ImportedGameChart imp;
+        std::vector<PlayPair> pairs;
+        CHECK(LoadFile(argv[2], ch, err));
+        CHECK(ImportChart(ch, imp, err));
+        CHECK(BuildPlayPairs(imp, pairs, err));
+        SetDevRomRoot(argv[3]);
+        SetGlobalModRoots({ argv[4] });
+        auto software = std::make_shared<SoftwareRender2DBackend>();
+        Render::Renderer2D renderer;
+        SetRenderer2DBackend(renderer, software);
+        Studio::Editor::TargetRenderHelper helper;
+        Studio::Editor::TargetRenderHelperEx helperEx;
+        CHECK(WaitTargetRenderHelperLoaded(helper, renderer));
+        PlaySession session(std::move(pairs), "NC Preview", 3, imp.duration.TotalSeconds());
+        session.ConfigureNewClassics(imp, PlayStyleMode::Console);
+        auto mods = session.Modifiers();
+        mods.tapMode = false;
+        session.SetModifiers(mods);
+        session.SetAutoplay(true);
+        const double targetTime = std::atof(argv[5]);
+        for (double t = 0.0; t <= targetTime; t += 1.0 / 60.0)
+            session.Update(t, 1.0 / 60.0);
+        auto rt = Render::Renderer2D::CreateRenderTarget();
+        rt->Param.Resolution = ivec2(1920, 1080);
+        rt->Param.Clear = true;
+        rt->Param.ClearColor = vec4(0.06f, 0.07f, 0.11f, 1.0f);
+        Render::Camera2D cam;
+        cam.ProjectionSize = vec2(1920.0f, 1080.0f);
+        renderer.Begin(cam, *rt);
+        RenderPlaySessionFrame(session, renderer, helper, helperEx, true);
+        renderer.End();
+        CHECK(software->SavePNG(argv[6]));
+        std::printf("Saved NC preview @%.2fs -> %s (longRibbons=%zu linkLines=%zu targets=%zu buttons=%zu)\n",
+            targetTime, argv[6], session.Frame().longRibbons.size(), session.Frame().linkLines.size(),
+            session.Frame().targets.size(), session.Frame().buttons.size());
+        return 0;
+    }
     {
         std::vector<ModSong> songs;
         std::string err;
@@ -111,7 +158,7 @@ int main(int argc, char** argv)
     CHECK(game.Score().comboCount == 1);
     CHECK(game.Pairs()[0].targets[0].evaluation == E::Cool);
     game.Release(1, pairs[0].buttonTime);
-    game.Update(pairs[1].buttonTime + 0.101, 1.0 / 60.0);
+    game.Update(pairs[1].buttonTime + 0.131, 1.0 / 60.0);
     CHECK(game.Pairs()[1].targets[0].evaluation == E::Worst);
     CHECK(game.Score().comboCount == 0);
     game.Restart();
@@ -237,7 +284,8 @@ int main(int argc, char** argv)
     CHECK(rendering.Frame().pauseMenu.screen == PauseScreen::Main);
     rendering.TogglePause();
     CHECK(rendering.IsPlaying());
-    CHECK(rendering.Score().coolCount >= 2);
+    // Authentic PDAFT: 1 simultaneous 2-button pair counts as 1 COOL (matching MaxCombo) and 1000 base points.
+    CHECK(rendering.Score().coolCount == 1 && rendering.Score().totalScore == 1000);
     CHECK(rendering.Score().maxCombo >= 1);
 
     // Song completion activates the Future Tone Result screen and navigation.
@@ -250,6 +298,30 @@ int main(int argc, char** argv)
     CHECK(finishing.Frame().hud.modifiers.hiSpeed);
     finishing.ResultMenuDown();
     finishing.ResultMenuConfirm();
+    CHECK(finishing.TakeExitRequest() == PlayExitRequest::ReturnCurrentTime);
+    finishing.ResultMenuDown();
+    finishing.ResultMenuConfirm();
+    CHECK(finishing.IsPlaying());
+    CHECK(!finishing.Score().completed);
+
+    RenderFrontendData focus {};
+    using Hit = FrontendHitKind;
+    CHECK(MenuTouchState::Activate(focus, {Hit::Menu, 0}));
+    CHECK(!MenuTouchState::Activate(focus, {Hit::Menu, 1}));
+    CHECK(focus.mainMenuCursor == 1);
+    CHECK(MenuTouchState::Activate(focus, {Hit::Menu, 1}));
+    focus.mainMenuCursor = 0;
+    CHECK(!MenuTouchState::Activate(focus, {Hit::Menu, 1}));
+    CHECK(MenuTouchState::Activate(focus, {Hit::Back}));
+    focus.customPage = 1;
+    CHECK(!MenuTouchState::Activate(focus, {Hit::CustomOption, 32}));
+    CHECK(focus.customCursor == 2);
+    CHECK(MenuTouchState::Activate(focus, {Hit::CustomOption, 32}));
+    focus.soundCategory = 3;
+    focus.soundChoices.resize(2);
+    CHECK(!MenuTouchState::Activate(focus, {Hit::CustomOption, 1001}));
+    CHECK(focus.soundCursor == 1);
+    CHECK(MenuTouchState::Activate(focus, {Hit::CustomOption, 1001}));
     CHECK(finishing.Score().comboCount >= 0);
     bool commandSeen = false;
     for (const auto& command : rendering.Commands())
@@ -552,6 +624,228 @@ int main(int argc, char** argv)
             CHECK(stats.quads > 50);
             CHECK(stats.shapeTriangles > 0);
             CHECK(stats.fontBorderDraws > 0);
+        }
+    }
+
+    // --- New Classics, BC7 Texture Decode, and USM Demux Tests ---
+    {
+        // 1. BC7 Mode 6 solid-color block decode check (bit 6 = 1 => Mode 6, 7-bit RGBA endpoints + P-bits)
+        u8 bc7Block[16] {};
+        // Mode 6 marker: bits 0..5 = 0, bit 6 = 1 -> byte 0 = 0x40.
+        // Set all remaining bits to 1 so endpoints decode to opaque white (255, 255, 255, 255).
+        bc7Block[0] = 0xC0;
+        for (int i = 1; i < 16; ++i) bc7Block[i] = 0xFF;
+        std::vector<u8> rgba;
+        CHECK(DecodeBC7ToRGBA8(bc7Block, sizeof(bc7Block), 4, 4, rgba));
+        CHECK(rgba.size() == 4 * 4 * 4);
+        CHECK(rgba[0] == 255 && rgba[1] == 255 && rgba[2] == 255 && rgba[3] == 255);
+
+        // 2. Real Shay Song Pack BC7 artwork verification (when installed in build-pc/mods)
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path shayRom = fs::path("PortableDsc") / "build-pc" / "mods" / "Shay Song Pack -2nd-" / "rom";
+        if (fs::is_directory(shayRom, ec))
+        {
+            auto sprSet = LoadModSongArtwork(shayRom.string(), 12015);
+            CHECK(sprSet != nullptr);
+            CHECK(!sprSet->TexSet.Textures.empty());
+            CHECK(!sprSet->Sprites.empty());
+            bool sawBc7 = false;
+            bool sawNonZeroPixel = false;
+            for (const auto& tex : sprSet->TexSet.Textures)
+            {
+                if (!tex || tex->MipMapsArray.empty() || tex->MipMapsArray[0].empty()) continue;
+                const auto& mip = tex->MipMapsArray[0][0];
+                if (mip.Format == Graphics::TextureFormat::BC7) sawBc7 = true;
+                DecodedRGBA8 decoded;
+                CHECK(DecodeTexToRGBA8(*tex, decoded));
+                CHECK(decoded.width > 0 && decoded.height > 0 && decoded.rgba.size() == static_cast<std::size_t>(decoded.width) * decoded.height * 4);
+                for (std::size_t k = 0; k < decoded.rgba.size(); k += 128)
+                    if (decoded.rgba[k] != 0) { sawNonZeroPixel = true; break; }
+            }
+            CHECK(sawBc7);
+            CHECK(sawNonZeroPixel);
+            std::printf("BC7 Shay Pack spr_sel_pv12015 OK: textures=%zu sprites=%zu\n",
+                sprSet->TexSet.Textures.size(), sprSet->Sprites.size());
+            // Also test multi-texture BC7 artwork in Shay Song Pack (e.g. pv12023, pv121543, pv121581)
+            for (int extraPv : { 12023, 121543, 121581 })
+            {
+                auto extraSpr = LoadModSongArtwork(shayRom.string(), extraPv);
+                CHECK(extraSpr != nullptr);
+                CHECK(!extraSpr->TexSet.Textures.empty() && !extraSpr->Sprites.empty());
+                for (const auto& tex : extraSpr->TexSet.Textures)
+                {
+                    if (!tex) continue;
+                    DecodedRGBA8 dec;
+                    CHECK(DecodeTexToRGBA8(*tex, dec));
+                    CHECK(dec.width > 0 && dec.height > 0);
+                }
+            }
+
+            // 3. Real Shay Song Pack USM demux verification
+            const fs::path usmFile = shayRom / "movie" / "pv_12015.usm";
+            if (fs::is_regular_file(usmFile, ec))
+            {
+                CHECK(IsUsmVideoPath(usmFile.string()));
+                std::string prepared, usmErr;
+                const fs::path tmpCache = fs::temp_directory_path(ec) / "ProjectDivaFT_usm_test";
+                CHECK(PrepareUsmVideoFile(usmFile.string(), tmpCache.string(), prepared, usmErr));
+                CHECK(!prepared.empty());
+                CHECK(fs::is_regular_file(prepared, ec) && fs::file_size(prepared, ec) > 10000);
+                // Verify EBML WebM header (0x1A 0x45 0xDF 0xA3)
+                std::ifstream wf(prepared, std::ios::binary);
+                u8 hdr[4] {};
+                wf.read(reinterpret_cast<char*>(hdr), 4);
+                CHECK(hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3);
+                std::printf("USM Demux pv_12015.usm OK -> %s (%llu bytes)\n",
+                    prepared.c_str(), static_cast<unsigned long long>(fs::file_size(prepared, ec)));
+            }
+
+            // 4. Real Shay Song Pack New Classics nc_db.toml script_nc fallback + PV 12023 parse
+            const auto ncDb = LoadNewClassicsDb({ shayRom.string() });
+            const auto itNc = ncDb.find(12023);
+            CHECK(itNc != ncDb.end());
+            CHECK(itNc->second.charts[3][1].enabled); // Extreme Console
+            CHECK(!itNc->second.charts[3][1].scriptPath.empty());
+            Chart ncChart;
+            ImportedGameChart ncImported;
+            std::vector<PlayPair> ncPairs;
+            std::string ncErr;
+            CHECK(LoadFile(itNc->second.charts[3][1].scriptPath, ncChart, ncErr));
+            CHECK(ImportChart(ncChart, ncImported, ncErr));
+            CHECK(BuildPlayPairs(ncImported, ncPairs, ncErr));
+            CHECK(ncPairs.size() > 500);
+            PlaySession ncSession(ncPairs, "Do 7-5 Samba", 3, ncImported.duration.TotalSeconds());
+            ncSession.ConfigureNewClassics(ncImported, PlayStyleMode::Console);
+            ncSession.SetAutoplay(true);
+            for (double t = 0.0; t <= ncImported.duration.TotalSeconds() + 1.0; t += 1.0 / 30.0)
+                ncSession.Update(t, 1.0 / 30.0);
+            CHECK(ncSession.Score().totalScore > 100000);
+            CHECK(ncSession.Score().completionPercent > 95.0);
+            std::printf("NC Shay Pack PV 12023 autoplay OK: pairs=%zu score=%lld rate=%.2f%% tz=%zu ct=%d\n",
+                ncPairs.size(), static_cast<long long>(ncSession.Score().totalScore), ncSession.Score().completionPercent,
+                ncImported.techZones.size(), ncImported.chanceTime.valid ? 1 : 0);
+
+            // 4b. Real New Classics se_nc.farc audio decode check (when New Classics mod is present)
+            const fs::path ncModRom = fs::path("PortableDsc") / "build-pc" / "mods" / "New Classics" / "rom";
+            const fs::path devRomDir = fs::path("PortableDsc") / "build-pc" / "assets" / "dev_rom";
+            if (fs::is_directory(ncModRom, ec) && fs::is_directory(devRomDir, ec))
+            {
+                SetDevRomRoot(devRomDir.string());
+                SetGlobalModRoots({ ncModRom.string() });
+                ButtonAudio ncAudio;
+                DevRomSfxBank ncBank;
+                CHECK(ncBank.LoadFromDevRom(ncAudio));
+                CHECK(ncAudio.HasSource("button_w1_mmv"));
+                CHECK(ncAudio.HasSource("button_l1_on_mmv"));
+                CHECK(ncAudio.HasSource("button_l1_off_mmv"));
+                CHECK(ncAudio.HasSource("scratch_l1_mmv"));
+                CHECK(ncAudio.HasSource("cymbal_mmv"));
+                CHECK(ncAudio.HasSource("se_pv_button_rush1_on"));
+                CHECK(ncAudio.HasSource("se_pv_button_rush1_off"));
+                SetGlobalModRoots({});
+                std::printf("NC se_nc.farc decoded OK: totalCues=%zu\n", ncBank.decodedSfxCount);
+            }
+        }
+
+        // 5. Synthetic New Classics mechanics unit tests (Long, W-Note, Link Star, Rush, Tech Zone, Chance Time)
+        {
+            std::vector<u8> ncData;
+            auto w32 = [&](u32 v) {
+                for (int i = 0; i < 4; ++i) ncData.push_back(static_cast<u8>((v >> (i * 8)) & 0xFF));
+            };
+            w32(0x12020220u); // Diva F / New Classics format (11-arg TARGET)
+            auto addTargetF = [&](u32 type, u32 posX, u32 posY, i32 angle, u32 dist, u32 amp, i32 freq, u32 endFlag, u32 dur = 0) {
+                w32(static_cast<u32>(PVCommandType::Target));
+                w32(type);
+                w32(dur);     // p[1] = longLength (100k units)
+                w32(endFlag); // p[2] = isLongEnd
+                w32(posX); w32(posY);
+                w32(static_cast<u32>(angle));
+                w32(static_cast<u32>(freq)); // p[6] = Frequency
+                w32(dist);                   // p[7] = Distance
+                w32(amp);                    // p[8] = Amplitude
+                w32(0);                      // p[9] = flyMs (0 = keep current)
+                w32(0);                      // p[10] = unk
+            };
+            w32(static_cast<u32>(PVCommandType::TargetFlyingTime)); w32(1000);
+            // Tech Zone start (mode 8) at t=1.0s
+            w32(static_cast<u32>(PVCommandType::Time)); w32(100000);
+            w32(static_cast<u32>(PVCommandType::ModeSelect)); w32(0); w32(8);
+            using TT = PVCommandLayout::TargetType;
+            // W-Note (TriangleW = 29) at t=1.5s -> hit at 2.5s
+            w32(static_cast<u32>(PVCommandType::Time)); w32(150000);
+            addTargetF(static_cast<u32>(TT::TriangleW), 120000, 120000, 0, 300000, 500, 2, 0);
+            // Long Note start (TriangleLong = 33) at t=2.0s -> hit at 3.0s, end at t=3.0s -> hit at 4.0s
+            w32(static_cast<u32>(PVCommandType::Time)); w32(200000);
+            addTargetF(static_cast<u32>(TT::TriangleLong), 160000, 120000, 0, 300000, 500, 2, 0, 100000);
+            w32(static_cast<u32>(PVCommandType::Time)); w32(300000);
+            addTargetF(static_cast<u32>(TT::TriangleLong), 240000, 120000, 0, 300000, 500, 2, 1, 0);
+            // Tech Zone end (mode 9) at t=4.2s
+            w32(static_cast<u32>(PVCommandType::Time)); w32(420000);
+            w32(static_cast<u32>(PVCommandType::ModeSelect)); w32(0); w32(9);
+            // Chance Time start (mode 1) at t=4.5s
+            w32(static_cast<u32>(PVCommandType::Time)); w32(450000);
+            w32(static_cast<u32>(PVCommandType::ModeSelect)); w32(0); w32(1);
+            // Link Star chain (LinkStar = 39 -> LinkStarEnd = 40)
+            w32(static_cast<u32>(PVCommandType::Time)); w32(500000);
+            addTargetF(static_cast<u32>(TT::LinkStar), 140000, 140000, 0, 300000, 500, 2, 0);
+            w32(static_cast<u32>(PVCommandType::Time)); w32(550000);
+            addTargetF(static_cast<u32>(TT::LinkStarEnd), 260000, 140000, 0, 300000, 500, 2, 0);
+            // Rush Note (TriangleRush = 44) at t=6.0s -> hit at 7.0s, duration 0.6s
+            w32(static_cast<u32>(PVCommandType::Time)); w32(600000);
+            addTargetF(static_cast<u32>(TT::TriangleRush), 200000, 120000, 0, 300000, 500, 2, 0, 60000);
+            // Chance Star (41) at t=7.0s -> hit at 8.0s
+            w32(static_cast<u32>(PVCommandType::Time)); w32(700000);
+            addTargetF(static_cast<u32>(TT::ChanceStar), 240000, 120000, 0, 300000, 500, 2, 0);
+            // Chance Time end (mode 3) at t=8.5s
+            w32(static_cast<u32>(PVCommandType::Time)); w32(850000);
+            w32(static_cast<u32>(PVCommandType::ModeSelect)); w32(0); w32(3);
+            w32(static_cast<u32>(PVCommandType::End));
+
+            Chart c;
+            ImportedGameChart imp;
+            std::vector<PlayPair> ps;
+            std::string e;
+            CHECK(Parse(ncData.data(), ncData.size(), c, e));
+            CHECK(ImportChart(c, imp, e));
+            CHECK(imp.techZones.size() == 1);
+            CHECK(imp.chanceTime.valid);
+            CHECK(BuildPlayPairs(imp, ps, e));
+            CHECK(ps.size() == 7);
+            // Verify Long Note pairing
+            CHECK(ps[1].targets[0].game.isLong && !ps[1].targets[0].game.isLongEnd);
+            CHECK(ps[1].targets[0].longPartnerPair == 2);
+            CHECK(ps[2].targets[0].game.isLong && ps[2].targets[0].game.isLongEnd);
+            CHECK(ps[2].targets[0].longPartnerPair == 1);
+            // Verify Link Star chain pairing (and NOT Arcade chain!)
+            CHECK(ps[3].targets[0].game.isLink && ps[3].targets[0].game.isLinkStart);
+            CHECK(!ps[3].targets[0].flags.IsChain);
+            CHECK(ps[3].targets[0].linkNextPair == 4);
+            CHECK(ps[4].targets[0].game.isLink && ps[4].targets[0].game.isLinkEnd);
+            CHECK(ps[4].targets[0].linkPrevPair == 3);
+            // Verify Rush Note
+            CHECK(ps[5].targets[0].game.isRush && ps[5].targets[0].game.longDurationSeconds > 0.5);
+
+            // Autoplay run through all 7 NC targets + Tech Zone + Chance Time
+            PlaySession sim(ps, "NC Synth", 3, 10.0);
+            sim.ConfigureNewClassics(imp, PlayStyleMode::Console);
+            sim.SetAutoplay(true);
+            bool sawLinkLine = false, sawLongRibbon = false, sawRush = false, sawTz = false, sawCt = false;
+            for (double t = 0.0; t <= 9.5; t += 1.0 / 60.0)
+            {
+                sim.Update(t, 1.0 / 60.0);
+                const auto& f = sim.Frame();
+                if (!f.linkLines.empty()) sawLinkLine = true;
+                if (!f.longRibbons.empty()) sawLongRibbon = true;
+                if (!f.rushNotes.empty()) sawRush = true;
+                if (f.techZone.active) sawTz = true;
+                if (f.chanceTime.active) sawCt = true;
+            }
+            CHECK(sawLinkLine && sawLongRibbon && sawRush && sawTz && sawCt);
+            CHECK(sim.Score().totalScore >= 55000); // TZ +5000 & CT +50000 bonuses!
+            std::printf("NC Synthetic full mechanics OK: score=%lld rate=%.2f%%\n",
+                static_cast<long long>(sim.Score().totalScore), sim.Score().completionPercent);
         }
     }
     return 0;

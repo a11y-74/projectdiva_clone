@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 
 #ifndef GL_CLAMP_TO_EDGE
 #define GL_CLAMP_TO_EDGE 0x812F
@@ -46,6 +47,12 @@
 #ifndef GL_ELEMENT_ARRAY_BUFFER
 #define GL_ELEMENT_ARRAY_BUFFER 0x8893
 #endif
+#ifndef GL_STATIC_DRAW
+#define GL_STATIC_DRAW 0x88E4
+#endif
+#ifndef GL_DYNAMIC_DRAW
+#define GL_DYNAMIC_DRAW 0x88E8
+#endif
 #ifndef GL_STREAM_DRAW
 #define GL_STREAM_DRAW 0x88E0
 #endif
@@ -64,11 +71,21 @@
 #ifndef GL_LINK_STATUS
 #define GL_LINK_STATUS 0x8B82
 #endif
+#ifndef GL_FRAMEBUFFER
+#define GL_FRAMEBUFFER 0x8D40
+#endif
+#ifndef GL_TEXTURE_BASE_LEVEL
+#define GL_TEXTURE_BASE_LEVEL 0x813C
+#endif
+#ifndef GL_TEXTURE_MAX_LEVEL
+#define GL_TEXTURE_MAX_LEVEL 0x813D
+#endif
 
 namespace Comfy::PortableDsc
 {
 	namespace
 	{
+		using GLintptr = ptrdiff_t;
 		using GLsizeiptr = ptrdiff_t;
 		using PFNGLCREATESHADERPROC = GLuint(APIENTRY*)(GLenum);
 		using PFNGLSHADERSOURCEPROC = void(APIENTRY*)(GLuint, GLsizei, const char* const*, const GLint*);
@@ -94,11 +111,14 @@ namespace Comfy::PortableDsc
 		using PFNGLDELETEBUFFERSPROC = void(APIENTRY*)(GLsizei, const GLuint*);
 		using PFNGLBINDBUFFERPROC = void(APIENTRY*)(GLenum, GLuint);
 		using PFNGLBUFFERDATAPROC = void(APIENTRY*)(GLenum, GLsizeiptr, const void*, GLenum);
+		using PFNGLBUFFERSUBDATAPROC = void(APIENTRY*)(GLenum, GLintptr, GLsizeiptr, const void*);
 		using PFNGLENABLEVERTEXATTRIBARRAYPROC = void(APIENTRY*)(GLuint);
 		using PFNGLVERTEXATTRIBPOINTERPROC = void(APIENTRY*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
 		using PFNGLACTIVETEXTUREPROC = void(APIENTRY*)(GLenum);
 		using PFNGLBLENDEQUATIONPROC = void(APIENTRY*)(GLenum);
 		using PFNGLBLENDFUNCSEPARATEPROC = void(APIENTRY*)(GLenum, GLenum, GLenum, GLenum);
+		using PFNGLBINDFRAMEBUFFERPROC = void(APIENTRY*)(GLenum, GLuint);
+		using PFNGLBINDSAMPLERPROC = void(APIENTRY*)(GLuint, GLuint);
 
 		struct GlProcs
 		{
@@ -126,11 +146,14 @@ namespace Comfy::PortableDsc
 			PFNGLDELETEBUFFERSPROC DeleteBuffers = nullptr;
 			PFNGLBINDBUFFERPROC BindBuffer = nullptr;
 			PFNGLBUFFERDATAPROC BufferData = nullptr;
+			PFNGLBUFFERSUBDATAPROC BufferSubData = nullptr;
 			PFNGLENABLEVERTEXATTRIBARRAYPROC EnableVertexAttribArray = nullptr;
 			PFNGLVERTEXATTRIBPOINTERPROC VertexAttribPointer = nullptr;
 			PFNGLACTIVETEXTUREPROC ActiveTexture = nullptr;
 			PFNGLBLENDEQUATIONPROC BlendEquation = nullptr;
 			PFNGLBLENDFUNCSEPARATEPROC BlendFuncSeparate = nullptr;
+			PFNGLBINDFRAMEBUFFERPROC BindFramebuffer = nullptr;
+			PFNGLBINDSAMPLERPROC BindSampler = nullptr;
 		} g_gl;
 
 		template <typename T>
@@ -177,11 +200,14 @@ namespace Comfy::PortableDsc
 			ok &= LoadGlProc(ogl, g_gl.DeleteBuffers, "glDeleteBuffers");
 			ok &= LoadGlProc(ogl, g_gl.BindBuffer, "glBindBuffer");
 			ok &= LoadGlProc(ogl, g_gl.BufferData, "glBufferData");
+			ok &= LoadGlProc(ogl, g_gl.BufferSubData, "glBufferSubData");
 			ok &= LoadGlProc(ogl, g_gl.EnableVertexAttribArray, "glEnableVertexAttribArray");
 			ok &= LoadGlProc(ogl, g_gl.VertexAttribPointer, "glVertexAttribPointer");
 			ok &= LoadGlProc(ogl, g_gl.ActiveTexture, "glActiveTexture");
 			ok &= LoadGlProc(ogl, g_gl.BlendEquation, "glBlendEquation");
 			ok &= LoadGlProc(ogl, g_gl.BlendFuncSeparate, "glBlendFuncSeparate");
+			LoadGlProc(ogl, g_gl.BindFramebuffer, "glBindFramebuffer");
+			LoadGlProc(ogl, g_gl.BindSampler, "glBindSampler");
 			return ok;
 		}
 
@@ -314,7 +340,8 @@ void main() {
 	} else {
 		outColor = vColor * sampleSpriteRGBA(vTexCoord);
 	}
-	if (uMultiplyBlend != 0) {
+	if (uMultiplyBlend == 2) outColor.rgb *= outColor.a;
+	else if (uMultiplyBlend == 1) {
 		vec4 mask = vec4(1.0, 1.0, 1.0, 0.0);
 		outColor = ((outColor - mask) * outColor.aaaa) + mask;
 	}
@@ -391,23 +418,54 @@ void main() {
 		uClampBorderV = g_gl.GetUniformLocation(program, "uClampBorderV");
 		uTexSize = g_gl.GetUniformLocation(program, "uTexSize");
 
-		g_gl.GenVertexArrays(1, &vao);
-		g_gl.GenBuffers(1, &vbo);
-		g_gl.GenBuffers(1, &ebo);
-		g_gl.BindVertexArray(vao);
-		g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-		g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+		g_gl.UseProgram(program);
+		g_gl.Uniform1i(uTex, 0);
+		g_gl.Uniform1i(uCbCrTex, 1);
+		g_gl.Uniform1i(uMaskTex, 2);
+		g_gl.Uniform1i(uMaskCbCrTex, 3);
+		g_gl.UseProgram(0);
 
+		static_assert(sizeof(Render::Detail::SpriteQuadVertices) == 4 * sizeof(Render::Detail::SpriteVertex),
+			"SpriteQuadVertices must be 4 tightly packed SpriteVertex structs");
+
+		g_gl.GenVertexArrays(kVboRingSlots, vaoRing);
+		g_gl.GenBuffers(kVboRingSlots, vboRing);
+		g_gl.GenBuffers(1, &ebo);
+
+		std::vector<u16> staticIdx(kMaxStaticQuads * 6);
+		for (size_t q = 0; q < kMaxStaticQuads; ++q)
+		{
+			const u16 base = static_cast<u16>(q * 4);
+			staticIdx[q * 6 + 0] = base + 0;
+			staticIdx[q * 6 + 1] = base + 1;
+			staticIdx[q * 6 + 2] = base + 3;
+			staticIdx[q * 6 + 3] = base + 3;
+			staticIdx[q * 6 + 4] = base + 2;
+			staticIdx[q * 6 + 5] = base + 0;
+		}
 		using V = Render::Detail::SpriteVertex;
-		g_gl.EnableVertexAttribArray(0);
-		g_gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<void*>(offsetof(V, Position)));
-		g_gl.EnableVertexAttribArray(1);
-		g_gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<void*>(offsetof(V, TextureCoordinates)));
-		g_gl.EnableVertexAttribArray(2);
-		g_gl.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<void*>(offsetof(V, TextureMaskCoordinates)));
-		g_gl.EnableVertexAttribArray(3);
-		g_gl.VertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), reinterpret_cast<void*>(offsetof(V, Color)));
+		for (int i = 0; i < kVboRingSlots; ++i)
+		{
+			vboSlotCap[i] = 0;
+			g_gl.BindVertexArray(vaoRing[i]);
+			g_gl.BindBuffer(GL_ARRAY_BUFFER, vboRing[i]);
+			g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+			if (i == 0)
+			{
+				// Upload EBO while a valid VAO is bound (required by strict OpenGL 3.3+/4.3 Core Profile).
+				g_gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(staticIdx.size() * sizeof(u16)), staticIdx.data(), GL_STATIC_DRAW);
+			}
+			g_gl.EnableVertexAttribArray(0);
+			g_gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<void*>(offsetof(V, Position)));
+			g_gl.EnableVertexAttribArray(1);
+			g_gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<void*>(offsetof(V, TextureCoordinates)));
+			g_gl.EnableVertexAttribArray(2);
+			g_gl.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<void*>(offsetof(V, TextureMaskCoordinates)));
+			g_gl.EnableVertexAttribArray(3);
+			g_gl.VertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(V), reinterpret_cast<void*>(offsetof(V, Color)));
+		}
 		g_gl.BindVertexArray(0);
+		vboRingSlot = 0;
 
 		glInitialized = true;
 		return true;
@@ -425,8 +483,16 @@ void main() {
 		if (videoCbCrTex) { GLuint id = videoCbCrTex; glDeleteTextures(1, &id); videoCbCrTex = 0; }
 		videoTexIsNv12 = false;
 		if (ebo && g_gl.DeleteBuffers) { GLuint id = ebo; g_gl.DeleteBuffers(1, &id); ebo = 0; }
-		if (vbo && g_gl.DeleteBuffers) { GLuint id = vbo; g_gl.DeleteBuffers(1, &id); vbo = 0; }
-		if (vao && g_gl.DeleteVertexArrays) { GLuint id = vao; g_gl.DeleteVertexArrays(1, &id); vao = 0; }
+		if (vboRing[0] && g_gl.DeleteBuffers)
+		{
+			g_gl.DeleteBuffers(kVboRingSlots, vboRing);
+			for (int i = 0; i < kVboRingSlots; ++i) { vboRing[i] = 0; vboSlotCap[i] = 0; }
+		}
+		if (vaoRing[0] && g_gl.DeleteVertexArrays)
+		{
+			g_gl.DeleteVertexArrays(kVboRingSlots, vaoRing);
+			for (int i = 0; i < kVboRingSlots; ++i) vaoRing[i] = 0;
+		}
 		if (program && g_gl.DeleteProgram) { g_gl.DeleteProgram(program); program = 0; }
 		glInitialized = false;
 	}
@@ -438,11 +504,11 @@ void main() {
 	}
 
 	static void DrawVideoFullscreenQuad(
-		u32 program, u32 vao, u32 vbo, u32 ebo,
+		u32 program, u32 vao, u32 vbo, size_t& vboCap,
 		i32 uViewProj, i32 uTex, i32 uCbCrTex, i32 uIsYCbCr, i32 uVideoBt709, i32 uVideoFullRange,
-		i32 uHasMask, i32 uDrawTextBorder, i32 uMultiplyBlend, i32 uClampBorderU, i32 uClampBorderV, i32 uTexSize,
+		i32 uHasMask, i32 uMaskIsYCbCr, i32 uDrawTextBorder, i32 uMultiplyBlend, i32 uClampBorderU, i32 uClampBorderV,
 		const Render::Camera2D& camera, i32 width, i32 height, bool flipY,
-		i32 yCbCrMode, bool bt709, bool fullRange)
+		i32 yCbCrMode, bool bt709, bool fullRange, int scaling)
 	{
 		const float aspect = static_cast<float>(width) / static_cast<float>(height);
 		float qw = 1920.0f, qh = 1080.0f;
@@ -450,6 +516,15 @@ void main() {
 			qh = 1920.0f / aspect;
 		else
 			qw = 1080.0f * aspect;
+		const float fittedScale = std::max(1e-6f, std::min(camera.ProjectionSize.x / 1920.0f, camera.ProjectionSize.y / 1080.0f));
+		if (scaling == 1) {
+			const float coverScale = std::max(camera.ProjectionSize.x / qw, camera.ProjectionSize.y / qh) / fittedScale;
+			qw *= coverScale;
+			qh *= coverScale;
+		} else if (scaling == 2) {
+			qw = camera.ProjectionSize.x / fittedScale;
+			qh = camera.ProjectionSize.y / fittedScale;
+		}
 		const float x0 = (1920.0f - qw) * 0.5f;
 		const float y0 = (1080.0f - qh) * 0.5f;
 		const float x1 = x0 + qw;
@@ -471,8 +546,6 @@ void main() {
 		quad.BottomRight.TextureCoordinates = vec2(1.0f, vBot);
 		quad.BottomRight.Color = 0xFFFFFFFF;
 
-		const u16 indices[6] = { 0, 2, 3, 3, 1, 0 };
-
 		glDisable(GL_BLEND);
 		g_gl.UseProgram(program);
 		g_gl.BindVertexArray(vao);
@@ -483,16 +556,19 @@ void main() {
 		g_gl.Uniform1i(uVideoBt709, bt709 ? 1 : 0);
 		g_gl.Uniform1i(uVideoFullRange, fullRange ? 1 : 0);
 		g_gl.Uniform1i(uHasMask, 0);
+		g_gl.Uniform1i(uMaskIsYCbCr, 0);
 		g_gl.Uniform1i(uDrawTextBorder, 0);
 		g_gl.Uniform1i(uMultiplyBlend, 0);
 		g_gl.Uniform1i(uClampBorderU, 0);
 		g_gl.Uniform1i(uClampBorderV, 0);
-		g_gl.Uniform2f(uTexSize, static_cast<float>(width), static_cast<float>(height));
 
 		g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-		g_gl.BufferData(GL_ARRAY_BUFFER, sizeof(quad), &quad, GL_STREAM_DRAW);
-		g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
-		g_gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STREAM_DRAW);
+		if (sizeof(quad) > vboCap)
+		{
+			vboCap = 65536u;
+			g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vboCap), nullptr, GL_DYNAMIC_DRAW);
+		}
+		g_gl.BufferSubData(GL_ARRAY_BUFFER, 0, sizeof(quad), &quad);
 		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
 		g_gl.BindVertexArray(0);
 		g_gl.UseProgram(0);
@@ -504,26 +580,43 @@ void main() {
 		i32 width,
 		i32 height,
 		bool flipY,
-		bool fresh)
+		bool fresh, int scaling)
 	{
 		if (!glInitialized && !InitGL()) return;
 		if (!bgraPixels || width <= 0 || height <= 0) return;
 
+		if (g_gl.BindFramebuffer) g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+		if (g_gl.BindSampler) g_gl.BindSampler(0, 0);
 		glViewport(0, 0, viewportWidth, viewportHeight);
 		glDisable(GL_DEPTH_TEST);
 		glDisable(GL_CULL_FACE);
+		glDisable(GL_SCISSOR_TEST);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 		glClear(GL_COLOR_BUFFER_BIT);
 
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+		g_gl.ActiveTexture(GL_TEXTURE0);
 		if (!videoTex)
 		{
 			GLuint id = 0;
 			glGenTextures(1, &id);
 			videoTex = id;
+			glBindTexture(GL_TEXTURE_2D, videoTex);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 		}
-		g_gl.ActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, videoTex);
+		else
+		{
+			glBindTexture(GL_TEXTURE_2D, videoTex);
+		}
 		if (videoTexIsNv12 || videoTexW != width || videoTexH != height)
 		{
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_BGRA, GL_UNSIGNED_BYTE, bgraPixels);
@@ -535,16 +628,14 @@ void main() {
 		{
 			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, bgraPixels);
 		}
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+		vboRingSlot = (vboRingSlot + 1) % kVboRingSlots;
 		DrawVideoFullscreenQuad(
-			program, vao, vbo, ebo,
+			program, vaoRing[vboRingSlot], vboRing[vboRingSlot], vboSlotCap[vboRingSlot],
 			uViewProj, uTex, uCbCrTex, uIsYCbCr, uVideoBt709, uVideoFullRange,
-			uHasMask, uDrawTextBorder, uMultiplyBlend, uClampBorderU, uClampBorderV, uTexSize,
-			camera, width, height, flipY, 0, true, false);
+			uHasMask, uMaskIsYCbCr, uDrawTextBorder, uMultiplyBlend, uClampBorderU, uClampBorderV,
+			camera, width, height, flipY, 0, true, false, scaling);
+		g_gl.ActiveTexture(GL_TEXTURE0);
 	}
 
 	void DesktopGlRender2DBackend::DrawVideoBackgroundNv12(
@@ -555,21 +646,29 @@ void main() {
 		bool bt709,
 		bool fullRange,
 		bool flipY,
-		bool fresh)
+		bool fresh, int scaling)
 	{
 		if (!glInitialized && !InitGL()) return;
 		if (!nv12Bytes || width <= 0 || height <= 0) return;
 
+		if (g_gl.BindFramebuffer) g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+		if (g_gl.BindSampler)
+		{
+			g_gl.BindSampler(0, 0);
+			g_gl.BindSampler(1, 0);
+		}
 		glViewport(0, 0, viewportWidth, viewportHeight);
 		glDisable(GL_DEPTH_TEST);
 		glDisable(GL_CULL_FACE);
+		glDisable(GL_SCISSOR_TEST);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 		glClear(GL_COLOR_BUFFER_BIT);
 
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-		if (!videoTex) { GLuint id = 0; glGenTextures(1, &id); videoTex = id; }
-		if (!videoCbCrTex) { GLuint id = 0; glGenTextures(1, &id); videoCbCrTex = id; }
-
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 		const i32 uvW = (width + 1) / 2;
 		const i32 uvH = (height + 1) / 2;
 		const u8* yPlane = nv12Bytes;
@@ -577,36 +676,58 @@ void main() {
 		const bool reallocTex = (!videoTexIsNv12 || videoTexW != width || videoTexH != height);
 
 		g_gl.ActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, videoTex);
+		if (!videoTex)
+		{
+			GLuint id = 0; glGenTextures(1, &id); videoTex = id;
+			glBindTexture(GL_TEXTURE_2D, videoTex);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		}
+		else
+		{
+			glBindTexture(GL_TEXTURE_2D, videoTex);
+		}
 		if (reallocTex)
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, width, height, 0, GL_RED, GL_UNSIGNED_BYTE, yPlane);
 		else if (fresh)
 			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RED, GL_UNSIGNED_BYTE, yPlane);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
 		g_gl.ActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D, videoCbCrTex);
+		if (!videoCbCrTex)
+		{
+			GLuint id = 0; glGenTextures(1, &id); videoCbCrTex = id;
+			glBindTexture(GL_TEXTURE_2D, videoCbCrTex);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		}
+		else
+		{
+			glBindTexture(GL_TEXTURE_2D, videoCbCrTex);
+		}
 		if (reallocTex)
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, uvW, uvH, 0, GL_RG, GL_UNSIGNED_BYTE, uvPlane);
 		else if (fresh)
 			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uvW, uvH, GL_RG, GL_UNSIGNED_BYTE, uvPlane);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
 		videoTexW = width;
 		videoTexH = height;
 		videoTexIsNv12 = true;
 
+		vboRingSlot = (vboRingSlot + 1) % kVboRingSlots;
 		DrawVideoFullscreenQuad(
-			program, vao, vbo, ebo,
+			program, vaoRing[vboRingSlot], vboRing[vboRingSlot], vboSlotCap[vboRingSlot],
 			uViewProj, uTex, uCbCrTex, uIsYCbCr, uVideoBt709, uVideoFullRange,
-			uHasMask, uDrawTextBorder, uMultiplyBlend, uClampBorderU, uClampBorderV, uTexSize,
-			camera, width, height, flipY, 2, bt709, fullRange);
+			uHasMask, uMaskIsYCbCr, uDrawTextBorder, uMultiplyBlend, uClampBorderU, uClampBorderV,
+			camera, width, height, flipY, 2, bt709, fullRange, scaling);
+		g_gl.ActiveTexture(GL_TEXTURE0);
 	}
 
 	void DesktopGlRender2DBackend::UploadTexture(const Graphics::Tex& tex)
@@ -616,16 +737,34 @@ void main() {
 		entry.size = tex.GetSize();
 		if (tex.GetFormat() == Graphics::TextureFormat::RGTC2)
 		{
+			// RGTC2 is overloaded in the DIVA archives: a two-plane (Y + CbCr) pair for movie
+			// surfaces, or a plain single-plane BC5 texture used as artwork/mask. Only the pair
+			// may take the YCbCr sampler path - treating a lone BC5 plane as chroma either drops
+			// the sprite completely or paints it with garbage rainbow chroma.
 			if (DecodeRGTC2Planes(tex, entry.pendingYA, entry.pendingCbCr))
 			{
 				entry.isYCbCr = true;
 				textures.emplace(&tex, std::move(entry));
+				return;
 			}
+			if (DecodeBC5ToRGBA8(tex, entry.pendingRGBA))
+			{
+				entry.isYCbCr = false;
+				textures.emplace(&tex, std::move(entry));
+				return;
+			}
+			if (std::getenv("PV_TRACE_TEXTURES"))
+				std::fprintf(stderr, "[2DTEX] RGTC2 decode failed (%dx%d)\n", entry.size.x, entry.size.y);
 		}
 		else if (DecodeTexToRGBA8(tex, entry.pendingRGBA))
 		{
 			entry.isYCbCr = false;
 			textures.emplace(&tex, std::move(entry));
+		}
+		else if (std::getenv("PV_TRACE_TEXTURES"))
+		{
+			std::fprintf(stderr, "[2DTEX] unsupported format %d (%dx%d)\n",
+				static_cast<int>(tex.GetFormat()), entry.size.x, entry.size.y);
 		}
 	}
 
@@ -654,8 +793,8 @@ void main() {
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, entry.pendingYA.width, entry.pendingYA.height, 0, GL_RG, GL_UNSIGNED_BYTE, entry.pendingYA.rg.data());
 			glBindTexture(GL_TEXTURE_2D, entry.cbCrTex);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, entry.pendingCbCr.width, entry.pendingCbCr.height, 0, GL_RG, GL_UNSIGNED_BYTE, entry.pendingCbCr.rg.data());
-			entry.pendingYA.rg.clear();
-			entry.pendingCbCr.rg.clear();
+			std::vector<u8>().swap(entry.pendingYA.rg);
+			std::vector<u8>().swap(entry.pendingCbCr.rg);
 		}
 		else
 		{
@@ -664,31 +803,54 @@ void main() {
 			entry.mainTex = id;
 			glBindTexture(GL_TEXTURE_2D, entry.mainTex);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, entry.pendingRGBA.width, entry.pendingRGBA.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, entry.pendingRGBA.rgba.data());
-			entry.pendingRGBA.rgba.clear();
+			std::vector<u8>().swap(entry.pendingRGBA.rgba);
 		}
+		entry.samplerInit = false;
 		entry.uploaded = true;
 	}
 
 	const DesktopGlRender2DBackend::GlTexture* DesktopGlRender2DBackend::GetOrUpload(const Graphics::Tex* tex)
 	{
 		if (!tex) return nullptr;
-		if (textures.find(tex) == textures.end())
-			UploadTexture(*tex);
 		auto it = textures.find(tex);
-		if (it == textures.end()) return nullptr;
+		if (it == textures.end())
+		{
+			UploadTexture(*tex);
+			it = textures.find(tex);
+			if (it == textures.end()) return nullptr;
+		}
 		if (!it->second.uploaded)
 			UploadPendingToGL(it->second);
 		return it->second.uploaded ? &it->second : nullptr;
 	}
 
-	void DesktopGlRender2DBackend::BindSamplerParams(u32 texId, Graphics::TextureAddressMode addrU, Graphics::TextureAddressMode addrV, Graphics::TextureFilter filter)
+	void DesktopGlRender2DBackend::BindTexSampler(int unit, u32 texId, const GlTexture& entry, Graphics::TextureAddressMode addrU, Graphics::TextureAddressMode addrV, Graphics::TextureFilter filter, u32 boundTex[4])
 	{
-		glBindTexture(GL_TEXTURE_2D, texId);
-		const GLint glFilter = (filter == Graphics::TextureFilter::Point) ? GL_NEAREST : GL_LINEAR;
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, glFilter);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, glFilter);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, addrU == Graphics::TextureAddressMode::WrapRepeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, addrV == Graphics::TextureAddressMode::WrapRepeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+		const bool paramsDirty = !entry.samplerInit || entry.cachedAddrU != addrU || entry.cachedAddrV != addrV || entry.cachedFilter != filter;
+		if (boundTex[unit] != texId || paramsDirty)
+		{
+			g_gl.ActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + unit));
+			if (boundTex[unit] != texId)
+			{
+				glBindTexture(GL_TEXTURE_2D, texId);
+				boundTex[unit] = texId;
+			}
+			if (paramsDirty)
+			{
+				const GLint glFilter = (filter == Graphics::TextureFilter::Point) ? GL_NEAREST : GL_LINEAR;
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, glFilter);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, glFilter);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, addrU == Graphics::TextureAddressMode::WrapRepeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, addrV == Graphics::TextureAddressMode::WrapRepeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+				if (!entry.isYCbCr || texId == entry.cbCrTex)
+				{
+					entry.cachedAddrU = addrU;
+					entry.cachedAddrV = addrV;
+					entry.cachedFilter = filter;
+					entry.samplerInit = true;
+				}
+			}
+		}
 	}
 
 	void DesktopGlRender2DBackend::SetBlendMode(Graphics::AetBlendMode mode)
@@ -703,8 +865,11 @@ void main() {
 		case Graphics::AetBlendMode::Multiply:
 			g_gl.BlendFuncSeparate(GL_DST_COLOR, GL_ZERO, GL_ZERO, GL_ONE);
 			break;
+		case Graphics::AetBlendMode::Screen:
+			g_gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+			break;
 		case Graphics::AetBlendMode::LinearDodge:
-			g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+			g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
 			break;
 		default:
 			g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -715,16 +880,18 @@ void main() {
 	void DesktopGlRender2DBackend::BeginFrame(const Render::Camera2D&, const Render::RenderTarget2D::RenderParam& param)
 	{
 		if (!glInitialized && !InitGL()) return;
+		if (g_gl.BindFramebuffer) g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
 		glViewport(0, 0, viewportWidth, viewportHeight);
 		glDisable(GL_DEPTH_TEST);
 		glDisable(GL_CULL_FACE);
+		glDisable(GL_SCISSOR_TEST);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 		if (param.Clear)
 		{
 			glClearColor(param.ClearColor.r, param.ClearColor.g, param.ClearColor.b, param.ClearColor.a);
 			glClear(GL_COLOR_BUFFER_BIT);
 		}
 		g_gl.UseProgram(program);
-		g_gl.BindVertexArray(vao);
 	}
 
 	void DesktopGlRender2DBackend::DrawBatches(
@@ -734,44 +901,79 @@ void main() {
 		const std::vector<Render::Detail::SpriteQuadVertices>& quadVertices,
 		const std::vector<Render::Detail::SpriteVertex>& shapeVertices)
 	{
-		if (!glInitialized) return;
+		if (!glInitialized || batches.empty()) return;
+
+		const size_t quadBytes = quadVertices.size() * sizeof(Render::Detail::SpriteQuadVertices);
+		const size_t shapeBytes = shapeVertices.size() * sizeof(Render::Detail::SpriteVertex);
+		const size_t totalBytes = quadBytes + shapeBytes;
+		if (totalBytes == 0) return;
+
+		vboRingSlot = (vboRingSlot + 1) % kVboRingSlots;
+		g_gl.BindVertexArray(vaoRing[vboRingSlot]);
+		g_gl.BindBuffer(GL_ARRAY_BUFFER, vboRing[vboRingSlot]);
+		if (totalBytes > vboSlotCap[vboRingSlot])
+		{
+			vboSlotCap[vboRingSlot] = ((totalBytes + 65535u) / 65536u) * 65536u;
+			g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vboSlotCap[vboRingSlot]), nullptr, GL_DYNAMIC_DRAW);
+		}
+		if (quadBytes > 0)
+			g_gl.BufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(quadBytes), quadVertices.data());
+		if (shapeBytes > 0)
+			g_gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(quadBytes), static_cast<GLsizeiptr>(shapeBytes), shapeVertices.data());
+
 		g_gl.UniformMatrix4fv(uViewProj, 1, GL_FALSE, glm::value_ptr(camera.GetViewProjection()));
-		g_gl.Uniform1i(uTex, 0);
-		g_gl.Uniform1i(uCbCrTex, 1);
-		g_gl.Uniform1i(uMaskTex, 2);
-		g_gl.Uniform1i(uMaskCbCrTex, 3);
+
+		u32 boundTex[4] = { 0, 0, 0, 0 };
+		bool hasBlend = false;
+		Graphics::AetBlendMode lastBlend = Graphics::AetBlendMode::Normal;
+		int lastDrawTextBorder = -1;
+		int lastIsYCbCr = -1;
+		int lastHasMask = -1;
+		int lastMaskIsYCbCr = -1;
+		int lastClampU = -1;
+		int lastClampV = -1;
+		ivec2 lastTexSize(-1, -1);
+
+		const GLint shapeBaseVert = static_cast<GLint>(quadVertices.size() * 4);
 
 		for (const auto& batch : batches)
 		{
 			const auto& firstItem = items[batch.ItemIndex];
-			SetBlendMode(firstItem.BlendMode);
-			g_gl.Uniform1i(uMultiplyBlend, firstItem.BlendMode == Graphics::AetBlendMode::Multiply ? 1 : 0);
-			g_gl.Uniform1i(uDrawTextBorder, firstItem.DrawTextBorder ? 1 : 0);
+			if (!hasBlend || lastBlend != firstItem.BlendMode)
+			{
+				SetBlendMode(firstItem.BlendMode);
+				g_gl.Uniform1i(uMultiplyBlend, firstItem.BlendMode == Graphics::AetBlendMode::Multiply ? 1 : firstItem.BlendMode == Graphics::AetBlendMode::Screen ? 2 : 0);
+				lastBlend = firstItem.BlendMode;
+				hasBlend = true;
+			}
+			const int drawTextBorder = firstItem.DrawTextBorder ? 1 : 0;
+			if (lastDrawTextBorder != drawTextBorder)
+			{
+				g_gl.Uniform1i(uDrawTextBorder, drawTextBorder);
+				lastDrawTextBorder = drawTextBorder;
+			}
 
 			if (firstItem.ShapeVertexCount > 0)
 			{
 				const auto* glTex = GetOrUpload(firstItem.TexView.Texture);
 				if (!glTex) continue;
-				g_gl.ActiveTexture(GL_TEXTURE0);
-				BindSamplerParams(glTex->mainTex, firstItem.TexView.AddressU, firstItem.TexView.AddressV, firstItem.TexView.Filter);
+				BindTexSampler(0, glTex->mainTex, *glTex, firstItem.TexView.AddressU, firstItem.TexView.AddressV, firstItem.TexView.Filter, boundTex);
 				if (glTex->isYCbCr)
-				{
-					g_gl.ActiveTexture(GL_TEXTURE1);
-					BindSamplerParams(glTex->cbCrTex, firstItem.TexView.AddressU, firstItem.TexView.AddressV, firstItem.TexView.Filter);
-				}
-				g_gl.Uniform1i(uIsYCbCr, glTex->isYCbCr ? 1 : 0);
-				g_gl.Uniform1i(uHasMask, 0);
-				g_gl.Uniform1i(uClampBorderU, firstItem.TexView.AddressU == Graphics::TextureAddressMode::ClampBorder ? 1 : 0);
-				g_gl.Uniform1i(uClampBorderV, firstItem.TexView.AddressV == Graphics::TextureAddressMode::ClampBorder ? 1 : 0);
-				g_gl.Uniform2f(uTexSize, static_cast<float>(glTex->size.x), static_cast<float>(glTex->size.y));
+					BindTexSampler(1, glTex->cbCrTex, *glTex, firstItem.TexView.AddressU, firstItem.TexView.AddressV, firstItem.TexView.Filter, boundTex);
+
+				const int isYCbCr = glTex->isYCbCr ? 1 : 0;
+				const int clampU = firstItem.TexView.AddressU == Graphics::TextureAddressMode::ClampBorder ? 1 : 0;
+				const int clampV = firstItem.TexView.AddressV == Graphics::TextureAddressMode::ClampBorder ? 1 : 0;
+				if (lastIsYCbCr != isYCbCr) { g_gl.Uniform1i(uIsYCbCr, isYCbCr); lastIsYCbCr = isYCbCr; }
+				if (lastHasMask != 0) { g_gl.Uniform1i(uHasMask, 0); lastHasMask = 0; }
+				if (lastClampU != clampU) { g_gl.Uniform1i(uClampBorderU, clampU); lastClampU = clampU; }
+				if (lastClampV != clampV) { g_gl.Uniform1i(uClampBorderV, clampV); lastClampV = clampV; }
 
 				for (u16 k = 0; k < batch.ItemCount; ++k)
 				{
 					const auto& item = items[batch.ItemIndex + k];
-					g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-					g_gl.BufferData(GL_ARRAY_BUFFER, item.ShapeVertexCount * sizeof(Render::Detail::SpriteVertex), &shapeVertices[item.ShapeVertexIndex], GL_STREAM_DRAW);
 					const GLenum mode = (item.Primitive == Graphics::PrimitiveType::TriangleStrip) ? GL_TRIANGLE_STRIP : GL_TRIANGLES;
-					glDrawArrays(mode, 0, item.ShapeVertexCount);
+					glDrawArrays(mode, shapeBaseVert + static_cast<GLint>(item.ShapeVertexIndex), item.ShapeVertexCount);
 				}
 				continue;
 			}
@@ -780,65 +982,50 @@ void main() {
 			{
 				const auto& item = items[batch.ItemIndex + k];
 				u16 run = 1;
-				if (!item.MaskTexView)
+				while (k + run < batch.ItemCount && (batch.QuadIndex + k + run) < kMaxStaticQuads)
 				{
-					while (k + run < batch.ItemCount)
-					{
-						const auto& next = items[batch.ItemIndex + k + run];
-						if (next.MaskTexView || next.TexView != item.TexView) break;
-						++run;
-					}
+					const auto& next = items[batch.ItemIndex + k + run];
+					if (next.TexView != item.TexView || next.MaskTexView != item.MaskTexView) break;
+					++run;
 				}
 
 				const auto* glTex = GetOrUpload(item.TexView.Texture);
 				const auto* maskGl = item.MaskTexView ? GetOrUpload(item.MaskTexView.Texture) : nullptr;
 				if (!glTex) { k += run; continue; }
 
-				g_gl.ActiveTexture(GL_TEXTURE0);
-				BindSamplerParams(glTex->mainTex, item.TexView.AddressU, item.TexView.AddressV, item.TexView.Filter);
+				BindTexSampler(0, glTex->mainTex, *glTex, item.TexView.AddressU, item.TexView.AddressV, item.TexView.Filter, boundTex);
 				if (glTex->isYCbCr)
+					BindTexSampler(1, glTex->cbCrTex, *glTex, item.TexView.AddressU, item.TexView.AddressV, item.TexView.Filter, boundTex);
+
+				const int isYCbCr = glTex->isYCbCr ? 1 : 0;
+				const int clampU = item.TexView.AddressU == Graphics::TextureAddressMode::ClampBorder ? 1 : 0;
+				const int clampV = item.TexView.AddressV == Graphics::TextureAddressMode::ClampBorder ? 1 : 0;
+				if (lastIsYCbCr != isYCbCr) { g_gl.Uniform1i(uIsYCbCr, isYCbCr); lastIsYCbCr = isYCbCr; }
+				if (lastClampU != clampU) { g_gl.Uniform1i(uClampBorderU, clampU); lastClampU = clampU; }
+				if (lastClampV != clampV) { g_gl.Uniform1i(uClampBorderV, clampV); lastClampV = clampV; }
+				if (drawTextBorder != 0 && lastTexSize != glTex->size)
 				{
-					g_gl.ActiveTexture(GL_TEXTURE1);
-					BindSamplerParams(glTex->cbCrTex, item.TexView.AddressU, item.TexView.AddressV, item.TexView.Filter);
+					g_gl.Uniform2f(uTexSize, static_cast<float>(glTex->size.x), static_cast<float>(glTex->size.y));
+					lastTexSize = glTex->size;
 				}
-				g_gl.Uniform1i(uIsYCbCr, glTex->isYCbCr ? 1 : 0);
-				g_gl.Uniform1i(uClampBorderU, item.TexView.AddressU == Graphics::TextureAddressMode::ClampBorder ? 1 : 0);
-				g_gl.Uniform1i(uClampBorderV, item.TexView.AddressV == Graphics::TextureAddressMode::ClampBorder ? 1 : 0);
-				g_gl.Uniform2f(uTexSize, static_cast<float>(glTex->size.x), static_cast<float>(glTex->size.y));
 
 				if (item.MaskTexView && maskGl)
 				{
-					g_gl.ActiveTexture(GL_TEXTURE2);
-					BindSamplerParams(maskGl->mainTex, item.MaskTexView.AddressU, item.MaskTexView.AddressV, item.MaskTexView.Filter);
+					BindTexSampler(2, maskGl->mainTex, *maskGl, item.MaskTexView.AddressU, item.MaskTexView.AddressV, item.MaskTexView.Filter, boundTex);
 					if (maskGl->isYCbCr)
-					{
-						g_gl.ActiveTexture(GL_TEXTURE3);
-						BindSamplerParams(maskGl->cbCrTex, item.MaskTexView.AddressU, item.MaskTexView.AddressV, item.MaskTexView.Filter);
-					}
-					g_gl.Uniform1i(uHasMask, 1);
-					g_gl.Uniform1i(uMaskIsYCbCr, maskGl->isYCbCr ? 1 : 0);
+						BindTexSampler(3, maskGl->cbCrTex, *maskGl, item.MaskTexView.AddressU, item.MaskTexView.AddressV, item.MaskTexView.Filter, boundTex);
+					if (lastHasMask != 1) { g_gl.Uniform1i(uHasMask, 1); lastHasMask = 1; }
+					const int maskYCbCr = maskGl->isYCbCr ? 1 : 0;
+					if (lastMaskIsYCbCr != maskYCbCr) { g_gl.Uniform1i(uMaskIsYCbCr, maskYCbCr); lastMaskIsYCbCr = maskYCbCr; }
 				}
-				else
+				else if (lastHasMask != 0)
 				{
 					g_gl.Uniform1i(uHasMask, 0);
+					lastHasMask = 0;
 				}
 
-				cpuIndices.resize(static_cast<size_t>(run) * 6);
-				for (u16 q = 0; q < run; ++q)
-				{
-					const u16 base = q * 4;
-					cpuIndices[q * 6 + 0] = base + 0;
-					cpuIndices[q * 6 + 1] = base + 2;
-					cpuIndices[q * 6 + 2] = base + 3;
-					cpuIndices[q * 6 + 3] = base + 3;
-					cpuIndices[q * 6 + 4] = base + 1;
-					cpuIndices[q * 6 + 5] = base + 0;
-				}
-				g_gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-				g_gl.BufferData(GL_ARRAY_BUFFER, run * sizeof(Render::Detail::SpriteQuadVertices), &quadVertices[batch.QuadIndex + k], GL_STREAM_DRAW);
-				g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
-				g_gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, cpuIndices.size() * sizeof(u16), cpuIndices.data(), GL_STREAM_DRAW);
-				glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(cpuIndices.size()), GL_UNSIGNED_SHORT, nullptr);
+				const uintptr_t idxByteOff = static_cast<uintptr_t>(batch.QuadIndex + k) * 6u * sizeof(u16);
+				glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(run) * 6, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(idxByteOff));
 				k += run;
 			}
 		}
@@ -848,6 +1035,7 @@ void main() {
 	{
 		g_gl.BindVertexArray(0);
 		g_gl.UseProgram(0);
+		g_gl.ActiveTexture(GL_TEXTURE0);
 	}
 
 	std::unique_ptr<u8[]> DesktopGlRender2DBackend::TakeScreenshot(ivec2& outResolution)

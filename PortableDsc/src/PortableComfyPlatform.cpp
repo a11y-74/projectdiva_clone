@@ -1,4 +1,6 @@
 #include "PortableComfyPlatform.h"
+#include "PortablePath.h"
+#include "ModSongPack.h"
 #include "Core/Logger.h"
 #include "IO/Archive/FArc.h"
 #include "IO/Crypto/Crypto.h"
@@ -11,10 +13,13 @@
 #include "Time/TimeSpan.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sys/stat.h>
 
@@ -101,9 +106,389 @@ namespace Comfy::PortableDsc
 		g_assetReader = std::move(callback);
 	}
 
+	namespace
+	{
+		namespace fs = std::filesystem;
+
+		std::string ToLowerAsciiStr(std::string_view s)
+		{
+			std::string out(s);
+			for (char& c : out)
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			return out;
+		}
+
+		std::string TrimAsciiStr(std::string_view s)
+		{
+			size_t b = 0;
+			while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+			size_t e = s.size();
+			while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+			return std::string(s.substr(b, e - b));
+		}
+
+		bool IsStandardRomSubdirName(std::string_view low)
+		{
+			return low == "2d" || low == "2d_en" || low == "2d_mix" || low == "2d_f2x" ||
+				low == "rom" || low == "mods" || low == "script" || low == "script_nc" ||
+				low == "sound" || low == "movie" || low == "objset" || low == "auth_3d" ||
+				low == "rob" || low == "rom_steam" || low == "rom_steam_en" ||
+				low == "rom_steam_cn" || low == "rom_steam_fr" || low == "rom_steam_ge" ||
+				low == "rom_steam_it" || low == "rom_steam_kr" || low == "rom_steam_sp" ||
+				low == "rom_steam_tw" || low == "rom_switch" || low == "rom_switch_en" ||
+				low == "rom_ps4" || low == "rom_ps4_en";
+		}
+
+		bool ReadConfigTomlMeta(const fs::path& configPath, bool& outDisabled, std::vector<std::string>& outIncludes)
+		{
+			std::error_code ec;
+			if (!fs::is_regular_file(configPath, ec))
+				return false;
+			std::ifstream in(configPath);
+			if (!in)
+				return false;
+			std::string line;
+			bool firstLine = true;
+			bool inIncludeArray = false;
+			auto extractQuotedStrings = [&](std::string_view text) {
+				size_t pos = 0;
+				while (pos < text.size())
+				{
+					const size_t q1 = text.find('"', pos);
+					if (q1 == std::string_view::npos) break;
+					const size_t q2 = text.find('"', q1 + 1);
+					if (q2 == std::string_view::npos) break;
+					const std::string val = TrimAsciiStr(text.substr(q1 + 1, q2 - q1 - 1));
+					if (!val.empty() && val != "." && val != "./" && val != ".\\")
+						outIncludes.push_back(val);
+					pos = q2 + 1;
+				}
+			};
+			while (std::getline(in, line))
+			{
+				if (firstLine)
+				{
+					firstLine = false;
+					if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+						static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF)
+						line.erase(0, 3);
+				}
+				// Strip comments outside quotes.
+				bool inQuotes = false;
+				for (size_t i = 0; i < line.size(); ++i)
+				{
+					if (line[i] == '"') inQuotes = !inQuotes;
+					else if (line[i] == '#' && !inQuotes) { line.resize(i); break; }
+				}
+				const std::string trimmed = TrimAsciiStr(line);
+				if (trimmed.empty()) continue;
+				if (inIncludeArray)
+				{
+					extractQuotedStrings(trimmed);
+					if (trimmed.find(']') != std::string::npos)
+						inIncludeArray = false;
+					continue;
+				}
+				if (trimmed.front() == '[')
+					break; // Stop at first [section] header; only inspect top-level mod config.
+				const size_t eq = trimmed.find('=');
+				if (eq == std::string::npos) continue;
+				const std::string key = ToLowerAsciiStr(TrimAsciiStr(std::string_view(trimmed).substr(0, eq)));
+				const std::string val = TrimAsciiStr(std::string_view(trimmed).substr(eq + 1));
+				if (key == "enabled")
+				{
+					const std::string lowVal = ToLowerAsciiStr(val);
+					if (lowVal == "false" || lowVal == "0")
+						outDisabled = true;
+				}
+				else if (key == "include")
+				{
+					extractQuotedStrings(val);
+					if (val.find('[') != std::string::npos && val.find(']') == std::string::npos)
+						inIncludeArray = true;
+				}
+			}
+			return true;
+		}
+
+		bool ModBaseHasUiHints(const fs::path& dir)
+		{
+			std::error_code ec;
+			return fs::is_regular_file(dir / "config.toml", ec) ||
+				fs::is_directory(dir / "rom", ec) ||
+				fs::is_directory(dir / "2d", ec) ||
+				fs::is_directory(dir / "2d_en", ec) ||
+				fs::is_directory(dir / "rom_steam_en", ec) ||
+				fs::is_directory(dir / "rom_steam", ec) ||
+				fs::is_directory(dir / "rom_switch_en", ec) ||
+				fs::is_directory(dir / "rom_switch", ec) ||
+				fs::is_directory(dir / "rom_ps4_en", ec) ||
+				fs::is_directory(dir / "rom_ps4", ec);
+		}
+
+		std::vector<fs::path> CollectModBaseDirs(std::string_view modRoot, std::vector<std::string>& outExtraIncludes)
+		{
+			std::vector<fs::path> bases;
+			if (modRoot.empty()) return bases;
+			std::error_code ec;
+			const fs::path rootPath = PathFromUtf8(modRoot);
+			if (!fs::is_directory(rootPath, ec)) return bases;
+
+			auto checkDisabledAndIncludes = [&](const fs::path& dir) -> bool {
+				bool disabled = false;
+				ReadConfigTomlMeta(dir / "config.toml", disabled, outExtraIncludes);
+				return disabled;
+			};
+
+			if (checkDisabledAndIncludes(rootPath))
+				return bases;
+
+			const std::string leafLow = ToLowerAsciiStr(PathToUtf8(rootPath.filename()));
+			if (leafLow == "rom")
+			{
+				const fs::path parent = rootPath.parent_path();
+				if (!parent.empty() && fs::is_directory(parent, ec))
+				{
+					if (checkDisabledAndIncludes(parent))
+						return bases;
+					bases.push_back(parent);
+				}
+			}
+			bases.push_back(rootPath);
+
+			// Unwrap 1-level wrapper directories (e.g. mods/target_colours/Button Target Colours/...).
+			for (fs::directory_iterator it(rootPath, ec), end; !ec && it != end; it.increment(ec))
+			{
+				if (!it->is_directory(ec)) continue;
+				const std::string subLow = ToLowerAsciiStr(PathToUtf8(it->path().filename()));
+				if (IsStandardRomSubdirName(subLow)) continue;
+				if (!ModBaseHasUiHints(it->path())) continue;
+				if (checkDisabledAndIncludes(it->path())) continue;
+				bases.push_back(it->path());
+			}
+			return bases;
+		}
+
+		bool IsPairedManaged2DAsset(std::string_view relName)
+		{
+			// Paired AET/SPR bundles are merged cleanly by TargetRenderHelper's UI mod overlay engine
+			// so sprite-only mods never break base AETs or lose FT-only fallback sprites.
+			const std::string low = ToLowerAsciiStr(relName);
+			static constexpr const char* kManaged[] = {
+				"aet_gam_cmn.bin", "spr_gam_cmn.farc",
+				"aet_gam_cmnmix.bin", "spr_gam_cmnmix.farc",
+				"aet_ps4_game.bin", "spr_ps4_game.farc",
+				"aet_nswgam_game.bin", "spr_nswgam_game.farc",
+				"aet_ps4_adv.bin", "spr_ps4_adv.farc",
+				"aet_ps4_menu.bin", "spr_ps4_menu.farc",
+				"aet_nswgam_songselector.bin", "spr_nswgam_songselector.farc",
+				"aet_nswgam_cmnbg.bin", "spr_nswgam_cmnbg.farc",
+				"aet_nswgam_option.bin", "spr_nswgam_option.farc",
+				"aet_ps4_option.bin", "spr_ps4_option.farc",
+				"aet_ps4_cmn.bin", "spr_ps4_cmn.farc",
+				"aet_ps4_result.bin", "spr_ps4_result.farc",
+				"aet_nswgam_custom.bin", "spr_nswgam_custom.farc",
+				"aet_gam_extra.bin", "spr_gam_extra.farc",
+				"aet_ncgam_tz.bin", "spr_ncgam_tz.farc",
+				"aet_sel_pv_nc.bin", "spr_sel_pv_nc.farc",
+			};
+			for (const char* m : kManaged)
+				if (low == m) return true;
+			return false;
+		}
+	}
+
+	bool IsBaseGameRomRoot(std::string_view modRoot)
+	{
+		if (modRoot.empty()) return false;
+		std::error_code ec;
+		const fs::path rootPath = PathFromUtf8(modRoot);
+		if (!fs::is_directory(rootPath, ec)) return false;
+		// Any folder with a DivaModLoader config.toml (here or in parent when leaf is "rom") is an explicit mod, not a base ROM dump.
+		if (fs::is_regular_file(rootPath / "config.toml", ec))
+			return false;
+		const std::string leafLow = ToLowerAsciiStr(PathToUtf8(rootPath.filename()));
+		if (leafLow == "rom")
+		{
+			const fs::path parent = rootPath.parent_path();
+			if (!parent.empty() && fs::is_regular_file(parent / "config.toml", ec))
+				return false;
+		}
+		// Full game ROM dumps (e.g. PDAFT SBZV_6.00/rom, assets/rom, assets/MEGA) contain base game databases
+		// and should provide 3D stages/modules/charts without acting as a UI mod over 1080p Future Tone dev_rom.
+		const fs::path romDir = fs::is_directory(rootPath / "rom", ec) ? (rootPath / "rom") : rootPath;
+		const bool hasBaseTables =
+			fs::is_regular_file(romDir / "gm_module_tbl.farc", ec) ||
+			fs::is_regular_file(romDir / "gm_customize_item_tbl.farc", ec) ||
+			(fs::is_regular_file(romDir / "pv_db.txt", ec) && fs::is_regular_file(romDir / "stage_data.bin", ec));
+		return hasBaseTables;
+	}
+
+	bool IsModDisabledByConfig(std::string_view modRoot)
+	{
+		if (modRoot.empty()) return false;
+		std::error_code ec;
+		const fs::path rootPath = PathFromUtf8(modRoot);
+		bool disabled = false;
+		std::vector<std::string> unusedIncludes;
+		if (ReadConfigTomlMeta(rootPath / "config.toml", disabled, unusedIncludes))
+			return disabled;
+		if (ToLowerAsciiStr(PathToUtf8(rootPath.filename())) == "rom")
+		{
+			const fs::path parent = rootPath.parent_path();
+			if (!parent.empty() && ReadConfigTomlMeta(parent / "config.toml", disabled, unusedIncludes))
+				return disabled;
+		}
+		return false;
+	}
+
+	std::vector<std::string> CollectMod2DSearchDirs(std::string_view modRoot, AssetLanguage language)
+	{
+		std::vector<std::string> out;
+		std::vector<std::string> extraIncludes;
+		const auto bases = CollectModBaseDirs(modRoot, extraIncludes);
+		if (bases.empty()) return out;
+
+		std::error_code ec;
+		auto pushUniqueDir = [&](const fs::path& dir) {
+			if (!fs::is_directory(dir, ec)) return;
+			std::string utf8 = PathToUtf8(dir);
+			std::replace(utf8.begin(), utf8.end(), '\\', '/');
+			TrimTrailingSeparators(utf8);
+			for (const auto& existing : out)
+			{
+				if (existing == utf8) return;
+				std::error_code eqEc;
+				if (fs::equivalent(PathFromUtf8(existing), dir, eqEc) && !eqEc)
+					return;
+			}
+			out.push_back(std::move(utf8));
+		};
+
+		static constexpr const char* kEnOrder[] = {
+			"rom_steam_en/rom/2d", "rom_steam_en/2d",
+			"rom_switch_en/rom/2d", "rom_switch_en/2d",
+			"rom_ps4_en/rom/2d", "rom_ps4_en/2d",
+			"rom/2d_en", "2d_en",
+			"rom_steam/rom/2d", "rom_steam/2d",
+			"rom_switch/rom/2d", "rom_switch/2d",
+			"rom_ps4/rom/2d", "rom_ps4/2d",
+			"rom/2d", "2d"
+		};
+		static constexpr const char* kJpOrder[] = {
+			"rom_steam/rom/2d", "rom_steam/2d",
+			"rom_switch/rom/2d", "rom_switch/2d",
+			"rom_ps4/rom/2d", "rom_ps4/2d",
+			"rom/2d", "2d",
+			"rom_steam_en/rom/2d", "rom_steam_en/2d",
+			"rom_switch_en/rom/2d", "rom_switch_en/2d",
+			"rom_ps4_en/rom/2d", "rom_ps4_en/2d",
+			"rom/2d_en", "2d_en"
+		};
+
+		auto scanBase = [&](const fs::path& base) {
+			const std::string leafLow = ToLowerAsciiStr(PathToUtf8(base.filename()));
+			if (leafLow == "2d" || leafLow == "2d_en")
+				pushUniqueDir(base);
+			if (language == AssetLanguage::English)
+			{
+				for (const char* rel : kEnOrder)
+					pushUniqueDir(base / PathFromUtf8(rel));
+			}
+			else
+			{
+				for (const char* rel : kJpOrder)
+					pushUniqueDir(base / PathFromUtf8(rel));
+			}
+		};
+
+		for (const auto& base : bases)
+		{
+			scanBase(base);
+			for (const auto& inc : extraIncludes)
+			{
+				const fs::path incPath = base / PathFromUtf8(inc);
+				if (fs::is_directory(incPath, ec))
+					scanBase(incPath);
+			}
+		}
+		return out;
+	}
+
+	std::string FindMod2DFile(std::string_view modRoot, std::string_view relName, AssetLanguage language)
+	{
+		if (modRoot.empty() || relName.empty()) return {};
+		const auto dirs = CollectMod2DSearchDirs(modRoot, language);
+		for (const auto& dir : dirs)
+		{
+			std::string candidate = dir + "/" + std::string(relName);
+			if (AssetFileExistsOnDisk(candidate))
+				return candidate;
+		}
+		return {};
+	}
+
+	std::string FindModRomFile(std::string_view modRoot, std::string_view relPath, AssetLanguage language)
+	{
+		if (modRoot.empty() || relPath.empty()) return {};
+		std::vector<std::string> extraIncludes;
+		const auto bases = CollectModBaseDirs(modRoot, extraIncludes);
+		if (bases.empty()) return {};
+
+		static constexpr const char* kEnPrefixes[] = {
+			"rom_steam_en/rom/", "rom_steam_en/",
+			"rom_switch_en/rom/", "rom_ps4_en/rom/",
+			"rom_steam/rom/", "rom_steam/",
+			"rom_switch/rom/", "rom_ps4/rom/",
+			"rom/", ""
+		};
+		static constexpr const char* kJpPrefixes[] = {
+			"rom_steam/rom/", "rom_steam/",
+			"rom_switch/rom/", "rom_ps4/rom/",
+			"rom/", "",
+			"rom_steam_en/rom/", "rom_steam_en/",
+			"rom_switch_en/rom/", "rom_ps4_en/rom/"
+		};
+
+		auto tryBase = [&](const fs::path& base) -> std::string {
+			auto testList = [&](const char* const* list, size_t count) -> std::string {
+				for (size_t i = 0; i < count; ++i)
+				{
+					std::string cand = PathToUtf8(base / PathFromUtf8(std::string(list[i]) + std::string(relPath)));
+					std::replace(cand.begin(), cand.end(), '\\', '/');
+					if (AssetFileExistsOnDisk(cand))
+						return cand;
+				}
+				return {};
+			};
+			if (language == AssetLanguage::English)
+				return testList(kEnPrefixes, std::size(kEnPrefixes));
+			return testList(kJpPrefixes, std::size(kJpPrefixes));
+		};
+
+		for (const auto& base : bases)
+		{
+			if (auto found = tryBase(base); !found.empty()) return found;
+			for (const auto& inc : extraIncludes)
+			{
+				if (auto found = tryBase(base / PathFromUtf8(inc)); !found.empty())
+					return found;
+			}
+		}
+		return {};
+	}
+
 	std::string ResolveAssetPath(std::string_view filePath)
 	{
-		std::lock_guard<std::mutex> lock(g_platformMutex);
+		std::string devRomRoot, external2DJpRoot, external2DEnRoot;
+		AssetLanguage assetLanguage = AssetLanguage::English;
+		{
+			std::lock_guard<std::mutex> lock(g_platformMutex);
+			devRomRoot = g_devRomRoot;
+			external2DJpRoot = g_external2DJpRoot;
+			external2DEnRoot = g_external2DEnRoot;
+			assetLanguage = g_assetLanguage;
+		}
 		std::string normalized(filePath);
 		std::replace(normalized.begin(), normalized.end(), '\\', '/');
 
@@ -112,12 +497,26 @@ namespace Comfy::PortableDsc
 		if (normalized.rfind(prefix2d, 0) == 0)
 		{
 			const std::string relName = normalized.substr(prefix2d.size());
+			// Standalone 2D overrides (custom ui_*.png, rodin_wanpaku.otf, etc.) resolve from UI mods first,
+			// skipping base game ROM dumps and keeping spr_fnt_36 paired with dev_rom/fontmap.farc.
+			const std::string relLow = ToLowerAsciiStr(relName);
+			if (!IsPairedManaged2DAsset(relName) && relLow != "spr_fnt_36.farc")
+			{
+				const auto modRoots = GetGlobalModRoots();
+				for (const auto& root : modRoots)
+				{
+					if (IsBaseGameRomRoot(root)) continue;
+					if (auto found = FindMod2DFile(root, relName, assetLanguage); !found.empty())
+						return found;
+				}
+			}
+
 			// These two files form one PS4 Future Tone HUD. The English Steam
 			// overlay is Mega Mix+ and must never replace either half.
 			const bool futureToneHud = relName == "aet_gam_cmn.bin" || relName == "spr_gam_cmn.farc";
-			const bool isEn = (g_assetLanguage == AssetLanguage::English) && !futureToneHud;
-			const std::string& primaryExt = isEn ? g_external2DEnRoot : g_external2DJpRoot;
-			const std::string& secondaryExt = isEn ? g_external2DJpRoot : g_external2DEnRoot;
+			const bool isEn = (assetLanguage == AssetLanguage::English) && !futureToneHud;
+			const std::string& primaryExt = isEn ? external2DEnRoot : external2DJpRoot;
+			const std::string& secondaryExt = isEn ? external2DJpRoot : external2DEnRoot;
 			const std::string primarySubdir = isEn ? "2d_en" : "2d";
 
 			auto tryCandidate = [&](const std::string& candidate) -> std::string {
@@ -125,13 +524,13 @@ namespace Comfy::PortableDsc
 			};
 
 			// Project-local packs take precedence over old external test exports.
-			if (!g_devRomRoot.empty())
+			if (!devRomRoot.empty())
 			{
-				if (auto found = tryCandidate(g_devRomRoot + "/" + primarySubdir + "/" + relName); !found.empty())
+				if (auto found = tryCandidate(devRomRoot + "/" + primarySubdir + "/" + relName); !found.empty())
 					return found;
 				if (primarySubdir != "2d")
 				{
-					if (auto found = tryCandidate(g_devRomRoot + "/2d/" + relName); !found.empty())
+					if (auto found = tryCandidate(devRomRoot + "/2d/" + relName); !found.empty())
 						return found;
 				}
 			}
@@ -145,12 +544,14 @@ namespace Comfy::PortableDsc
 				if (auto found = tryCandidate(secondaryExt + "/" + relName); !found.empty())
 					return found;
 			}
-			if (!g_devRomRoot.empty())
-				return g_devRomRoot + "/2d/" + relName;
+			if (!devRomRoot.empty())
+				return devRomRoot + "/2d/" + relName;
 		}
-		else if (!g_devRomRoot.empty() && normalized.rfind(prefix, 0) == 0)
+		else if (normalized.rfind(prefix, 0) == 0)
 		{
-			return g_devRomRoot + "/" + normalized.substr(prefix.size());
+			const std::string relPath = normalized.substr(prefix.size());
+			if (!devRomRoot.empty())
+				return devRomRoot + "/" + relPath;
 		}
 		return normalized;
 	}

@@ -6,6 +6,9 @@ import android.media.AudioManager
 /** Music and predecoded SFX share one native Float32 AAudio stream. */
 class ButtonSoundPlayer(private val context: Context) {
     private external fun create(rate: Int, burst: Int): Long
+    private external fun importSound(handle: Long, category: Int, file: String): Boolean
+    fun addSound(category: Int, file: String) = importSound(handle, category, file)
+    private external fun decodeFd(handle: Long, fd: Int): Long
     private external fun decode(handle: Long, bytes: ByteArray): Long
     private external fun install(handle: Long, song: Long)
     private external fun discard(song: Long)
@@ -25,8 +28,11 @@ class ButtonSoundPlayer(private val context: Context) {
         manager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 192
     ).also { check(it != 0L) { context.getString(R.string.native_audio_open_failed) } }
 
+
     // decodeSong runs on the loader, all other methods on the UI thread.
     // The activity joins its loader before releasing this object.
+    fun decodeLocalSong(uri: android.net.Uri): Long =
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { decodeFd(handle, it.fd) } ?: 0L
     fun decodeSong(bytes: ByteArray): Long = decode(handle, bytes)
         .also { check(it != 0L) { context.getString(R.string.ogg_decode_failed) } }
     fun installSong(song: Long) = install(handle, song)

@@ -68,7 +68,13 @@ namespace Comfy::Render
 		Camera2D* Camera = nullptr;
 		RenderTarget2D* RenderTarget = nullptr;
 
-		explicit Impl(Renderer2D& parent) : AetRenderer(parent), FontRenderer(parent) {}
+		explicit Impl(Renderer2D& parent) : AetRenderer(parent), FontRenderer(parent)
+		{
+			DrawCallBatches.reserve(128);
+			BatchItems.reserve(MaxBatchItemSize);
+			SpriteQuadVertices.reserve(MaxBatchItemSize);
+			SpriteShapeVertices.reserve(2048);
+		}
 
 		int FindAvailableTextureSlot(Detail::SpriteDrawCallBatch& currentBatch, TexSamplerView texView) const
 		{
@@ -199,6 +205,8 @@ namespace Comfy::Render
 		{
 			Detail::SpriteBatchItemVertexView pair = InternalCheckFlushAddSpriteQuadAndItem();
 			pair.Item->TexView = (command.TexView) ? command.TexView : WhiteChipTextureView;
+			auto colors=command.CornerColors;
+			for (size_t i=0;i<colors.size();++i) colors[i].a*=commandMask.CornerColors[i].a;
 			pair.Item->MaskTexView = (commandMask.TexView) ? commandMask.TexView : WhiteChipTextureView;
 			pair.Item->Primitive = PrimitiveType::Triangles;
 			pair.Item->BlendMode = command.BlendMode;
@@ -214,7 +222,7 @@ namespace Comfy::Render
 				-commandMask.Origin,
 				commandMask.Rotation,
 				commandMask.Scale,
-				commandMask.CornerColors.data(),
+				colors.data(),
 				commandMask.TexView != nullptr,
 				(commandMask.TexView != nullptr && commandMask.TexView.Texture != nullptr) ? commandMask.TexView.Texture->GPU_FlipY : false);
 
@@ -247,7 +255,6 @@ namespace Comfy::Render
 			batchItem.ShapeVertexIndex = static_cast<u16>(SpriteShapeVertices.size());
 			batchItem.ShapeVertexCount = static_cast<u16>(vertexCount);
 
-			SpriteShapeVertices.reserve(SpriteShapeVertices.size() + vertexCount);
 			for (size_t i = 0; i < vertexCount; i++)
 			{
 				const auto& sourceVertex = vertices[i];
@@ -263,33 +270,32 @@ namespace Comfy::Render
 
 	namespace
 	{
-		std::unordered_map<const Renderer2D*, std::shared_ptr<PortableDsc::IRender2DBackend>> g_backendMap;
+		std::unordered_map<const Renderer2D*, std::shared_ptr<PortableDsc::IRender2DBackend>*> g_backendSlotMap;
 	}
 
 	Renderer2D::Renderer2D() : impl(std::make_unique<Impl>(*this))
 	{
+		g_backendSlotMap[this] = &impl->Backend;
 	}
 
 	Renderer2D::~Renderer2D()
 	{
-		g_backendMap.erase(this);
+		g_backendSlotMap.erase(this);
 	}
 
 	void Renderer2D::Begin(Camera2D& camera, RenderTarget2D& renderTarget)
 	{
 		assert(impl->Camera == nullptr);
-		if (auto it = g_backendMap.find(this); it != g_backendMap.end())
-			impl->Backend = it->second;
-		else
-			impl->Backend.reset();
 		impl->DrawCallCount = 0;
 		impl->Camera = &camera;
 		impl->RenderTarget = &renderTarget;
 		camera.UpdateMatrices();
-		if (auto* rt = dynamic_cast<PortableRenderTarget2D*>(&renderTarget))
-			rt->Backend = impl->Backend;
 		if (impl->Backend)
+		{
+			if (auto* rt = static_cast<PortableRenderTarget2D*>(&renderTarget))
+				rt->Backend = impl->Backend;
 			impl->Backend->BeginFrame(camera, renderTarget.Param);
+		}
 	}
 
 	void Renderer2D::Draw(const RenderCommand2D& command) { impl->InternalDraw(command); }
@@ -366,11 +372,6 @@ namespace Comfy::Render
 
 	void Renderer2D::UploadToGPUFreeCPUMemory(Graphics::Tex& tex)
 	{
-		if (!impl->Backend)
-		{
-			if (auto it = g_backendMap.find(this); it != g_backendMap.end())
-				impl->Backend = it->second;
-		}
 		if (impl->Backend)
 			impl->Backend->UploadTexture(tex);
 		for (auto& mipMaps : tex.MipMapsArray)
@@ -415,13 +416,14 @@ namespace Comfy::PortableDsc
 {
 	void SetRenderer2DBackend(Render::Renderer2D& renderer, std::shared_ptr<IRender2DBackend> backend)
 	{
-		Render::g_backendMap[&renderer] = std::move(backend);
+		if (auto it = Render::g_backendSlotMap.find(&renderer); it != Render::g_backendSlotMap.end() && it->second)
+			*it->second = std::move(backend);
 	}
 
 	std::shared_ptr<IRender2DBackend> GetRenderer2DBackend(const Render::Renderer2D& renderer)
 	{
-		if (auto it = Render::g_backendMap.find(&renderer); it != Render::g_backendMap.end())
-			return it->second;
+		if (auto it = Render::g_backendSlotMap.find(&renderer); it != Render::g_backendSlotMap.end() && it->second)
+			return *it->second;
 		return nullptr;
 	}
 }

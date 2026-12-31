@@ -1,19 +1,25 @@
 #pragma once
 #include "PlaySession.h"
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
 namespace Comfy::IOS {
 struct SongChoice {
-    std::string title, chart, audio, video;
+    std::string title, chart, basePvScript, audio, video;
     int difficulty = 3;
+    int playStyle = 0; // 0=Arcade, 1=Console, 2=Mixed
     int pvId = -1;
     std::string artworkRoot;
     float rating = -1.0f;
+    int performerCount = 1;
+    std::array<std::string, 3> performerChara { "MIK", "", "" };
+    std::array<int, 3> performerCostume { 1, 1, 1 };
     // Optional guide vocal variants from the mod pack. audio above always
     // holds the original track; SelectedSong() swaps in the active variant.
     std::vector<std::string> alternateAudio;
     std::vector<std::string> alternateNames;
+    bool movieOnly = false;
 };
 struct GameOffsets { double song = 0, movie = 0, duration = 0; };
 struct RuntimeCommand { int type = 0; bool flag = false; double time = 0; };
@@ -27,10 +33,16 @@ public:
     std::vector<SongChoice> Songs() const;
     SongChoice SelectedSong() const;
     void MenuAction(int action);
+    // Same directional, confirm and back actions for the pause and result screens.
+    void PlayMenuAction(int action);
     // Mirrors the Android port's menu touch result codes:
     // 1 = start, 2 = song selected, 3 = difficulty, 4 = menu action,
     // 5 = back, 6 = alternate vocal, 7 = title accepted, 9 = game files.
     int MenuTouch(float virtualX, float virtualY);
+    bool MenuPointerDown(float virtualX, float virtualY);
+    void MenuPointerMove(float virtualX, float virtualY);
+    bool MenuPointerUp();
+    bool IsModDragging() const;
     void MenuScroll(int steps);
     void MenuBack();
     // Presents the AET loading screen for the current selection.
@@ -76,6 +88,18 @@ public:
     double TimingOffsetSeconds() const;
     void SetHitSoundNames(std::vector<std::string> names);
     int HitSoundIndex() const;
+    void SetSlideNames(std::vector<std::string> slides,std::vector<std::string> chains);
+    int SlideIndex() const;
+    int ChainIndex() const;
+    bool TakePreview(PortableDsc::SoundEvent& event);
+    int VideoScaling() const;
+    int SoundTheme() const;
+    int FpsLimit() const;
+    bool Using3DPv() const;
+    bool WillPlay3DPv(const SongChoice& song, bool allowCrossRootFallback = false) const;
+    void SetExternalVideoActive(bool active);
+    bool TakeRefreshModsRequest();
+    bool TakeOpenStoreRequest();
     void SetSongAudioDuration(double endChartTimeSeconds);
 private:
     struct Impl;

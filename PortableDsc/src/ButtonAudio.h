@@ -10,6 +10,8 @@ namespace Comfy::PortableDsc
         u32 rate = 0, channels = 0;
         float baseVolume = 1.0f;
         std::vector<i16> samples;
+        i32 loopStart = -1;
+        i32 loopEnd = -1;
         double Duration() const { return rate && channels ? double(samples.size()) / channels / rate : 0.0; }
     };
 
@@ -54,11 +56,15 @@ namespace Comfy::PortableDsc
         std::array<Voice, 24> buttons, touches;
         std::array<std::array<Voice, 12>, 2> starts, ends;
         std::array<Voice, 2> subs;
+        Voice longLoop {};
+        Voice linkLoop {};
+        Voice rushLoop {};
+        Voice preview {};
         std::vector<Voice> oneShots;
         std::size_t buttonIndex = 0, touchIndex = 0;
         std::array<std::size_t, 2> startIndex {}, endIndex {};
-        std::array<double, 8> lastTime {};
-        std::array<bool, 8> hasTime {};
+        std::array<double, 28> lastTime {};
+        std::array<bool, 28> hasTime {};
         float buttonVolume = 1.0f, effectVolume = 1.0f;
         std::string resolvedButton = "01_button1";
         std::string resolvedSlide = "slide_se13";

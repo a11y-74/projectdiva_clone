@@ -1,6 +1,8 @@
 # Builds the standalone Project DIVA 3D PV background & character viewer (diva-3d-pv.exe).
 param(
-    [string]$Zig
+    [string]$Zig,
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')]
+    [string]$OutputName = 'diva-3d-pv'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -89,7 +91,7 @@ $sources = @(
     (Join-Path $root 'engine\ComfyEngine\src\Render\Core\Renderer2D\Detail\SpriteBatchData.cpp')
 )
 
-$outExe = Join-Path $outDir 'diva-3d-pv.exe'
+$outExe = Join-Path $outDir "$OutputName.exe"
 Write-Host "Building $outExe ..."
 $flags = @('-std=c++17', '-O2', '-fms-extensions', '-Wno-abstract-final-class', '-Wno-switch', '-Wno-deprecated-declarations') + $includes
 $libs = @('-luser32', '-lgdi32', '-lwinmm', '-lopengl32', '-lbcrypt', '-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lole32', '-lshell32')

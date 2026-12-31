@@ -19,6 +19,12 @@ namespace Comfy::PortableDsc
         PauseSettings pause {};
         bool autoplay = false;
         bool noFail = false;
+        bool enable3d = true;
+        i32 quality3d = 1;
+        i32 textureQuality = 1; // 0=Low(512), 1=Medium(1024), 2=High(2048), 3=Max(4096)
+        i32 renderHeight = -1; // -1 = quality preset, 0 = native, >0 = fixed height
+        i32 videoScaling = 1;  // 0 = Fit (16:9), 1 = Fill proportionally, 2 = Stretch
+        bool captureSafeAudio = true;
     };
 
     class SettingsStore
@@ -82,6 +88,8 @@ namespace Comfy::PortableDsc
                     out.autoplay = (iv != 0);
                 else if (key == "noFail")
                     out.noFail = (iv != 0);
+                else if (key.size()==10 && key.substr(0,9)=="padButton" && key[9]>='0' && key[9]<='7')
+                    out.pause.padButtons[key[9]-'0'] = static_cast<TriggerBind>(std::clamp(iv,0,static_cast<int>(TriggerBind::Count)-1));
                 else if (key == "bindL1")
                     out.pause.bindL1 = static_cast<TriggerBind>(std::clamp(iv, 0, static_cast<int>(TriggerBind::Count) - 1));
                 else if (key == "bindR1")
@@ -90,6 +98,27 @@ namespace Comfy::PortableDsc
                     out.pause.bindL2 = static_cast<TriggerBind>(std::clamp(iv, 0, static_cast<int>(TriggerBind::Count) - 1));
                 else if (key == "bindR2")
                     out.pause.bindR2 = static_cast<TriggerBind>(std::clamp(iv, 0, static_cast<int>(TriggerBind::Count) - 1));
+                else if (key == "enable3d")
+                    out.enable3d = (iv != 0);
+                else if (key == "quality3d")
+                    out.quality3d = std::clamp(iv, 0, 2);
+                else if (key == "textureQuality")
+                    out.textureQuality = std::clamp(iv, 0, 3);
+                else if (key == "renderHeight")
+                    out.renderHeight = std::clamp(iv, -1, 2160);
+                else if (key == "soundTheme") out.pause.soundTheme = std::clamp(iv, 0, 2);
+                else if (key == "playStyle") out.pause.playStyle = static_cast<PlayStyleMode>(std::clamp(iv, 0, 2));
+                else if (key == "megaMix") out.pause.megaMix = iv == 1;
+                else if (key == "fpsLimit")
+                    {
+                    for(int limit:PauseSettings::fpsOptions) if(limit==iv) out.pause.fpsLimit=limit;
+                }
+                else if (key=="antiAliasing") out.pause.antiAliasing=std::clamp(iv,0,3);
+                else if (key=="fullscreen") out.pause.fullscreen=iv!=0;
+                else if (key == "videoScaling")
+                    out.videoScaling = std::clamp(iv, 0, 2);
+                else if (key == "captureSafeAudio")
+                    out.captureSafeAudio = (iv != 0);
                 else
                     continue;
                 any = true;
@@ -130,6 +159,21 @@ namespace Comfy::PortableDsc
                     << "bindR1=" << static_cast<int>(s.pause.bindR1) << "\n"
                     << "bindL2=" << static_cast<int>(s.pause.bindL2) << "\n"
                     << "bindR2=" << static_cast<int>(s.pause.bindR2) << "\n";
+                for (int i=0;i<8;i++)
+                    out << "padButton" << i << "=" << static_cast<int>(s.pause.padButtons[i]) << "\n";
+                out
+                    << "enable3d=" << (s.enable3d ? 1 : 0) << "\n"
+                    << "quality3d=" << std::clamp(s.quality3d, 0, 2) << "\n"
+                    << "textureQuality=" << std::clamp(s.textureQuality, 0, 3) << "\n"
+                    << "renderHeight=" << s.renderHeight << "\n"
+                    << "soundTheme=" << s.pause.soundTheme << "\n"
+                    << "playStyle=" << static_cast<int>(s.pause.playStyle) << "\n"
+                    << "megaMix=" << int(s.pause.megaMix) << "\n"
+                    << "antiAliasing=" << s.pause.antiAliasing << "\n"
+                    << "fullscreen=" << int(s.pause.fullscreen) << "\n"
+                    << "fpsLimit=" << s.pause.fpsLimit << "\n"
+                    << "videoScaling=" << std::clamp(s.videoScaling, 0, 2) << "\n"
+                    << "captureSafeAudio=" << (s.captureSafeAudio ? 1 : 0) << "\n";
                 out.flush();
                 if (!out.good()) return;
             }

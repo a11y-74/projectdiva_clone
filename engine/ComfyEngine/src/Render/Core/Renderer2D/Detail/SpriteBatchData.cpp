@@ -112,54 +112,36 @@ namespace Comfy::Render::Detail
 		TexSamplerView texView, vec2 position, vec2 scale, vec2 origin, float rotation,
 		vec2 maskPosition, vec2 maskScale, vec2 maskOrigin, float maskRotation, const vec4& maskSourceRegion)
 	{
-		const vec2 maskOffset = maskPosition - (maskOrigin * maskScale);
-		const vec2 maskRectSize = vec2(maskScale.x * maskSourceRegion.z, maskScale.y * maskSourceRegion.w);
+		(void)maskPosition;
+		(void)maskScale;
+		(void)maskOrigin;
+		(void)maskRotation;
+		(void)maskSourceRegion;
 
-		TopLeft.TextureMaskCoordinates = vec2(0.0f, 0.0f) + maskOffset;
-		TopRight.TextureMaskCoordinates = vec2(maskRectSize.x, 0.0f) + maskOffset;
-		BottomLeft.TextureMaskCoordinates = vec2(0.0f, maskRectSize.y) + maskOffset;
-		BottomRight.TextureMaskCoordinates = vec2(maskRectSize.x, maskRectSize.y) + maskOffset;
+		// Map each already-transformed world-space mask quad vertex inversely into the masked sprite's texture UV space.
+		// This handles arbitrary maskRotation, sprite rotation, non-uniform scale, and offset pivots (e.g. arrow HOLD labels).
+		const vec2 texSize = texView ? vec2(texView.Texture->GetSize()) : vec2(1.0f);
+		const vec2 invScale(
+			(glm::abs(scale.x) > 1e-6f) ? (1.0f / scale.x) : 0.0f,
+			(glm::abs(scale.y) > 1e-6f) ? (1.0f / scale.y) : 0.0f);
+		const float invRad = glm::radians(-rotation);
+		const float sinR = (rotation != 0.0f) ? glm::sin(invRad) : 0.0f;
+		const float cosR = (rotation != 0.0f) ? glm::cos(invRad) : 1.0f;
 
-		const vec2 scaledOrigin = (origin * scale);
-		const float rotationDifference = maskRotation - rotation;
-
-		if (rotationDifference != 0.0f)
+		auto computeMaskUV = [&](const vec2& worldPos) -> vec2
 		{
-			// BUG: maskRotation isn't handled correctly when the position changes
+			vec2 local = worldPos - position;
+			if (rotation != 0.0f)
+				RotateVec2(local, sinR, cosR);
+			local *= invScale;
+			local += origin;
+			return local / texSize;
+		};
 
-			const float radians = glm::radians(rotationDifference);
-			const float sin = glm::sin(radians);
-			const float cos = glm::cos(radians);
-
-			TopLeft.TextureMaskCoordinates -= position;
-			TopRight.TextureMaskCoordinates -= position;
-			BottomLeft.TextureMaskCoordinates -= position;
-			BottomRight.TextureMaskCoordinates -= position;
-
-			RotateVec2(TopLeft.TextureMaskCoordinates, sin, cos);
-			RotateVec2(TopRight.TextureMaskCoordinates, sin, cos);
-			RotateVec2(BottomLeft.TextureMaskCoordinates, sin, cos);
-			RotateVec2(BottomRight.TextureMaskCoordinates, sin, cos);
-
-			TopLeft.TextureMaskCoordinates += scaledOrigin;
-			TopRight.TextureMaskCoordinates += scaledOrigin;
-			BottomLeft.TextureMaskCoordinates += scaledOrigin;
-			BottomRight.TextureMaskCoordinates += scaledOrigin;
-		}
-		else
-		{
-			const vec2 positionOffset = position - scaledOrigin;
-			TopLeft.TextureMaskCoordinates -= positionOffset;
-			TopRight.TextureMaskCoordinates -= positionOffset;
-			BottomLeft.TextureMaskCoordinates -= positionOffset;
-			BottomRight.TextureMaskCoordinates -= positionOffset;
-		}
-
-		const vec2 scaledTextureSize = (texView ? vec2(texView.Texture->GetSize()) : vec2(1.0f)) * scale;
-		TopLeft.TextureMaskCoordinates /= scaledTextureSize;
-		TopRight.TextureMaskCoordinates /= scaledTextureSize;
-		BottomLeft.TextureMaskCoordinates /= scaledTextureSize;
-		BottomRight.TextureMaskCoordinates /= scaledTextureSize;
+		TopLeft.TextureMaskCoordinates = computeMaskUV(TopLeft.Position);
+		TopRight.TextureMaskCoordinates = computeMaskUV(TopRight.Position);
+		BottomLeft.TextureMaskCoordinates = computeMaskUV(BottomLeft.Position);
+		BottomRight.TextureMaskCoordinates = computeMaskUV(BottomRight.Position);
 	}
 
 	void SpriteQuadVertices::SetColors(const vec4& color)

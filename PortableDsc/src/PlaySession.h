@@ -71,6 +71,20 @@ namespace Comfy::PortableDsc
         ChainFadeOut,
         SliderTouch,
         OneShot,
+        Preview, // Replaces the menu preview. Empty name stops it.
+        NormalW,
+        Star,
+        StarW,
+        LongStart,
+        LongEnd,
+        LongFadeOut,
+        LongFail,
+        Chance,
+        LinkStart,
+        LinkEnd,
+        RushStart,
+        RushPop,
+        RushEnd,
     };
 
     // Every audio trigger from PlayTestCore, in the exact order the source
@@ -238,6 +252,13 @@ namespace Comfy::PortableDsc
 
     struct PauseSettings
     {
+        i32 soundTheme = 0;
+        PlayStyleMode playStyle = PlayStyleMode::Arcade;
+        i32 fpsLimit = 0;
+        i32 antiAliasing = 0; // Auto, Off, FXAA, MLAA
+        bool fullscreen = false;
+        inline static constexpr int fpsOptions[] = {0,30,45,60,75,90,120,144,165,240};
+        bool megaMix = false;
         i32 bgmVolume = 100;         // 0..100
         i32 buttonVolume = 100;      // 0..100
         i32 hitSoundIndex = 0;
@@ -255,6 +276,10 @@ namespace Comfy::PortableDsc
         UiLanguage language = UiLanguage::English;
         i32 timingCommonMs = 0;      // -50..+50
         i32 timingSongMs = 0;        // -50..+50
+        TriggerBind padButtons[8] = {
+            TriggerBind::Triangle, TriggerBind::Square, TriggerBind::Cross, TriggerBind::Circle,
+            TriggerBind::Triangle, TriggerBind::Square, TriggerBind::Cross, TriggerBind::Circle
+        };
         TriggerBind bindL1 = TriggerBind::SlideLeft;
         TriggerBind bindR1 = TriggerBind::SlideRight;
         TriggerBind bindL2 = TriggerBind::Quad;
@@ -270,14 +295,13 @@ namespace Comfy::PortableDsc
         bool noFail = false;
     };
 
-    enum class ResultMenuItem : u8 { Next, Retry, Back, Count };
+    enum class ResultMenuItem : u8 { Retry, Back, Count };
 
     struct RenderResultMenu
     {
         bool active = false;
         bool failed = false;
         bool cleared = false;
-        bool allowNext = true;
         i32 cursor = 0;
         double animElapsed = 0.0;
         std::string songTitle;
@@ -309,6 +333,14 @@ namespace Comfy::PortableDsc
         bool chainStart = false;
         bool chainHit = false;
         bool chance = false;
+        bool isDouble = false;
+        bool isLong = false;
+        bool isLongEnd = false;
+        bool isLink = false;
+        bool isLinkStart = false;
+        bool isLinkEnd = false;
+        bool isRush = false;
+        bool chanceGold = false;
         f32 x = 0.0f, y = 0.0f;
         f32 progress = 0.0f;
         f32 scale = 1.0f;
@@ -334,7 +366,8 @@ namespace Comfy::PortableDsc
     struct RenderButton
     {
         ButtonType type;
-        bool sync = false, chain = false, chainStart = false;
+        bool sync = false, chain = false, chainStart = false, chance = false;
+        bool isDouble = false, isLong = false, isLongEnd = false, isLink = false, isLinkStart = false, isLinkEnd = false, isRush = false, chanceGold = false;
         bool shadow = true; // ButtonShadowType::Black in the original game path.
         f32 x = 0.0f, y = 0.0f;
         f32 progress = 0.0f;
@@ -355,6 +388,64 @@ namespace Comfy::PortableDsc
         f32 progress = 0.0f, scale = 1.0f, opacity = 1.0f;
         std::array<f32, 4> targetX {}, targetY {};
         std::array<f32, 4> buttonX {}, buttonY {};
+    };
+    struct RenderLinkLine
+    {
+        f32 x0 = 0.0f, y0 = 0.0f;
+        f32 x1 = 0.0f, y1 = 0.0f;
+        f32 alpha = 1.0f;
+        bool glow = false;
+    };
+    struct RenderLongRibbon
+    {
+        ButtonType type = ButtonType::Triangle;
+        GameTarget properties {};
+        f32 progressHead = 0.0f;
+        f32 progressTail = 0.0f;
+        f32 uvScroll = 0.0f;
+        f32 opacity = 1.0f;
+        bool holding = false;
+    };
+    struct RenderRushNote
+    {
+        ButtonType type = ButtonType::Triangle;
+        f32 x = 0.0f, y = 0.0f;
+        f32 scale = 0.0f;        // 0..1 -> actual visual scale is (1.0f + scale)
+        f32 progress = 0.0f;     // 0..1 over total Rush duration
+        f32 elapsed = 0.0f;      // seconds since Rush activated (loops target_balloon_eff)
+        f32 handProgress = -1.0f;// <0 while length_remaining > flying_time, else 0..1 (bal_start..bal_end)
+        i32 hits = 0;
+        i32 maxHits = 10;
+        i32 scoreBonus = 0;      // accumulated +30/hit bonus (e.g. +570)
+        bool active = false;
+        bool popped = false;
+    };
+    struct RenderRushEffect
+    {
+        f32 x = 0.0f, y = 0.0f;
+        f32 scale = 1.0f;
+        f32 elapsed = 0.0f;
+        bool pop = false;        // false = hit_eff00 mash ring, true = bal_hit_eff final burst
+    };
+    struct RenderTechZone
+    {
+        bool active = false;
+        bool failed = false;
+        bool completed = false;
+        i32 remaining = 0;
+        i32 total = 0;
+        f32 bannerElapsed = -1.0f;
+        i32 bannerKind = 0; // 0=none, 1=start, 2=complete, 3=end
+    };
+    struct RenderChanceTime
+    {
+        bool active = false;
+        bool successful = false;
+        i32 fillRate = 0; // 0..15
+        f32 activeElapsed = 0.0f;
+        f32 slideProgress = 0.0f; // 0=offscreen, 1=fully slid in (cubic smooth slide in/out)
+        f32 bannerElapsed = -1.0f;
+        i32 bannerKind = 0; // 0=none, 1=start, 2=success, 3=end
     };
     struct RenderComboText
     {
@@ -423,11 +514,17 @@ namespace Comfy::PortableDsc
         // buttons, then HUD / score text / fades drawn by PlayTestCore.
         std::vector<RenderTrail> trails;
         std::vector<RenderSyncLine> syncLines;
+        std::vector<RenderLinkLine> linkLines;
+        std::vector<RenderLongRibbon> longRibbons;
+        std::vector<RenderRushNote> rushNotes;
+        std::vector<RenderRushEffect> rushEffects;
         std::vector<RenderButton> buttons;
         std::vector<RenderTargetItem> targets;
         std::vector<RenderTargetHit> targetHits;
 
         RenderHUD hud;
+        RenderTechZone techZone {};
+        RenderChanceTime chanceTime {};
         f32 chanceSuccessElapsed = -1.0f;
         bool hasComboText = false;
         RenderComboText comboText;
@@ -444,6 +541,37 @@ namespace Comfy::PortableDsc
         f32 pauseFadeOpacity = 0.0f; // Black quad before overlay text.
         f32 fadeOpacity = 0.0f;      // Fade-in/out quad drawn last.
         std::string overlayText;     // "PAUSED", "AUTOPLAY" or both, '\n' separated.
+
+        void ResetForFrame()
+        {
+            trails.clear();
+            syncLines.clear();
+            linkLines.clear();
+            longRibbons.clear();
+            rushNotes.clear();
+            rushEffects.clear();
+            buttons.clear();
+            targets.clear();
+            targetHits.clear();
+            hud = RenderHUD {};
+            techZone = RenderTechZone {};
+            chanceTime = RenderChanceTime {};
+            chanceSuccessElapsed = -1.0f;
+            hasComboText = false;
+            comboText = RenderComboText {};
+            hasChainText = false;
+            chainText = RenderChainText {};
+            holdInfo = RenderHoldInfo {};
+            comboCount = 0;
+            chainSlideScore = 0;
+            paused = false;
+            autoplay = false;
+            pauseMenu = RenderPauseMenu {};
+            resultMenu = RenderResultMenu {};
+            pauseFadeOpacity = 0.0f;
+            fadeOpacity = 0.0f;
+            overlayText.clear();
+        }
     };
 
     // Audio position (minus the chart song offset) is supplied by the platform
@@ -475,12 +603,41 @@ namespace Comfy::PortableDsc
         void ResultMenuCancel();
         bool ClickResultMenu(f32 worldX, f32 worldY);
         const PauseSettings& Settings() const { return pauseSettings; }
-        void SetSettings(const PauseSettings& value) { pauseSettings = value; modifiers.tapMode = value.tapMode; }
+        PauseSettings PersistableSettings() const
+        {
+            PauseSettings s = pauseSettings;
+            if (forcedClassicForConsole)
+            {
+                s.tapMode = true;
+                s.classicControls = false;
+            }
+            return s;
+        }
+        bool IsTapModeForbidden() const { return ncStyle == PlayStyleMode::Console; }
+        void SetSettings(const PauseSettings& value)
+        {
+            pauseSettings = value;
+            modifiers.tapMode = value.tapMode;
+            forcedClassicForConsole = false;
+            EnforceConsoleControlRules();
+        }
         void SetArtworkInfo(i32 songPvId, std::string root = {}) { pvId = songPvId; artworkRoot = std::move(root); }
-        void SetModifiers(const GameModifiers& value) { modifiers = value; pauseSettings.tapMode = value.tapMode; }
+        void SetModifiers(const GameModifiers& value)
+        {
+            modifiers = value;
+            pauseSettings.tapMode = value.tapMode;
+            if (!value.tapMode)
+            {
+                pauseSettings.classicControls = false;
+                forcedClassicForConsole = false;
+            }
+            EnforceConsoleControlRules();
+        }
         const GameModifiers& Modifiers() const { return modifiers; }
         void SetSongAudioDuration(double endChartTimeSeconds) { songAudioEndTime = endChartTimeSeconds; }
         void SetLyrics(std::vector<std::pair<double, std::string>> timedLyrics) { lyrics = std::move(timedLyrics); }
+        void ConfigureNewClassics(const ImportedGameChart& chart, PlayStyleMode style);
+        PlayStyleMode ActivePlayStyle() const { return ncStyle; }
         // PlayTestCore::FadeOutThenExit.
         void FadeOutThenExit(PlayExitRequest request);
 
@@ -531,7 +688,10 @@ namespace Comfy::PortableDsc
 
     private:
         void InitializeChart(double startTime, bool resetScore);
-        void RecordEvaluation(Studio::Editor::HitEvaluation evaluation, double playbackTime);
+        void RecordTargetBaseScoreAndLife(Studio::Editor::HitEvaluation evaluation, double playbackTime);
+        void FinalizeEvaluatedPair(std::size_t pairIndex, double playbackTime);
+        void RecordChainFragmentScore(std::size_t pairIndex, bool hit, bool isEnd, double playbackTime);
+        void AdvanceEvaluatedReference(std::size_t pairIndex);
         void UpdateCompletionRate(double playbackTime);
         void AllocateOnScreenPairs(double playbackTime);
         void UpdateAutoplayInput(double playbackTime, double deltaSeconds);
@@ -546,13 +706,86 @@ namespace Comfy::PortableDsc
                        i32 sliderTouchIndex = 0, f32 volume = 1.0f);
         void EmitOneShot(std::string name, double time, f32 volume = 1.0f);
         void BuildFrame(double playbackTime);
+        void ResetNewClassicsRuntime();
+        void UpdateNewClassicsRuntime(double playbackTime, double deltaSeconds);
+        void RecordNewClassicsPairResult(std::size_t pairIndex, Studio::Editor::HitEvaluation eval, double time);
+
+        struct NcTechZoneRuntime
+        {
+            double startTime = 0.0;
+            double endTime = 0.0;
+            i32 firstPair = -1;
+            i32 lastPair = -1;
+            i32 totalPairs = 0;
+            i32 hits = 0;
+            bool started = false;
+            bool ended = false;
+            bool failed = false;
+            bool completed = false;
+            i32 Total() const { return totalPairs; }
+            i32 Remaining() const { return std::max(0, totalPairs - hits); }
+        };
+        struct NcChanceRuntime
+        {
+            bool valid = false;
+            double startTime = 0.0;
+            double endTime = 0.0;
+            i32 firstPair = -1;
+            i32 lastPair = -1;
+            i32 chanceStarPair = -1;
+            i32 totalPairs = 0;
+            i32 hits = 0;
+            bool active = false;
+            bool ended = false;
+            bool successful = false;
+            f32 activeElapsed = 0.0f;
+            i32 Total() const { return totalPairs; }
+            i32 FillRate() const
+            {
+                const i32 cnt = Total();
+                if (cnt <= 0) return 0;
+                const double pct = std::min(static_cast<double>(hits) / static_cast<double>(cnt) / 0.875, 1.0);
+                return std::clamp(static_cast<i32>(pct * 15.0), 0, 15);
+            }
+            bool InRange(i32 idx) const { return valid && firstPair >= 0 && lastPair >= firstPair && idx >= firstPair && idx <= lastPair; }
+        };
+
+        PlayStyleMode ncStyle = PlayStyleMode::Arcade;
+        ModeSection ncChanceSection {};
+        std::vector<ModeSection> challengeTimeSections;
+        std::vector<ModeSection> ncTechZoneSections;
+        NcChanceRuntime ncChance {};
+        std::vector<NcTechZoneRuntime> ncTechZones;
+        std::size_t ncActiveTechZone = 0;
+        f32 ncTzBannerElapsed = -1.0f;
+        i32 ncTzBannerKind = 0;
+        f32 ncCtBannerElapsed = -1.0f;
+        i32 ncCtBannerKind = 0;
+        i32 ncCtScoreBonus = 0;
+        i32 ncMaxCtScoreBonus = 0;
+        i32 ncDoubleTapBonus = 0;
+        i32 ncMaxDoubleTapBonus = 0;
+        i32 ncSustainBonus = 0;
+        i32 ncMaxSustainBonus = 0;
+        i32 ncLinkBonus = 0;
+        i32 ncRushBonus = 0;
+        double ncTargetMaxRate = 1.0;
+        std::array<i32, 4> ncWrongJudgeCount {}; // WrongCool, WrongFine, WrongSafe, WrongSad
+        std::array<double, 7> ncLastPressTime { -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0 };
+        std::array<int, 7> ncLastPressId { -1, -1, -1, -1, -1, -1, -1 };
+        double ncAutoRushAccum = 0.0;
+        f32 ncChanceSlide = 0.0f;
+        i32 ncChanceDisplayFill = 0;
+        std::vector<RenderRushEffect> ncRushEffects;
+        void PushRushEffect(f32 x, f32 y, f32 scale, bool pop);
 
         std::vector<PlayPair> initialPairs;
         std::vector<PlayPair> pairs;
         PlayScore score {};
         double referenceNoteScore = 500.0;
         std::vector<double> cumulativeRefScore;
-        std::size_t evaluatedTargetCount = 0;
+        std::vector<u8> pairRefEvaluated;
+        std::size_t totalJudgedNotePairs = 0;
         double evaluatedReferenceScore = 0.0;
         double accumulatedNoteScore = 0.0;
         i64 completedHoldScore = 0;
@@ -562,7 +795,8 @@ namespace Comfy::PortableDsc
         ButtonFlags heldTypes = 0;
         std::vector<HoldEvent> holdHistory;
         std::vector<InputBinding> down;
-        std::array<std::vector<int>, 6> perTypeHoldBindings;
+        std::array<std::vector<int>, 7> perTypeHoldBindings;
+        bool activeLongSustain = false;
         double wallTime = 0.0;
         double lastSlideAction = -1.0;
         std::array<float, 2> sliderPosition { 0.5f, 0.5f };
@@ -575,6 +809,16 @@ namespace Comfy::PortableDsc
         f32 chanceSuccessElapsed = -1.0f;
         PauseSettings pauseSettings {};
         GameModifiers modifiers {};
+        bool forcedClassicForConsole = false;
+        void EnforceConsoleControlRules()
+        {
+            if (ncStyle == PlayStyleMode::Console && pauseSettings.tapMode && !pauseSettings.classicControls)
+            {
+                forcedClassicForConsole = true;
+                pauseSettings.classicControls = true;
+                modifiers.tapMode = true;
+            }
+        }
         i32 resultCursor = 0;
         double endAnimElapsed = 0.0;
         std::vector<std::pair<double, std::string>> lyrics;

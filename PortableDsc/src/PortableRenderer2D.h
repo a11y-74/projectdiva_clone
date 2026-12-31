@@ -11,6 +11,8 @@ namespace Comfy::PortableDsc
 	public:
 		virtual ~IRender2DBackend() = default;
 
+		virtual void SetViewport(i32 width, i32 height) {}
+
 		virtual void UploadTexture(const Graphics::Tex& tex) = 0;
 		virtual void FreeTexture(const Graphics::Tex* tex) = 0;
 

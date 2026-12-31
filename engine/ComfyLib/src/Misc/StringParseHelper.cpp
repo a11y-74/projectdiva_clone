@@ -87,7 +87,7 @@ namespace Comfy::Util::StringParsing
 		{
 			if (*textBuffer == '\n')
 			{
-				*textBuffer++;
+				textBuffer++;
 				return;
 			}
 

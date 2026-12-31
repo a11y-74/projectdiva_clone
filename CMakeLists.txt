@@ -33,6 +33,7 @@ add_executable(ProjectDiva MACOSX_BUNDLE
     "${IOS_DIR}/FileSystem_iOS.mm"
     "${IOS_DIR}/AudioUnitPlayer.mm"
     "${IOS_DIR}/VideoPlayer.mm"
+    "${IOS_DIR}/MobileStageVideo.mm"
     "${IOS_DIR}/Layout.cpp"
     "${IOS_DIR}/VorbisDecode.cpp"
     "${IOS_DIR}/VideoQuad.cpp"

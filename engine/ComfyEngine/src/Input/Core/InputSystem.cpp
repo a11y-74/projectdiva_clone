@@ -10,6 +10,7 @@
 #include "Core/Win32LeanWindowsHeader.h"
 #include <dinput.h>
 #include <bitset>
+#include <algorithm>
 
 namespace Comfy::Input
 {
@@ -218,6 +219,7 @@ namespace Comfy::Input
 	{
 		NamedProductGUID { "1st Gen DualShock 4", GUID { 0x05C4054C, 0x0000, 0x0000, { 0x00, 0x00, 0x50, 0x49, 0x44, 0x56, 0x49, 0x44 } } },
 		NamedProductGUID { "2nd Gen DualShock 4", GUID { 0x09CC054C, 0x0000, 0x0000, { 0x00, 0x00, 0x50, 0x49, 0x44, 0x56, 0x49, 0x44 } } },
+		NamedProductGUID { "DualSense",           GUID { 0x0CE6054C, 0x0000, 0x0000, { 0x00, 0x00, 0x50, 0x49, 0x44, 0x56, 0x49, 0x44 } } },
 	};
 
 	std::pair<const StandardControllerLayoutMapping*, size_t> GetKnownDS4LayoutMappingsView()
